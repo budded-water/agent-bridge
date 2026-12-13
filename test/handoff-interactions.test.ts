@@ -3100,6 +3100,93 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   assert.equal(h.codex.calls.length, 0);
 });
 
+test('repeated refund firings retain a dated diagnostic in the existing owner-private matter', async t => {
+  for (const scenario of ['current diagnosis', 'failed final read', 'healthy final sample without closure']) await t.test(scenario, async t => {
+    const lostFinalRead = scenario === 'failed final read';
+    const healthyFinal = scenario === 'healthy final sample without closure';
+    const h = setup(t);
+    const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: 100 }, 'replay');
+    const directory = join(h.config.stateDirectory, 'sls-refund');
+    let observer = new RefundObserver(directory, config.binding);
+    t.after(() => observer.close());
+    const project = () => projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+    const notices = () => h.sent.filter(message => message.options?.matterCard?.source === 'sls-refund');
+    h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+
+    observer.acceptWindow(100, 180, [{ id: 'first', at: 120, status: 'firing' }], 180);
+    const row = (at: number, entry: Record<string, unknown>) => ({
+      __time__: String(at),
+      content: JSON.stringify({ ...entry, scope: 'managed:local_product_order:native_case_refunds' }),
+    });
+    const read = (data: ReturnType<typeof row>[]) =>
+      readEvidence({ data, meta: { count: data.length, progress: 'Complete', isAccurate: true } });
+    const healthy = (at: number, run: string) => [
+      ...['wechat_pay', 'alipay'].map(channel => row(at, {
+        event: 'merchant_refund_backlog', run_id: run + '-backlog', channel, outcome: 'completed',
+        pending: 0, queryable: 0, missing_channel_identity: 0, oldest_age_seconds: 0,
+      })),
+      row(at + 1, { event: 'merchant_refund_recovery', run_id: run + '-recovery', outcome: 'completed',
+        query_errors: 0, deferred: 0 }),
+    ];
+    const initial = [
+      ...['wechat_pay', 'alipay'].map(channel => row(170, { event: 'merchant_refund_backlog', run_id: 'private-first-backlog',
+        channel, outcome: 'completed', pending: Number(channel === 'wechat_pay'), queryable: Number(channel === 'wechat_pay'),
+        missing_channel_identity: 0, oldest_age_seconds: channel === 'wechat_pay' ? 1800 : 0 })),
+      row(171, { event: 'merchant_refund_recovery', run_id: 'private-first-recovery', outcome: 'completed',
+        query_errors: 0, deferred: 0 }),
+    ];
+    assert.ok(observer.observe(observer.nextSample(180)!, 180, read(initial)));
+    project();
+    await drain(h);
+    const original = notices()[0]?.options?.matterCard?.anchor;
+    assert.ok(original);
+    assert.match(notices()[0]!.text, /00:02:50Z · 微信支付 · 待处理 1/);
+    assert.doesNotMatch(notices()[0]!.text, /支付宝|恢复 Job · 完成/);
+
+    const data = [
+      row(1041, { event: 'merchant_refund_backlog', run_id: 'private-backlog', channel: 'wechat_pay',
+        outcome: 'completed', pending: 1, queryable: 1, missing_channel_identity: 0, oldest_age_seconds: 1800 }),
+      row(1042, { event: 'merchant_refund_recovery', run_id: 'private-recovery', outcome: 'degraded',
+        query_errors: 1, deferred: 0, query_errors_by_channel: { wechat_pay: { signature_error: 1 } } }),
+    ];
+    if (healthyFinal) {
+      data.push(...healthy(1084, 'final'));
+    } else {
+      data.push(row(1041, { event: 'merchant_refund_backlog', run_id: 'invalid-sibling-backlog', channel: 'wechat_pay',
+        outcome: 'completed', pending: 0, queryable: 1, missing_channel_identity: 0, oldest_age_seconds: 0 }));
+    }
+    const evidence = read(data);
+    if (lostFinalRead || healthyFinal) assert.ok(observer.observe(observer.nextSample(1045)!, 1045,
+      healthyFinal ? read(healthy(1043, 'initial-followup')) : evidence));
+    observer.acceptWindow(180, 1090, [{ id: 'repeat', at: 1080, status: 'firing' }], 1100);
+    const final = lostFinalRead ? { backlog: [], unavailable: 'source-query-failed' as const } : evidence;
+    assert.ok(observer.observe(observer.nextSample(1100)!, 1100, final));
+
+    observer.close();
+    observer = new RefundObserver(directory, config.binding);
+    assert.equal(observer.report().incident?.state, 'needs-attention');
+    assert.equal(observer.report().incident?.observations.at(-1)?.state, healthyFinal ? 'healthy' : 'unavailable');
+    project();
+    project();
+    await drain(h);
+    const [first, followup] = notices();
+    assert.equal(notices().length, 2);
+    assert.equal(first!.options!.matterCard!.anchor, original);
+    assert.equal(followup!.options!.matterCard!.anchor, original);
+    if (lostFinalRead) {
+      assert.match(followup!.text, /诊断查询失败/);
+      assert.doesNotMatch(followup!.text, /00:17:21Z|00:17:22Z/);
+    } else {
+      if (!healthyFinal) assert.match(followup!.text, /00:17:21Z · 微信支付 · 待处理 1/);
+      assert.match(followup!.text, /00:17:22Z · 恢复 Job · 降级 · 查询错误 1（微信支付 1）/);
+    }
+    assert.match(followup!.text, /当前证据未能确认恢复/);
+    assert.doesNotMatch(followup!.text, /private-recovery|private-backlog|signature_error/);
+    assert.equal(h.admission.store.requests().length, 0);
+    assert.equal(h.codex.calls.length, 0);
+  });
+});
+
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const h = setup(t);

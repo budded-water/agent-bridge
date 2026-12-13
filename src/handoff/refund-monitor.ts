@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import type { State } from '../state.js';
 import { ownerKey } from '../types.js';
-import { RefundObserver, type BacklogSample } from '../sls-refund/observer.js';
+import { channels, RefundObserver, type BacklogSample, type RecoverySample } from '../sls-refund/observer.js';
 import { logDelaySeconds, pollRefundObserver } from '../sls-refund/poll.js';
 import type { RefundQueue } from '../sls-refund/smq.js';
 import type { ObserverConfig } from '../sls-refund/sls-source.js';
@@ -12,9 +12,19 @@ const retryMs = 15_000;
 const milestone = { open: '持续观测中', resolved: '观测确认恢复', 'needs-attention': '需人工核对' };
 const outcomes = { completed: '完成', degraded: '降级', failed: '失败', timeout: '超时', overlap_skipped: '因重叠跳过' };
 const timestamp = (seconds: number) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
-const channels = { alipay: '支付宝', wechat_pay: '微信支付' };
+const channelLabels = { alipay: '支付宝', wechat_pay: '微信支付' };
 const backlogLine = (row: BacklogSample) =>
-  `${channels[row.channel]} · 待处理 ${row.pending} · 可查询 ${row.queryable} · 缺渠道身份 ${row.missing} · 最久 ${row.oldestSeconds} 秒`;
+  `${channelLabels[row.channel]} · 待处理 ${row.pending} · 可查询 ${row.queryable} · 缺渠道身份 ${row.missing} · 最久 ${row.oldestSeconds} 秒`;
+
+function jobLine(job: RecoverySample): string {
+  const errors: string[] = [];
+  for (const channel of channels) {
+    const count = job.queryErrorsByChannel?.[channel];
+    if (count) errors.push(channelLabels[channel] + ' ' + count);
+  }
+  const detail = errors.length ? '（' + errors.join('、') + '）' : '';
+  return '恢复 Job · ' + outcomes[job.outcome] + ' · 查询错误 ' + job.queryErrors + detail + ' · 推迟 ' + job.deferred;
+}
 
 export function projectRefundNotices(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
   if (admission.store.maintenance.paused || !admission.ownerPrivateChatConfirmed()) return;
@@ -28,15 +38,20 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
     else {
       report.push('观察时间 ' + timestamp(sample.observed));
       if (sample.state === 'unavailable') {
-        report.push(sample.reason === 'source-query-failed' ? '诊断查询失败。' : '样本缺失、过期或不完整。');
-      } else {
-        report.push(...sample.evidence.backlog.map(backlogLine));
-        const job = sample.evidence.recovery!;
-        report.push(`恢复 Job · ${outcomes[job.outcome]} · 查询错误 ${job.queryErrors} · 推迟 ${job.deferred}`);
+        report.push(sample.reason === 'source-query-failed' ? '诊断查询失败。' : '本轮结案证据不足。');
+      }
+      if (sample.diagnosis) {
+        report.push('已观测到以下异常。');
+        for (const row of sample.diagnosis.backlog) report.push(timestamp(row.at) + ' · ' + backlogLine(row));
+        if (sample.diagnosis.recovery) {
+          report.push(timestamp(sample.diagnosis.recovery.at) + ' · ' + jobLine(sample.diagnosis.recovery));
+        }
+      } else if (sample.state !== 'unavailable') {
+        report.push(...sample.evidence.backlog.map(backlogLine), jobLine(sample.evidence.recovery!));
       }
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
-        report.push('', `诊断补读 · ${channels[supplement.channel]}`,
+        report.push('', `诊断补读 · ${channelLabels[supplement.channel]}`,
           `原截止点 ${timestamp(sample.evidenceThrough)} · 补读至 ${timestamp(supplement.through)}`);
         if (supplement.status === 'matched') {
           for (const row of sample.evidence.backlog) report.push(`原窗口同批次记录 · ${timestamp(row.at)}`, backlogLine(row));

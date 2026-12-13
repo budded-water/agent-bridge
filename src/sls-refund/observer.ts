@@ -8,48 +8,212 @@ export const alertStatuses = ['inactive', 'firing', 'error', 'paused', 'pending'
 export type Evaluation = { id: string; at: number; status: typeof alertStatuses[number] };
 export type Binding = { mode: 'replay' | 'live'; region: string; project: string; rule: string; start: number };
 export type BacklogSample = { channel: Channel; at: number; pending: number; queryable: number; missing: number; oldestSeconds: number };
+export type BacklogBatch = BacklogSample & { disputed?: true; observedSamples?: BacklogSample[] };
+export type BacklogBatches = Record<string, Partial<Record<Channel, BacklogBatch>>>;
 export type BacklogSupplement = { channel: Channel; through: number } & (
   { status: 'matched'; row: BacklogSample } | { status: 'not-found' | 'unavailable' });
-export type RecoverySample = { at: number; outcome: 'completed' | 'degraded' | 'failed' | 'timeout' | 'overlap_skipped'; queryErrors: number; deferred: number };
+export type RecoverySample = { at: number; outcome: 'completed' | 'degraded' | 'failed' | 'timeout' | 'overlap_skipped'; queryErrors: number; deferred: number;
+  queryErrorsByChannel?: Partial<Record<Channel, number>> };
+export type RecoveryBatch = RecoverySample & { disputed?: true; observedSamples?: RecoverySample[] };
 export type Evidence = { backlog: BacklogSample[]; recovery?: RecoverySample; backlogRun?: string; recoveryRun?: string;
-  unavailable?: 'source-query-failed' | 'invalid-or-incomplete-source'; backlogSupplement?: BacklogSupplement };
+  unavailable?: 'source-query-failed' | 'invalid-or-incomplete-source'; backlogSupplement?: BacklogSupplement;
+  backlogBatches?: BacklogBatches; recoveryBatches?: Record<string, RecoveryBatch>;
+  supplementBacklogBatches?: BacklogBatches; supplementRecoveryBatches?: Record<string, RecoveryBatch>;
+  observedDiagnosis?: Diagnosis };
 type Assessment = {
   state: 'healthy' | 'issue' | 'unavailable';
   reason?: Evidence['unavailable'] | 'insufficient-fresh-evidence';
   signals: ('aged-backlog' | 'missing-channel-identity' | 'recovery-job-unhealthy')[];
 };
+type Diagnosis = { backlog: BacklogSample[]; recovery?: RecoverySample; signals: Assessment['signals'] };
+type ObservedEvidence = { evidence: Evidence; observed: number; evidenceThrough: number | null };
 type Incident = { id: string; opened: number; last_firing: number; detected: number; state: 'open' | 'resolved' | 'needs-attention' };
 type Slot = 0 | 1 | 2;
 export type DueSample = { incident: string; slot: Slot; firing: number; dueAt: number; evidenceThrough: number };
 const followups = [0, 5 * 60, 15 * 60] as const;
-const maxAge = 5 * 60;
+export const evidenceMaxAgeSeconds = 5 * 60;
+export const backlogSupplementSeconds = 15;
 const backlogThreshold = 15 * 60;
 export const isSecond = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 function fresh(at: number, now: number, lower: number, through = now + 1) {
-  return isSecond(at) && at >= lower && at <= now && at < through && now - at <= maxAge;
+  return isSecond(at) && at >= lower && at <= now && at < through && now - at <= evidenceMaxAgeSeconds;
+}
+
+export function validBacklog(row: BacklogSample): boolean {
+  return [row.pending, row.queryable, row.missing, row.oldestSeconds].every(isSecond) &&
+    row.queryable <= row.pending - row.missing && (row.pending > 0 || row.oldestSeconds === 0);
 }
 
 export function freshBacklog(row: BacklogSample, now: number, lower: number, through: number): boolean {
-  return fresh(row.at, now, lower, through) && [row.pending, row.queryable, row.missing, row.oldestSeconds].every(isSecond) &&
-    row.queryable <= row.pending - row.missing && (row.pending > 0 || row.oldestSeconds === 0);
+  return fresh(row.at, now, lower, through) && validBacklog(row);
+}
+
+function freshRecovery(row: RecoverySample | undefined, now: number, lower: number, through: number): row is RecoverySample {
+  return row !== undefined && fresh(row.at, now, lower, through) && isSecond(row.queryErrors) && isSecond(row.deferred);
+}
+
+export function mergeRecoveryBatch(previous: RecoveryBatch | undefined, current: RecoveryBatch): RecoveryBatch {
+  if (!previous) return current;
+  const latest = current.at >= previous.at ? current : previous;
+  if (previous.disputed || current.disputed || previous.outcome !== current.outcome ||
+    previous.queryErrors !== current.queryErrors || previous.deferred !== current.deferred) {
+    return { ...latest, disputed: true, queryErrorsByChannel: undefined };
+  }
+  const channelsAgree = channels.every(channel => previous.queryErrorsByChannel?.[channel] === current.queryErrorsByChannel?.[channel]);
+  return channelsAgree ? latest : { ...latest, queryErrorsByChannel: undefined };
+}
+
+export function mergeBacklogBatch(previous: BacklogBatch | undefined, current: BacklogBatch): BacklogBatch {
+  if (!previous) return current;
+  const latest = current.at >= previous.at ? current : previous;
+  if (previous.disputed || current.disputed || previous.pending !== current.pending || previous.queryable !== current.queryable ||
+    previous.missing !== current.missing || previous.oldestSeconds !== current.oldestSeconds) {
+    return { ...latest, disputed: true };
+  }
+  return latest;
+}
+
+export function batchSample<T extends BacklogBatch | RecoveryBatch>(batch: T) {
+  const { disputed: _disputed, observedSamples: _observedSamples, ...sample } = batch;
+  return sample;
+}
+
+function evidenceHistory(observations: ObservedEvidence[]) {
+  const backlog: BacklogBatches = {};
+  const recovery: Record<string, RecoveryBatch> = {};
+  for (const { evidence, observed, evidenceThrough } of observations) {
+    const { backlogBatches, recoveryBatches, supplementBacklogBatches, supplementRecoveryBatches } = evidence;
+    for (const records of [backlogBatches ?? {}, supplementBacklogBatches ?? {}]) {
+      for (const [run, samples] of Object.entries(records)) {
+        const batch = backlog[run] ??= {};
+        for (const channel of channels) {
+          const sample = samples[channel];
+          if (sample) batch[channel] = mergeBacklogBatch(batch[channel], sample);
+        }
+      }
+    }
+    for (const records of [recoveryBatches ?? {}, supplementRecoveryBatches ?? {}]) {
+      for (const [run, batch] of Object.entries(records)) recovery[run] = mergeRecoveryBatch(recovery[run], batch);
+    }
+    // Legacy samples can contradict a batch when their retained cutoff proves they were observed.
+    if (evidenceThrough === null) continue;
+    const lower = Math.max(0, observed - evidenceMaxAgeSeconds);
+    const { backlogRun, backlogSupplement } = evidence;
+    if (!backlogBatches && backlogRun) {
+      const batch = backlog[backlogRun] ??= {};
+      for (const sample of evidence.backlog) {
+        if (freshBacklog(sample, observed, lower, evidenceThrough)) {
+          batch[sample.channel] = mergeBacklogBatch(batch[sample.channel], sample);
+        }
+      }
+    }
+    const [known] = evidence.backlog;
+    if (!supplementBacklogBatches && backlogRun && evidence.backlog.length === 1 && known && backlogSupplement?.status === 'matched' &&
+      known.channel !== backlogSupplement.channel && freshBacklog(known, observed, lower, evidenceThrough) &&
+      backlogSupplement.row.channel === backlogSupplement.channel &&
+      backlogSupplement.through <= Math.min(observed, evidenceThrough + backlogSupplementSeconds) &&
+      freshBacklog(backlogSupplement.row, observed, evidenceThrough, backlogSupplement.through)) {
+      const batch = backlog[backlogRun] ??= {};
+      const sample = backlogSupplement.row;
+      batch[sample.channel] = mergeBacklogBatch(batch[sample.channel], sample);
+    }
+    if (!recoveryBatches && evidence.recoveryRun && freshRecovery(evidence.recovery, observed, lower, evidenceThrough)) {
+      const run = evidence.recoveryRun;
+      recovery[run] = mergeRecoveryBatch(recovery[run], evidence.recovery);
+    }
+  }
+  return { backlog, recovery };
+}
+
+function qualifyEvidence(evidence: Evidence, history: ReturnType<typeof evidenceHistory>): Evidence {
+  const { backlogRun, backlog, backlogSupplement, recovery, recoveryRun } = evidence;
+  const batch = backlogRun ? history.backlog[backlogRun] : undefined;
+  const disputedBacklog = batch && backlog.some(sample => batch[sample.channel]?.disputed);
+  if (disputedBacklog) {
+    evidence = { ...evidence, backlogRun: undefined, unavailable: 'invalid-or-incomplete-source' };
+  }
+  if (backlogSupplement?.status === 'matched' && (disputedBacklog || batch?.[backlogSupplement.channel]?.disputed)) {
+    const { channel, through } = backlogSupplement;
+    evidence = { ...evidence, backlogSupplement: { status: 'unavailable', channel, through } };
+  }
+  if (!recovery || !recoveryRun) return evidence;
+  const terminal = history.recovery[recoveryRun];
+  if (terminal?.disputed) {
+    return { ...evidence, recovery: undefined, recoveryRun: undefined, unavailable: 'invalid-or-incomplete-source' };
+  }
+  return terminal && !terminal.queryErrorsByChannel
+    ? { ...evidence, recovery: { ...recovery, queryErrorsByChannel: undefined } } : evidence;
+}
+
+export function backlogHasFault(sample: BacklogSample): boolean {
+  return sample.oldestSeconds > backlogThreshold || sample.missing > 0;
+}
+
+function recoveryHasFault(recovery: RecoverySample): boolean {
+  return recovery.outcome !== 'completed' || recovery.queryErrors > 0 || recovery.deferred > 0;
+}
+
+function issueSignals(backlog: BacklogSample[], recovery?: RecoverySample): Assessment['signals'] {
+  const signals: Assessment['signals'] = [];
+  if (backlog.some(sample => sample.oldestSeconds > backlogThreshold)) signals.push('aged-backlog');
+  if (backlog.some(sample => sample.missing > 0)) signals.push('missing-channel-identity');
+  if (recovery && recoveryHasFault(recovery)) signals.push('recovery-job-unhealthy');
+  return signals;
 }
 
 function assess(evidence: Evidence, now: number, lower: number, through: number): Assessment {
   const { recovery, backlog } = evidence;
   const allChannels = backlog.length === channels.length && channels.every(channel => backlog.some(sample => sample.channel === channel));
-  if (evidence.unavailable || !recovery || !evidence.backlogRun || !evidence.recoveryRun || !allChannels ||
-    !fresh(recovery.at, now, lower, through) ||
-    backlog.some(sample => !freshBacklog(sample, now, lower, through)) ||
-    ![recovery.queryErrors, recovery.deferred].every(isSecond)) {
+  if (evidence.unavailable || !evidence.backlogRun || !evidence.recoveryRun || !allChannels ||
+    !freshRecovery(recovery, now, lower, through) ||
+    backlog.some(sample => !freshBacklog(sample, now, lower, through))) {
     return { state: 'unavailable', signals: [], reason: evidence.unavailable ?? 'insufficient-fresh-evidence' };
   }
 
-  const signals: Assessment['signals'] = [];
-  if (backlog.some(sample => sample.oldestSeconds > backlogThreshold)) signals.push('aged-backlog');
-  if (backlog.some(sample => sample.missing > 0)) signals.push('missing-channel-identity');
-  if (recovery.outcome !== 'completed' || recovery.queryErrors || recovery.deferred) signals.push('recovery-job-unhealthy');
+  const signals = issueSignals(backlog, recovery);
   return { state: signals.length ? 'issue' : 'healthy', signals };
+}
+
+function latestUnambiguous<T extends { at: number }>(samples: T[], include: (sample: T) => boolean = () => true): T | undefined {
+  const counts = new Map<number, number>();
+  for (const { at } of samples) counts.set(at, (counts.get(at) ?? 0) + 1);
+  return samples.reduce<T | undefined>((latest, sample) =>
+    counts.get(sample.at) === 1 && include(sample) && (!latest || sample.at > latest.at) ? sample : latest, undefined);
+}
+
+function diagnose(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, opened: number, through: number): Diagnosis | undefined {
+  const candidates: { run: string; sample: BacklogBatch }[] = source.backlogBatches
+    ? Object.entries(source.backlogBatches).flatMap(([run, batch]) => Object.values(batch).map(sample => ({ run, sample })))
+    : source.backlogRun ? source.backlog.map(sample => ({ run: source.backlogRun!, sample })) : [];
+  const backlog: BacklogSample[] = [];
+  for (const channel of channels) {
+    const eligible = candidates.filter(({ run, sample }) => sample.channel === channel &&
+      !history.backlog[run]?.[channel]?.disputed && freshBacklog(sample, observed, opened, through)).map(({ sample }) => sample);
+    const latest = latestUnambiguous(eligible);
+    if (latest) backlog.push(batchSample(latest));
+  }
+  let recovery = evidence.recoveryRun && freshRecovery(evidence.recovery, observed, opened, through) &&
+    recoveryHasFault(evidence.recovery) ? evidence.recovery : undefined;
+  if (!recovery) {
+    const eligible: RecoverySample[] = [];
+    for (const [run, sample] of Object.entries(source.recoveryBatches ?? {})) {
+      const qualified = history.recovery[run];
+      if (qualified && !qualified.disputed && freshRecovery(sample, observed, opened, through)) {
+        const result = batchSample(sample);
+        eligible.push(qualified.queryErrorsByChannel ? result : { ...result, queryErrorsByChannel: undefined });
+      }
+    }
+    recovery = latestUnambiguous(eligible, recoveryHasFault);
+  }
+  const signals = issueSignals(backlog, recovery);
+  if (!signals.length) return undefined;
+  return {
+    backlog: backlog.filter(backlogHasFault),
+    recovery: signals.includes('recovery-job-unhealthy') ? recovery : undefined,
+    signals,
+  };
 }
 
 export class RefundObserver {
@@ -290,26 +454,41 @@ export class RefundObserver {
     return { incident: incident.id, slot, firing: incident.last_firing, dueAt: incident.detected + followups[slot], evidenceThrough };
   }
 
-  observe(expected: DueSample, now: number, evidence: Evidence, closureCheckAt?: number): boolean {
+  observe(expected: DueSample, now: number, source: Evidence, closureCheckAt?: number): boolean {
     return this.transaction(() => {
       const sample = this.nextSample(now);
       if (!sample || sample.incident !== expected.incident || sample.slot !== expected.slot || sample.firing !== expected.firing ||
         sample.evidenceThrough !== expected.evidenceThrough) return false;
+      const previous = this.observationRows(sample.incident);
+      const history = evidenceHistory([...previous, { evidence: source, observed: now, evidenceThrough: sample.evidenceThrough }]);
+      const evidence = qualifyEvidence(source, history);
       const result = assess(evidence, now, sample.firing + 1, sample.evidenceThrough);
-      this.db.prepare('INSERT INTO observations VALUES (?,?,?,?,?,?,?)')
-        .run(sample.incident, sample.slot, now, sample.firing, JSON.stringify(evidence), JSON.stringify(result), sample.evidenceThrough);
+      const incident = this.latestIncident()!;
+      let closureEvidence: Evidence | undefined;
       if (sample.slot === 2) {
         const latest = this.latestEvaluation();
-        const earlier = this.db.prepare('SELECT firing,body,assessment FROM observations WHERE incident=? AND slot=1')
-          .get(sample.incident) as { firing: number; body: string; assessment: string } | undefined;
-        const resolved = latest?.status === 'inactive' && fresh(latest.at, now, sample.firing + 1) &&
-          earlier && earlier.firing === sample.firing && result.state === 'healthy' &&
-          (JSON.parse(earlier.assessment) as Assessment).state === 'healthy' &&
-          this.samplesAdvance(JSON.parse(earlier.body) as Evidence, evidence);
-        this.db.prepare('UPDATE incidents SET state=? WHERE id=?').run(resolved ? 'resolved' : 'needs-attention', sample.incident);
-        if (resolved && closureCheckAt !== undefined) {
+        const earlier = previous.find(row => row.slot === 1);
+        const earlierEvidence = earlier && qualifyEvidence(earlier.evidence, history);
+        const earlierBacklog = earlierEvidence?.backlogRun;
+        const earlierRecovery = earlierEvidence?.recoveryRun;
+        const earlierCovered = earlierBacklog && earlierEvidence?.backlogBatches?.[earlierBacklog] &&
+          earlierRecovery && earlierEvidence?.recoveryBatches?.[earlierRecovery];
+        if (latest?.status === 'inactive' && fresh(latest.at, now, sample.firing + 1) &&
+          earlier && earlier.firing === sample.firing && result.state === 'healthy' && earlierCovered &&
+          earlier.assessment.state === 'healthy' && earlierEvidence?.recovery && this.samplesAdvance(earlierEvidence, evidence)) {
+          closureEvidence = earlierEvidence;
+        }
+      }
+      const observedDiagnosis = result.state !== 'healthy' || (sample.slot === 2 && !closureEvidence)
+        ? diagnose(source, evidence, history, now, incident.opened, sample.evidenceThrough) : undefined;
+      const stored = observedDiagnosis ? { ...source, observedDiagnosis } : source;
+      this.db.prepare('INSERT INTO observations VALUES (?,?,?,?,?,?,?)')
+        .run(sample.incident, sample.slot, now, sample.firing, JSON.stringify(stored), JSON.stringify(result), sample.evidenceThrough);
+      if (sample.slot === 2) {
+        this.db.prepare('UPDATE incidents SET state=? WHERE id=?').run(closureEvidence ? 'resolved' : 'needs-attention', sample.incident);
+        if (closureEvidence && closureCheckAt !== undefined) {
           this.db.prepare('INSERT INTO refund_closure_checks VALUES (?,?,?,?)').run(sample.incident,
-            this.earliestSample(JSON.parse(earlier.body) as Evidence), sample.evidenceThrough, closureCheckAt);
+            this.earliestSample(closureEvidence), sample.evidenceThrough, closureCheckAt);
         }
       }
       return true;
@@ -331,14 +510,51 @@ export class RefundObserver {
       (status='inactive') ASC LIMIT 1`).get() as Pick<Evaluation, 'at' | 'status'> | undefined;
   }
 
-  private observations(incident: string) {
-    return (this.db.prepare('SELECT slot,observed,body,assessment,evidence_through FROM observations WHERE incident=? ORDER BY slot')
-      .all(incident) as { slot: number; observed: number; body: string; assessment: string; evidence_through: number | null }[])
-      .map(({ slot, observed, body, assessment, evidence_through }) => {
-        const { backlog, recovery, backlogSupplement } = JSON.parse(body) as Evidence;
-        return { slot, observed, evidenceThrough: evidence_through, ...JSON.parse(assessment) as Assessment, evidence: { backlog, recovery },
-          ...(backlogSupplement && { backlogSupplement }) };
-      });
+  private observationRows(incident: string) {
+    return (this.db.prepare('SELECT slot,observed,firing,body,assessment,evidence_through FROM observations WHERE incident=? ORDER BY slot')
+      .all(incident) as { slot: number; observed: number; firing: number; body: string; assessment: string; evidence_through: number | null }[])
+      .map(({ slot, observed, firing, body, assessment, evidence_through }) => ({
+        slot, observed, firing, evidence: JSON.parse(body) as Evidence,
+        assessment: JSON.parse(assessment) as Assessment, evidenceThrough: evidence_through,
+      }));
+  }
+
+  private observations(incident: Incident) {
+    const rows = this.observationRows(incident.id);
+    const history = evidenceHistory(rows);
+    return rows.map(row => {
+      const evidence = qualifyEvidence(row.evidence, history);
+      const { backlog, recovery, backlogSupplement } = evidence;
+      const through = row.evidenceThrough ?? row.observed + 1;
+      const originalRecovery = row.evidence.recovery && !recovery
+        ? { assessment: row.assessment, recovery: row.evidence.recovery } : undefined;
+      const disputedBacklog = row.evidence.backlogRun && !evidence.backlogRun;
+      const assessment = originalRecovery || disputedBacklog ? assess(evidence, row.observed, row.firing + 1, through) : row.assessment;
+      const diagnosis = assessment.state !== 'healthy' || (row.slot === 2 && incident.state === 'needs-attention')
+        ? diagnose(row.evidence, evidence, history, row.observed, incident.opened, through) : undefined;
+      const previousFault = row.evidence.observedDiagnosis?.recovery;
+      const originalFaultRecovery = previousFault && JSON.stringify(previousFault) !== JSON.stringify(diagnosis?.recovery)
+        ? previousFault : undefined;
+      const originalFaultBacklog = row.evidence.observedDiagnosis?.backlog
+        .filter(sample => !diagnosis?.backlog.some(current => JSON.stringify(current) === JSON.stringify(sample)));
+      const disputedBacklogSamples = [row.evidence.backlogBatches ?? {}, row.evidence.supplementBacklogBatches ?? {}]
+        .flatMap(records => Object.entries(records).flatMap(([run, batch]) =>
+          Object.values(batch).flatMap(sample => history.backlog[run]?.[sample.channel]?.disputed
+            ? sample.observedSamples ?? [batchSample(sample)] : [])));
+      const disputedRecoverySamples = [row.evidence.recoveryBatches ?? {}, row.evidence.supplementRecoveryBatches ?? {}]
+        .flatMap(records => Object.entries(records).flatMap(([run, sample]) => history.recovery[run]?.disputed
+          ? sample.observedSamples ?? [batchSample(sample)] : []));
+      const disputedEvidence = disputedBacklogSamples.length || disputedRecoverySamples.length
+        ? { backlog: disputedBacklogSamples, recovery: disputedRecoverySamples } : undefined;
+      const originalBacklogSupplement = row.evidence.backlogSupplement?.status === 'matched' && backlogSupplement?.status !== 'matched'
+        ? row.evidence.backlogSupplement : undefined;
+      return { slot: row.slot, observed: row.observed, evidenceThrough: row.evidenceThrough, ...assessment,
+        evidence: { backlog, recovery }, ...(originalRecovery && { originalRecovery }),
+        ...(originalFaultRecovery && { originalFaultRecovery }), ...(diagnosis && { diagnosis }),
+        ...(originalFaultBacklog?.length && { originalFaultBacklog }), ...(disputedEvidence && { disputedEvidence }),
+        ...(originalBacklogSupplement && { originalBacklogSupplement }),
+        ...(backlogSupplement && { backlogSupplement }) };
+    });
   }
 
   pendingNotices() {
@@ -351,7 +567,7 @@ export class RefundObserver {
         const { card } = this.db.prepare('SELECT card FROM incident_notices WHERE incident=? AND state=?')
           .get(incident.id, incident.state) as { card: string };
         return { card, incident: incident.id, state: incident.state, lastFiring: incident.last_firing,
-          observation: this.observations(incident.id).at(-1) };
+          observation: this.observations(incident).at(-1) };
       });
     });
   }
@@ -362,7 +578,7 @@ export class RefundObserver {
 
   report() {
     const latest = this.latestIncident();
-    const observations = latest ? this.observations(latest.id) : [];
+    const observations = latest ? this.observations(latest) : [];
     const evaluations = (this.db.prepare('SELECT COUNT(*) AS total FROM evaluations').get() as { total: number }).total;
     const handoffs = this.db.prepare("SELECT id,opened,last_firing AS lastFiring FROM incidents WHERE state='needs-attention' ORDER BY rowid DESC LIMIT 10").all();
     return {
