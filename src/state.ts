@@ -707,13 +707,15 @@ export class State {
     });
   }
 
-  pendingRefundReference(message: IncomingMessage): boolean {
-    if (!message.parentId) return false;
-    return Boolean(this.db.prepare(`SELECT 1 FROM matter_cards m JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
-      AND (o.reply_to IS NULL OR o.refund_reply_unconfirmed=1)
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    if (!message.parentId) return;
+    const row = this.db.prepare(`SELECT CASE WHEN o.id IS NULL THEN 'settled' ELSE 'pending' END AS status
+      FROM matter_cards m LEFT JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
+      AND (m.refund_delivery_unconfirmed=1 OR (o.id IS NOT NULL AND (o.reply_to IS NULL OR o.refund_reply_unconfirmed=1)))
       AND json_extract(m.payload,'$.source')='sls-refund' AND json_extract(m.payload,'$.tenant')=?
-      AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=? LIMIT 1`)
-      .get(message.tenant, message.user, message.chat));
+      AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=?
+      ORDER BY o.id IS NULL LIMIT 1`).get(message.tenant, message.user, message.chat) as { status: 'pending' | 'settled' } | undefined;
+    return row?.status;
   }
 
   matterReference(message: IncomingMessage): MatterPresentation | undefined {

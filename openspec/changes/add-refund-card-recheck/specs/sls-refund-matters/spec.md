@@ -15,6 +15,11 @@ New owner-private refund notice cards SHALL show the incident state, verified ag
 - **AND** when independently verified samples show different fault predicates for one channel, the details SHALL retain the latest witness and timestamp for each predicate
 - **AND** evidence details SHALL identify the complete assessed samples when those differ from the latest independently verified rows
 
+#### Scenario: The diagnostic supplement finds a newer matching sample
+- **WHEN** a verified diagnostic supplement supplies a newer sample for the missing channel
+- **THEN** the summary SHALL include that sample and its time in the displayed range
+- **AND** the automatic assessment SHALL retain the original cutoff
+
 #### Scenario: The evidence exceeds the legacy card body limit
 - **WHEN** the full set of normalized details cannot fit in the legacy matter card text field
 - **THEN** the notice SHALL remain deliverable with an abbreviated legacy body
@@ -66,6 +71,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: A reply target disappears after an unconfirmed attempt
 - **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
 - **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
+- **AND** an unknown quoted message that could be the unconfirmed result SHALL require an explicit matter reference
 
 #### Scenario: Rollback would strand an accepted recheck
 - **WHEN** any accepted recheck has yet to reach transport

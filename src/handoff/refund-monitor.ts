@@ -81,10 +81,15 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
         const assessed = [...sample.evidence.backlog.map(sampleLine), jobSampleLine(sample.evidence.recovery!)];
         if (assessed.some(line => !latest.includes(line))) report.push('监控判定使用的样本。', ...assessed);
       }
-      summary.push(...summaryFacts(available.backlog, available.recovery));
-      if (faults && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
-      summary.push('读取发起时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
+      let summaryBacklog = available.backlog;
+      if (supplement?.status === 'matched' && !available.backlog.some(row => row.channel === supplement.channel && row.at >= supplement.row.at)) {
+        summaryBacklog = [...available.backlog.filter(row => row.channel !== supplement.channel), supplement.row];
+      }
+      summary.push(...summaryFacts(summaryBacklog, available.recovery));
+      if (summaryBacklog !== available.backlog) summary.push('样本含诊断补读。');
+      if (faults && !summaryBacklog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
+      summary.push('读取发起时间 ' + timestamp(sample.observed));
       if (supplement && sample.evidenceThrough !== null) {
         report.push('', `诊断补读 · ${channelLabels[supplement.channel]}`,
           `原截止点 ${timestamp(sample.evidenceThrough)} · 补读至 ${timestamp(supplement.through)}`);

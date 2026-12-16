@@ -3091,7 +3091,9 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   const [notice] = delivered;
   assert.equal(notice!.chat, h.admission.scope.chat);
   assert.match(notice!.options!.matterCard!.title, /需人工核对/);
-  assert.match(notice!.options!.matterCard!.refund!.summary, /本轮恢复证据不足[\s\S]*支付宝待处理 0/);
+  const summary = notice!.options!.matterCard!.refund!.summary;
+  assert.match(summary, /本轮恢复证据不足[\s\S]*支付宝待处理 0 · 微信支付待处理 1/);
+  assert.match(summary, /样本时间 1970-01-01T00:31:38Z 至 1970-01-01T00:31:44Z\n样本含诊断补读。/);
   assert.match(notice!.text, /诊断补读 · 微信支付/);
   assert.match(notice!.text, /支付宝 · 待处理 0/);
   assert.match(notice!.text, /微信支付 · 待处理 1/);
@@ -3455,7 +3457,7 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     Object.assign(sdk, { client: { im: { v1: { message: {
       reply: async () => {
         attempts++;
-        assert.equal(state.pendingRefundReference(quote), true);
+        assert.equal(state.refundReferenceUncertainty(quote), 'pending');
         if (!providerCode) throw Error('Unconfirmed reply');
         return { code: providerCode };
       },
@@ -3467,12 +3469,12 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
     state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
       title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
-    assert.equal(state.pendingRefundReference(quote), false);
+    assert.equal(state.refundReferenceUncertainty(quote), undefined);
     state.send(chat, '后续任务通知');
     const outbox = new Outbox(state, sdk);
     await outbox.flush();
     assert.equal(attempts, 1);
-    assert.equal(state.pendingRefundReference(quote), code === undefined || code === 230049);
+    assert.equal(state.refundReferenceUncertainty(quote), code === undefined || code === 230049 ? 'pending' : undefined);
     assert.deepEqual(sent, []);
     await outbox.flush();
     assert.equal(attempts, 1);
@@ -3492,9 +3494,11 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       providerCode = 230011;
       await outbox.flush();
       assert.equal(attempts, 2);
-      assert.equal(state.pendingRefundReference(quote), false);
+      assert.equal(state.refundReferenceUncertainty(quote), 'settled');
       assert.equal(sent.length, 1);
       assert.equal(state.drainStatus().outbox, 0);
+      assert.equal(h.interactions.receive(quote).status, 'matter-choice');
+      assert.equal(h.admission.store.requestForMessage(quote), undefined);
       const audit = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
       try {
         const refusal = audit.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards').get();
