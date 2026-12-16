@@ -50,6 +50,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** the result SHALL retain the source matter for future quotations
 - **AND** the outbox SHALL persist the standalone route before sending and retry that route with the same delivery identifier
 - **AND** an attempt on the standalone route SHALL have its own send boundary for uncertainty
+- **AND** authentication failure before the message POST SHALL leave the latest attempt unsent
 
 #### Scenario: A reservation or result projection fails
 - **WHEN** a snapshot cannot be recorded or its result cannot be queued for delivery
@@ -58,6 +59,10 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: An owner-requested read is slow
 - **WHEN** a recheck is still reading its evidence
 - **THEN** scheduled automatic observation SHALL continue on its existing cycle
+
+#### Scenario: Multiple rechecks are overdue
+- **WHEN** the active observer has several due reservations
+- **THEN** a single worker SHALL drain them in sequence independently of automatic observation
 
 #### Scenario: Feishu has not accepted a recheck reply
 - **WHEN** the recheck delivery is waiting for retry after a provider error

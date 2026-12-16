@@ -946,20 +946,21 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  beginRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore: number } {
+  prepareRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore: number } {
     return this.transaction(() => {
       const row = this.db.prepare('SELECT refund_attempt_started AS attempt,refund_retry_started AS started FROM outbox WHERE id=?')
         .get(delivery) as { attempt: number; started: number } | undefined;
       if (!row) throw new Error('Refund card delivery is no longer queued');
-      const earlierUnconfirmed = row.attempt > 0;
-      const now = Date.now();
-      const started = row.started || now;
-      const deliverBefore = started + feishuMessageDeliveryWindowMs;
-      if (!earlierUnconfirmed && now < deliverBefore) {
-        this.db.prepare('UPDATE outbox SET refund_attempt_started=?,refund_retry_started=? WHERE id=?').run(now, started, delivery);
-      }
-      return { earlierUnconfirmed, deliverBefore };
+      const started = row.started || Date.now();
+      if (!row.started) this.db.prepare('UPDATE outbox SET refund_retry_started=? WHERE id=?').run(started, delivery);
+      return { earlierUnconfirmed: row.attempt > 0, deliverBefore: started + feishuMessageDeliveryWindowMs };
     });
+  }
+
+  recordRefundDeliveryDispatch(delivery: string): void {
+    const marked = this.db.prepare(`UPDATE outbox SET refund_attempt_started=CASE
+      WHEN refund_attempt_started>0 THEN refund_attempt_started ELSE ? END WHERE id=?`).run(Date.now(), delivery);
+    if (!marked.changes) throw new Error('Refund card delivery is no longer queued');
   }
 
   switchRefundReplyToStandalone(delivery: string): void {

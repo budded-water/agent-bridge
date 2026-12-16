@@ -1,3 +1,4 @@
+import { defaultHttpInstance, type Client } from '@larksuiteoapi/node-sdk';
 import { visualReceiptCard } from '../src/visual-receipt-card.js';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
@@ -3038,7 +3039,8 @@ test('refund milestones retain one private matter across failed projection ackno
     h.sent.push({ chat, text, id, options });
     const message = 'delivered-' + id;
     if (options?.matterCard?.source === 'sls-refund') {
-      options.beginRefundDeliveryAttempt?.();
+      options.prepareRefundDeliveryAttempt?.();
+      options.recordRefundDeliveryDispatch?.();
       interactedBeforeAcknowledgement = true;
       assert.equal(h.interactions.receive(h.actor('Could you explain?', { parentId: message })).status, 'matter-choice');
       assert.equal(h.interactions.receive(h.actor('/steer check recovery', { parentId: message })).status, 'rejected');
@@ -3271,6 +3273,23 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
   });
 });
 
+function mockRefundHttp(t: TestContext, sdk: Feishu, endpoints: {
+  reply?: (input: { path: { message_id: string }; data: { content: string; uuid: string } }) => Promise<unknown>;
+  create?: (input: { data: { content: string; uuid: string; receive_id: string; msg_type: string } }) => Promise<unknown>;
+}, authenticate = async () => 'fixture-token') {
+  const client = Reflect.get(sdk, 'client') as Client;
+  t.mock.method(client.tokenManager, 'getTenantAccessToken', authenticate);
+  t.mock.method(defaultHttpInstance, 'request', async (request: {
+    url: string;
+    data: { content: string; uuid: string; receive_id: string; msg_type: string };
+  }) => {
+    const reply = /\/messages\/([^/]+)\/reply$/.exec(request.url);
+    if (reply && endpoints.reply) return endpoints.reply({ path: { message_id: reply[1]! }, data: request.data });
+    if (request.url.endsWith('/messages') && endpoints.create) return endpoints.create({ data: request.data });
+    throw new Error('Unexpected Feishu request');
+  });
+}
+
 test('a confirmed refund card schedules one read and delivers one same-matter result across restarts', async t => {
   const h = setup(t);
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/sls-refund-replay.json', import.meta.url), 'utf8'));
@@ -3384,7 +3403,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
   t.after(() => sdk.close());
   let chatFallback = '';
-  Object.assign(sdk, { client: { im: { v1: { message: {
+  mockRefundHttp(t, sdk, {
     reply: async (input: { path: { message_id: string }; data: { content: string } }) => {
       assert.equal(input.path.message_id, parent);
       assert.doesNotMatch(input.data.content, /原告警消息已撤回或删除/);
@@ -3395,7 +3414,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
       chatFallback = input.data.content;
       return { code: 0, data: { message_id: 'fallback-result' } };
     },
-  } } } } });
+  });
   assert.equal(await sdk.send(result.chat, result.text, result.id,
     { replyTo: result.options?.replyTo, matterCard: result.options?.matterCard }), 'fallback-result');
   assert.match(chatFallback, /原告警消息已撤回或删除/);
@@ -3417,7 +3436,7 @@ test('a refund recheck retries the standalone fallback with the same identity af
   t.mock.method(console, 'error', () => {});
   const attempts: string[] = [];
   let replies = 0;
-  Object.assign(sdk, { client: { im: { v1: { message: {
+  mockRefundHttp(t, sdk, {
     reply: async () => { replies++; return { code: 230011 }; },
     create: async (request: { data: { uuid: string; content: string } }) => {
       assert.match(request.data.content, /原告警消息已撤回或删除/);
@@ -3425,7 +3444,7 @@ test('a refund recheck retries the standalone fallback with the same identity af
       if (attempts.length === 1) throw Error('Unconfirmed standalone delivery');
       return { code: 0, data: { message_id: 'om_result' } };
     },
-  } } } } });
+  });
   const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
   const state = h.interactions.transport.state;
   state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
@@ -3444,6 +3463,37 @@ test('a refund recheck retries the standalone fallback with the same identity af
   assert.equal(reopened.matterReference(h.actor('解读结果', { parentId: 'om_result' }))?.anchor, anchor);
 });
 
+test('the recheck worker drains overdue reservations in order while automatic observation is still reading', async t => {
+  const h = setup(t);
+  const now = Math.floor(Date.now() / 1000);
+  const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: now - 600 }, 'replay');
+  const directory = join(h.config.stateDirectory, 'sls-refund');
+  const observer = new RefundObserver(directory, config.binding);
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  observer.acceptWindow(now - 600, now - 120, [{ id: 'fire', at: now - 500, status: 'firing' }], now - 120);
+  const notice = observer.pendingNotices()[0]!;
+  const cards = [notice.card, randomUUID(), randomUUID()];
+  const database = new DatabaseSync(join(directory, 'refund-observer.db'));
+  try {
+    const previousNotice = database.prepare('INSERT INTO incident_notices(incident,state,card,projected) VALUES (?,?,?,1)');
+    previousNotice.run(notice.incident, 'needs-attention', cards[1]!);
+    previousNotice.run(notice.incident, 'resolved', cards[2]!);
+  } finally { database.close(); }
+  const parents = ['om_open', 'om_attention', 'om_resolved'];
+  cards.forEach((card, index) => assert.equal(observer.scheduleRecheck(card, notice.incident, parents[index]!, now - 3 + index), 'accepted'));
+  let finishPoll: () => void = () => {};
+  let reads = 0;
+  const slowPoll = new Promise<boolean>(resolve => { finishPoll = () => resolve(false); });
+  const monitor = new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
+    () => slowPoll, undefined, async () => { reads++; return { backlog: [] }; });
+  try {
+    monitor.start();
+    await until(() => reads === 3);
+    await drain(h);
+    assert.deepEqual(h.sent.filter(row => row.options?.matterCard?.source === 'sls-refund').map(row => row.options?.replyTo), parents);
+  } finally { finishPoll(); await monitor.close(); }
+});
+
 test('a restart before the first standalone request retains the route without inventing an earlier send', async t => {
   const h = setup(t);
   const state = h.interactions.transport.state;
@@ -3456,10 +3506,10 @@ test('a restart before the first standalone request retains the route without in
     throw Error('Process loss before standalone send');
   });
   let replies = 0, sends = 0;
-  Object.assign(sdk, { client: { im: { v1: { message: {
+  mockRefundHttp(t, sdk, {
     reply: async () => { replies++; return { code: 230011 }; },
     create: async () => { sends++; return { code: 230028 }; },
-  } } } } });
+  });
   const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
   state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
     title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
@@ -3480,6 +3530,36 @@ test('a restart before the first standalone request retains the route without in
   } finally { database.close(); }
 });
 
+test('failed Feishu authentication before a recheck POST still allows a fallback when the source is recalled', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  let authenticated = false, replies = 0, sends = 0;
+  mockRefundHttp(t, sdk, {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async () => { sends++; return { code: 0, data: { message_id: 'om_result' } }; },
+  }, async () => {
+    if (!authenticated) throw new Error('Token unavailable before send');
+    return 'fixture-token';
+  });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  assert.equal(replies, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用之前的消息', { parentId: 'om_other' })), undefined);
+  authenticated = true;
+  t.mock.timers.tick(2000);
+  await outbox.flush();
+  assert.equal(replies, 1);
+  assert.equal(sends, 1);
+  assert.equal(state.matterReference(h.actor('解释复查', { parentId: 'om_result' }))?.anchor, anchor);
+});
+
 test('refund replies and standalone messages stop retrying an unconfirmed send after the deduplication window', async t => {
   for (const standalone of [false, true]) await t.test(standalone ? 'standalone' : 'reply', async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -3489,10 +3569,10 @@ test('refund replies and standalone messages stop retrying an unconfirmed send a
     t.after(() => sdk.close());
     t.mock.method(console, 'error', () => {});
     let replies = 0, sends = 0;
-    Object.assign(sdk, { client: { im: { v1: { message: {
+    mockRefundHttp(t, sdk, {
       reply: async () => { replies++; return { code: standalone ? 230011 : 0 }; },
       create: async () => { sends++; return { code: 0 }; },
-    } } } } });
+    });
     const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
     state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
       title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
@@ -3522,7 +3602,7 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     let attempts = 0;
     let providerCode = code;
     const sent: string[] = [];
-    Object.assign(sdk, { client: { im: { v1: { message: {
+    mockRefundHttp(t, sdk, {
       reply: async () => {
         attempts++;
         assert.equal(state.refundReferenceUncertainty(quote), 'pending');
@@ -3533,7 +3613,7 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
         sent.push(input.data.content);
         return { code: 0, data: { message_id: 'om_next' } };
       },
-    } } } } });
+    });
     const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
     state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
       title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
@@ -3604,10 +3684,10 @@ test('a refund alert refused for invalid content leaves later Feishu messages de
   t.after(() => sdk.close());
   t.mock.method(console, 'error', () => {});
   const calls: string[] = [];
-  Object.assign(sdk, { client: { im: { v1: { message: { create: async ({ data }: { data: { msg_type: string } }) => {
+  mockRefundHttp(t, sdk, { create: async ({ data }: { data: { msg_type: string } }) => {
     calls.push(data.msg_type);
     return data.msg_type === 'interactive' ? { code: 230099 } : { code: 0, data: { message_id: 'om_next' } };
-  } } } } } });
+  } });
   const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
   state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
     title: '商家退款 · 告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
@@ -3649,9 +3729,9 @@ test('refund card delivery stops after persistent explicit refusals without intr
   t.after(() => sdk.close());
   t.mock.method(console, 'error', () => {});
   let replies = 0;
-  Object.assign(sdk, { client: { im: { v1: { message: {
+  mockRefundHttp(t, sdk, {
     reply: async () => { replies++; return { code: 230027 }; },
-  } } } } });
+  });
   const id = randomUUID(), anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
   state.enqueueRefundMatter({ id, tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
     title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');

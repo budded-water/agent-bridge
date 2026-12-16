@@ -139,7 +139,7 @@ const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} 
 
 export class Feishu implements ContextPort, ReactionPort {
   private client: lark.Client;
-  private readonly deliveryWindow = new AsyncLocalStorage<number | undefined>();
+  private readonly deliveryWindow = new AsyncLocalStorage<{ deadline?: number; recordRefundDispatch?: () => void }>();
   private socket: lark.WSClient;
   private enableGroups: boolean;
   private imageLimit: number;
@@ -158,11 +158,14 @@ export class Feishu implements ContextPort, ReactionPort {
     const sdkHttp = lark.defaultHttpInstance as unknown as SdkHttpInstance;
     const httpInstance: SdkHttpInstance = Object.create(sdkHttp);
     httpInstance.request = request => {
-      const deliverBefore = this.deliveryWindow.getStore();
-      if (deliverBefore === undefined) return sdkHttp.request(request);
+      const tracking = this.deliveryWindow.getStore();
+      if (tracking?.deadline === undefined) return sdkHttp.request(request);
       // The SDK awaits tenant authentication before dispatch. Redirects would
       // allow the HTTP client to issue a second POST after this check.
-      assertDeliveryWindow(deliverBefore);
+      assertDeliveryWindow(tracking.deadline);
+      if (request.method === 'POST' && /\/open-apis\/im\/v1\/messages(?:\/[^/]+\/reply)?$/.test(request.url ?? '')) {
+        tracking.recordRefundDispatch?.();
+      }
       const bounded = { ...request, maxRedirects: 0 };
       return sdkHttp.request(bounded);
     };
@@ -273,10 +276,10 @@ export class Feishu implements ContextPort, ReactionPort {
       }
     };
     if (replyTo && !(refundRecheck && options.refundStandalone)) {
-      const attempt = options.beginRefundDeliveryAttempt?.();
+      const attempt = options.prepareRefundDeliveryAttempt?.();
       const deadline = attempt?.deliverBefore ?? deliverBefore;
       assertDeliveryWindow(deadline);
-      const response = await this.deliveryWindow.run(deadline, () =>
+      const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
         checkRefundRejection(code);
@@ -300,9 +303,9 @@ export class Feishu implements ContextPort, ReactionPort {
     if (refundRecheck && options.matterCard) {
       content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
     }
-    const deadline = options.beginRefundDeliveryAttempt?.().deliverBefore ?? deliverBefore;
+    const deadline = options.prepareRefundDeliveryAttempt?.().deliverBefore ?? deliverBefore;
     assertDeliveryWindow(deadline);
-    const response = await this.deliveryWindow.run(deadline, () =>
+    const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
       this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
       .catch(error => {
         checkRefundRejection(Number(record(record(record(error).response).data).code ?? record(error).code));

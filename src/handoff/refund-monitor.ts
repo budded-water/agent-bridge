@@ -132,6 +132,7 @@ function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmissi
 
 export class ManagedRefundObserver {
   private timer?: NodeJS.Timeout;
+  private recheckTimer?: NodeJS.Timeout;
   private work?: Promise<void>;
   private recheckWork?: Promise<void>;
   private stopping = false;
@@ -152,6 +153,7 @@ export class ManagedRefundObserver {
   start(): void {
     if (this.work || this.timer || this.stopping) throw Error('SLS refund observer already started or stopped');
     this.schedule();
+    this.scheduleRechecks();
   }
 
   private schedule(): void {
@@ -163,10 +165,16 @@ export class ManagedRefundObserver {
       this.work = undefined;
       if (!this.stopping) {
         this.timer = setTimeout(() => { this.timer = undefined; this.schedule(); }, delay);
-        this.recheckWork ??= this.recheck().catch(() => {
-          console.error('SLS refund recheck unavailable; retained state will be retried');
-        }).finally(() => { this.recheckWork = undefined; });
       }
+    });
+  }
+
+  private scheduleRechecks(): void {
+    this.recheckWork = this.recheck().catch(() => {
+      console.error('SLS refund recheck unavailable; retained state will be retried');
+    }).finally(() => {
+      this.recheckWork = undefined;
+      if (!this.stopping) this.recheckTimer = setTimeout(() => this.scheduleRechecks(), retryMs);
     });
   }
 
@@ -184,18 +192,17 @@ export class ManagedRefundObserver {
   }
 
   private async recheck(): Promise<void> {
-    if (!this.canContinue() || !this.admission.ownerPrivateChatConfirmed()) return;
-    const now = Math.floor(Date.now() / 1000);
-    const due = this.observer.nextRecheck(now);
-    if (due) {
+    while (this.canContinue() && this.admission.ownerPrivateChatConfirmed()) {
+      projectRefundRechecks(this.observer, this.admission, this.transport);
+      const now = Math.floor(Date.now() / 1000);
+      const due = this.observer.nextRecheck(now);
+      if (!due) return;
       const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
       const through = now - logDelaySeconds;
       const evidence = await this.readRecheck(this.config, from, through);
       this.assertHeld();
       this.observer.recordRecheck(due, now, from, through, evidence, Math.floor(Date.now() / 1000));
-      if (!this.canContinue()) return;
     }
-    projectRefundRechecks(this.observer, this.admission, this.transport);
   }
 
   private async subscriptionCycle(queue: RefundQueue): Promise<void> {
@@ -222,6 +229,7 @@ export class ManagedRefundObserver {
     if (this.stopping) { await Promise.all([this.work, this.recheckWork]); return; }
     this.stopping = true;
     clearTimeout(this.timer);
+    clearTimeout(this.recheckTimer);
     await Promise.all([this.work, this.recheckWork]);
     this.observer.close();
   }
