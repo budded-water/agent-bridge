@@ -134,8 +134,9 @@ export class MatterStore {
   }
 
   latestOrdinary(scope: Scope, after: number, filter: { inMatter?: string; outsideMatter?: string } = {}) {
+    // Queued replies append to input. Its byte length detects appends beyond the excerpt or an embedded NUL.
     return this.db.prepare(`SELECT CASE WHEN c.title IS NULL THEN ? ELSE c.id END AS choice, c.title,
-      r.id AS request, length(r.input) AS inputLength, substr(r.input,1,160) AS excerpt
+      r.id AS request, length(CAST(r.input AS BLOB)) AS inputBytes, substr(r.input,1,160) AS excerpt
       FROM requests r JOIN submissions s ON s.request=r.id JOIN conversations c ON c.id=r.conversation
       WHERE c.owner=? AND c.project=? AND r.rowid>? AND json_extract(r.message,'$.chatType')='p2p'
       AND c.id=COALESCE(?,c.id)
@@ -146,7 +147,7 @@ export class MatterStore {
       AND NOT EXISTS (SELECT 1 FROM browser_retries WHERE execution=r.execution)
       ORDER BY r.rowid DESC LIMIT 1`).get(DEFAULT_MATTER, scope.owner, scope.project, after,
         filter.inMatter ?? null, filter.outsideMatter ?? null, filter.outsideMatter ?? null) as
-      { choice: string; title: string | null; request: string; inputLength: number; excerpt: string } | undefined;
+      { choice: string; title: string | null; request: string; inputBytes: number; excerpt: string } | undefined;
   }
 
   private setFocus(scope: Scope, choice: string, clarified = false): void {
