@@ -251,7 +251,7 @@ export class Feishu implements ContextPort, ReactionPort {
       : options.taskView ? taskCard(options.taskView)
       : options.approval ? approvalCard(options.approval)
       : options.visualImages ? visualReceiptCard(text, options.visualImages, options.visualReview) : undefined;
-    const content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
+    let content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
     const msg_type = card ? 'interactive' : 'post';
     const { replyTo, deliverBefore } = options;
     if (replyTo) {
@@ -267,6 +267,9 @@ export class Feishu implements ContextPort, ReactionPort {
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
       if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
+      if (options.matterCard?.source === 'sls-refund') {
+        content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
+      }
     }
     assertDeliveryWindow(deliverBefore);
     const response = await this.deliveryWindow.run(deliverBefore, () =>

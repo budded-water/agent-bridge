@@ -50,10 +50,10 @@ const jobSampleLine = (job: RecoverySample) => timestamp(job.at) + ' · ' + jobL
 export function projectRefundNotices(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
   if (admission.store.maintenance.paused || !admission.ownerPrivateChatConfirmed()) return;
   for (const notice of observer.pendingNotices()) {
-    const report = ['最后触发 ' + timestamp(notice.lastFiring)];
-    const sample = notice.observation;
+    const report = ['告警首发 ' + timestamp(notice.opened), '最后触发 ' + timestamp(notice.lastFiring)];
+    const { observation: sample, available } = notice;
     const summary = [];
-    if (!sample) summary.push('等待首轮采样。');
+    if (!sample || !available) summary.push('等待首轮采样。');
     else {
       report.push('观察时间 ' + timestamp(sample.observed));
       if (sample.state === 'unavailable') {
@@ -65,11 +65,15 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
         report.push('已观测到以下异常。');
         report.push(...sample.diagnosis.backlog.map(sampleLine));
         if (sample.diagnosis.recovery) report.push(jobSampleLine(sample.diagnosis.recovery));
-        summary.push(...summaryFacts(sample.diagnosis.backlog, sample.diagnosis.recovery));
-      } else if (sample.state !== 'unavailable') {
-        report.push(...sample.evidence.backlog.map(sampleLine), jobSampleLine(sample.evidence.recovery!));
-        summary.push(...summaryFacts(sample.evidence.backlog, sample.evidence.recovery));
       }
+      const current = !sample.diagnosis || sample.state === 'unavailable' ? available : { backlog: [], recovery: undefined };
+      const known = [...current.backlog.map(sampleLine), ...(current.recovery ? [jobSampleLine(current.recovery)] : [])]
+        .filter(line => !report.includes(line));
+      if (sample.diagnosis && known.length) report.push('本轮其余可用样本。');
+      report.push(...known);
+      const backlog = channels.flatMap(channel =>
+        sample.diagnosis?.backlog.find(row => row.channel === channel) ?? current.backlog.find(row => row.channel === channel) ?? []);
+      summary.push(...summaryFacts(backlog, sample.diagnosis?.recovery ?? current.recovery));
       summary.push('观察时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
@@ -94,14 +98,15 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
 }
 
 function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
-  for (const { card, incident, message, result } of observer.pendingRechecks()) {
+  for (const { card, incident, message, opened, result } of observer.pendingRechecks()) {
     const { backlog, recovery, state, reason, observed, through } = result;
     const conclusion = state === 'healthy' ? '本次聚合样本未见监控异常。' : state === 'issue' ? '本次聚合样本仍有异常。'
       : reason === 'source-query-failed' ? '本次复查查询失败。' : '本次复查的有效样本不足。';
     const timing = '复查时间 ' + timestamp(observed);
+    const origin = '对应告警首发 ' + timestamp(opened);
     const scope = '仅展示最新聚合样本。事件状态沿用自动观测结论。';
-    const summary = [conclusion, ...summaryFacts(backlog, recovery), timing].join('\n');
-    const text = [conclusion, timing, '日志取证截止 ' + timestamp(through), ...backlog.map(sampleLine),
+    const summary = [conclusion, ...summaryFacts(backlog, recovery), timing, origin].join('\n');
+    const text = [conclusion, timing, origin, '日志取证截止 ' + timestamp(through), ...backlog.map(sampleLine),
       ...(recovery ? [jobSampleLine(recovery)] : []), scope].join('\n');
     projectRefundCard(admission, transport, incident, { id: card, title: '商家退款 · 复查结果', text, refund: { summary } }, message);
     observer.recheckProjected(card);
@@ -151,17 +156,22 @@ export class ManagedRefundObserver {
   private async cycle(): Promise<void> {
     if (!this.canContinue()) return;
     if (this.admission.ownerPrivateChatConfirmed()) {
-      const now = Math.floor(Date.now() / 1000);
-      const due = this.observer.nextRecheck(now);
-      if (due) {
-        const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
-        const through = now - logDelaySeconds;
-        const evidence = await this.readRecheck(this.config, from, through);
-        this.assertHeld();
-        this.observer.recordRecheck(due, now, from, through, evidence);
+      try {
+        const now = Math.floor(Date.now() / 1000);
+        const due = this.observer.nextRecheck(now);
+        if (due) {
+          const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
+          const through = now - logDelaySeconds;
+          const evidence = await this.readRecheck(this.config, from, through);
+          this.assertHeld();
+          this.observer.recordRecheck(due, now, from, through, evidence);
+          if (!this.canContinue()) return;
+        }
+        projectRefundRechecks(this.observer, this.admission, this.transport);
+      } catch {
+        console.error('SLS refund recheck unavailable; retained state will be retried');
         if (!this.canContinue()) return;
       }
-      projectRefundRechecks(this.observer, this.admission, this.transport);
     }
     if (this.queue) return this.subscriptionCycle(this.queue);
     const caughtUp = await this.poll(this.observer, this.config, { canContinue: () => this.canContinue() });

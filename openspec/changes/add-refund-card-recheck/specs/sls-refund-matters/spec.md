@@ -26,6 +26,19 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** it SHALL deliver the result as a reply to the confirmed source message in the original incident matter
 - **AND** retrying projection SHALL use the same result card identity
 
+#### Scenario: The result cannot reply to a recalled or deleted card
+- **WHEN** Feishu explicitly reports that the original notice is unavailable
+- **THEN** the result SHALL identify that condition and the source incident's first firing time in the original private chat
+- **AND** the result SHALL retain the source matter for future quotations
+
+#### Scenario: A reservation or result projection fails
+- **WHEN** a snapshot cannot be recorded or its result cannot be queued for delivery
+- **THEN** the managed cycle SHALL continue automatic observation when it still holds valid ownership and is outside maintenance
+
+#### Scenario: An older gateway receives the new callback
+- **WHEN** a gateway that predates this change receives the snapshot button's callback
+- **THEN** the callback SHALL leave the selected matter unchanged
+
 #### Scenario: A snapshot sees healthy aggregate evidence
 - **WHEN** the snapshot's aggregate evidence shows no monitored issue
 - **THEN** the result SHALL present that observation scoped to its sampling window

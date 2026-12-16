@@ -3091,6 +3091,7 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   const [notice] = delivered;
   assert.equal(notice!.chat, h.admission.scope.chat);
   assert.match(notice!.options!.matterCard!.title, /需人工核对/);
+  assert.match(notice!.options!.matterCard!.refund!.summary, /本轮恢复证据不足[\s\S]*支付宝待处理 0/);
   assert.match(notice!.text, /诊断补读 · 微信支付/);
   assert.match(notice!.text, /支付宝 · 待处理 0/);
   assert.match(notice!.text, /微信支付 · 待处理 1/);
@@ -3205,8 +3206,9 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
       return JSON.stringify({ ...evidence, data: evidence.data.map((row: { __time__: string }) => ({ ...row, __time__: String(end - 1) })) });
     });
   let observer = new RefundObserver(directory, config.binding);
+  let automaticCycles = 0;
   const managed = () => new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
-    async () => true, undefined, read);
+    async () => { automaticCycles++; return true; }, undefined, read);
   let monitor = managed();
   t.after(() => monitor.close());
   observer.acceptWindow(frame.from, frame.to, readEvaluations(frame.evaluations, config.binding), frame.now);
@@ -3223,7 +3225,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   const elements = matterCard(notice).body.elements;
   assert.ok(elements.some(element => 'expanded' in element && element.expanded === false));
   const button = elements.flatMap(element => 'behaviors' in element ? element.behaviors : [])
-    .find(behavior => behavior?.value.recheck);
+    .find(behavior => behavior?.value.kind === 'refund_recheck');
   assert.ok(button);
   const parent = 'delivered-' + first.id;
   const raw = { schema: '2.0', app_id: 'fixture', event_id: 'request-recheck', tenant_key: notice.tenant,
@@ -3261,6 +3263,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   await settle();
   assert.deepEqual(reads, [[due - 180, due + 60]]);
   assert.equal(lostAck.mock.callCount(), 1);
+  assert.equal(automaticCycles, 1);
   assert.equal(observer.pendingRechecks().length, 1);
   assert.deepEqual(observer.report(), before);
   await monitor.close();
@@ -3279,10 +3282,30 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   assert.equal(result.options!.matterCard!.anchor, notice.anchor);
   assert.equal(result.options!.matterCard!.refund!.recheck, undefined);
   assert.match(result.options!.matterCard!.refund!.summary, /微信支付待处理 0/);
+  assert.match(result.options!.matterCard!.refund!.summary, /对应告警首发/);
   assert.match(result.text, /聚合样本未见监控异常/);
   assert.match(result.text, /日志取证截止/);
   assert.match(result.text, /事件状态沿用自动观测结论/);
   assert.doesNotMatch(result.text, /fixture-inspection|run_id/);
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  let chatFallback = '';
+  Object.assign(sdk, { client: { im: { v1: { message: {
+    reply: async (input: { path: { message_id: string }; data: { content: string } }) => {
+      assert.equal(input.path.message_id, parent);
+      assert.doesNotMatch(input.data.content, /原告警消息已撤回或删除/);
+      return { code: 230011 };
+    },
+    create: async (input: { data: { receive_id: string; content: string } }) => {
+      assert.equal(input.data.receive_id, result.chat);
+      chatFallback = input.data.content;
+      return { code: 0, data: { message_id: 'fallback-result' } };
+    },
+  } } } } });
+  assert.equal(await sdk.send(result.chat, result.text, result.id, result.options), 'fallback-result');
+  assert.match(chatFallback, /原告警消息已撤回或删除/);
+  assert.match(chatFallback, /对应告警首发/);
+  assert.match(chatFallback, /切到此事项/);
   assert.equal(h.admission.store.requests().length, 0);
   assert.equal(h.codex.calls.length, 0);
   assert.equal(monitor.scheduleRecheck(click), 'duplicate');

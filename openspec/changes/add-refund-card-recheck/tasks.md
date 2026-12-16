@@ -7,5 +7,6 @@
 ## Verification
 
 - [x] Pass local repository checks and strict validation of this OpenSpec change, with coverage of duplicate callbacks, owner scope, maintenance and restart.
-- [ ] Complete independent review and current-head CI.
 - [ ] After authorized activation, exercise a genuine owner-private mobile click and confirm due-time result delivery to the same matter.
+
+The delivery PR records the independent review and current-head CI for the source candidate.

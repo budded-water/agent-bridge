@@ -44,16 +44,17 @@ export function redactMatterPresentation(p: MatterPresentation, redact: (text: s
     ...(p.refund && { refund: { ...p.refund, summary: redact(p.refund.summary) } }) };
 }
 
-export function matterCard(p: MatterPresentation) {
+export function matterCard(p: MatterPresentation, note?: string) {
   const text = (content: string) => ({ tag: 'plain_text', content });
   const button = (label: string, choice: string, recheck?: true) => ({
     tag: 'button', type: 'default', width: 'fill', size: 'large', text: text(label),
-    behaviors: [{ type: 'callback', value: { kind: 'matter', id: p.id, choice, ...(recheck && { recheck }) } }],
+    behaviors: [{ type: 'callback', value: { kind: recheck ? 'refund_recheck' : 'matter', id: p.id, choice } }],
   });
   const refund = p.refund;
   return { schema: '2.0', config: { update_multi: true },
     header: { title: { tag: 'plain_text', content: p.title }, template: p.action === 'route' ? 'orange' : 'blue' },
     body: { padding: '12px', vertical_spacing: '8px', elements: [
+      ...(note ? [{ tag: 'div', text: text(note) }] : []),
       { tag: 'div', text: text(refund?.summary ?? p.text) },
       ...(refund ? [{ tag: 'collapsible_panel', expanded: false,
         header: { title: { tag: 'markdown', content: "<font color='blue'>**查看证据**</font>" }, padding: '12px', vertical_align: 'center',
@@ -66,11 +67,11 @@ export function matterCard(p: MatterPresentation) {
 
 export function normalizeMatterClick(input: unknown, appId: string): MatterClick | undefined {
   const e = record(input), actor = record(e.operator), context = record(e.context), action = record(e.action), value = record(action.value);
+  const recheck = value.kind === 'refund_recheck';
   if (e.schema !== '2.0' || e.app_id !== appId || e.host !== 'im_message' || !bounded(e.event_id,200) || !/^[a-zA-Z0-9_-]+$/.test(e.event_id) ||
     !bounded(e.tenant_key,200) || actor.tenant_key !== e.tenant_key || !bounded(actor.open_id,200) || !/^ou_[\w-]+$/.test(actor.open_id) ||
-    !bounded(context.open_chat_id,200) || !bounded(context.open_message_id,200) || action.tag !== 'button' || value.kind !== 'matter' ||
-    typeof value.id !== 'string' || !uuid.test(value.id) || (!target(value.choice) && value.choice !== NEW_MATTER_CHOICE) ||
-    (value.recheck !== undefined && value.recheck !== true)) return;
+    !bounded(context.open_chat_id,200) || !bounded(context.open_message_id,200) || action.tag !== 'button' || (!recheck && value.kind !== 'matter') ||
+    typeof value.id !== 'string' || !uuid.test(value.id) || (!target(value.choice) && (recheck || value.choice !== NEW_MATTER_CHOICE))) return;
   return { id: value.id, choice: value.choice, event: e.event_id, tenant: e.tenant_key, user: actor.open_id,
-    chat: context.open_chat_id, message: context.open_message_id, ...(value.recheck === true && { recheck: true }) };
+    chat: context.open_chat_id, message: context.open_message_id, ...(recheck && { recheck: true }) };
 }

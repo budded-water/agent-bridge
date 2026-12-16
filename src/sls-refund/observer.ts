@@ -177,6 +177,13 @@ function assess(evidence: Evidence, now: number, lower: number, through: number)
   return { state: signals.length ? 'issue' : 'healthy', signals };
 }
 
+function availableEvidence(evidence: Evidence, now: number, lower: number, through: number): Pick<Evidence, 'backlog' | 'recovery'> {
+  return {
+    backlog: evidence.backlogRun ? evidence.backlog.filter(row => freshBacklog(row, now, lower, through)) : [],
+    recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, now, lower, through) ? evidence.recovery : undefined,
+  };
+}
+
 function latestUnambiguous<T extends { at: number }>(samples: T[], include: (sample: T) => boolean = () => true): T | undefined {
   const counts = new Map<number, number>();
   for (const { at } of samples) counts.set(at, (counts.get(at) ?? 0) + 1);
@@ -555,12 +562,13 @@ export class RefundObserver {
         ? { backlog: disputedBacklogSamples, recovery: disputedRecoverySamples } : undefined;
       const originalBacklogSupplement = row.evidence.backlogSupplement?.status === 'matched' && backlogSupplement?.status !== 'matched'
         ? row.evidence.backlogSupplement : undefined;
-      return { slot: row.slot, observed: row.observed, evidenceThrough: row.evidenceThrough, ...assessment,
+      const observation = { slot: row.slot, observed: row.observed, evidenceThrough: row.evidenceThrough, ...assessment,
         evidence: { backlog, recovery }, ...(originalRecovery && { originalRecovery }),
         ...(originalFaultRecovery && { originalFaultRecovery }), ...(diagnosis && { diagnosis }),
         ...(originalFaultBacklog?.length && { originalFaultBacklog }), ...(disputedEvidence && { disputedEvidence }),
         ...(originalBacklogSupplement && { originalBacklogSupplement }),
         ...(backlogSupplement && { backlogSupplement }) };
+      return { observation, available: availableEvidence(evidence, row.observed, incident.opened, through) };
     });
   }
 
@@ -573,8 +581,8 @@ export class RefundObserver {
           .run(incident.id, incident.state, randomUUID());
         const { card } = this.db.prepare('SELECT card FROM incident_notices WHERE incident=? AND state=?')
           .get(incident.id, incident.state) as { card: string };
-        return { card, incident: incident.id, state: incident.state, lastFiring: incident.last_firing,
-          observation: this.observations(incident).at(-1) };
+        return { card, incident: incident.id, opened: incident.opened, state: incident.state, lastFiring: incident.last_firing,
+          ...this.observations(incident).at(-1) };
       });
     });
   }
@@ -600,16 +608,16 @@ export class RefundObserver {
     const evidence = qualifyEvidence(source, history);
     const result: RefundSnapshot = {
       ...assess(evidence, observed, from, through), observed, through,
-      backlog: evidence.backlogRun ? evidence.backlog.filter(row => freshBacklog(row, observed, from, through)) : [],
-      recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, observed, from, through) ? evidence.recovery : undefined,
+      ...availableEvidence(evidence, observed, from, through),
     };
     this.db.prepare('UPDATE refund_rechecks SET result=? WHERE source_card=? AND result IS NULL')
       .run(JSON.stringify(result), recheck.source_card);
   }
 
   pendingRechecks() {
-    return (this.db.prepare('SELECT * FROM refund_rechecks WHERE result IS NOT NULL AND projected=0 ORDER BY due,source_card LIMIT 10')
-      .all() as (RefundRecheck & { result: string })[]).map(row => ({ ...row, result: JSON.parse(row.result) as RefundSnapshot }));
+    return (this.db.prepare(`SELECT r.*, i.opened FROM refund_rechecks r JOIN incidents i ON i.id=r.incident
+      WHERE r.result IS NOT NULL AND r.projected=0 ORDER BY r.due,r.source_card LIMIT 10`)
+      .all() as (RefundRecheck & { result: string; opened: number })[]).map(row => ({ ...row, result: JSON.parse(row.result) as RefundSnapshot }));
   }
 
   recheckProjected(card: string): void {
@@ -618,7 +626,7 @@ export class RefundObserver {
 
   report() {
     const latest = this.latestIncident();
-    const observations = latest ? this.observations(latest) : [];
+    const observations = latest ? this.observations(latest).map(row => row.observation) : [];
     const evaluations = (this.db.prepare('SELECT COUNT(*) AS total FROM evaluations').get() as { total: number }).total;
     const handoffs = this.db.prepare("SELECT id,opened,last_firing AS lastFiring FROM incidents WHERE state='needs-attention' ORDER BY rowid DESC LIMIT 10").all();
     return {
