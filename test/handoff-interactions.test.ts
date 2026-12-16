@@ -3407,7 +3407,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
 });
 
 test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
-  for (const code of [230001, 230017, 230020, 230028, 230099, 99991400, undefined]) await t.test(String(code ?? 'uncertain'), async t => {
+  for (const code of [230001, 230002, 230017, 230020, 230028, 230099, 99991400, 99991401, 99991403, 230049, undefined]) await t.test(String(code ?? 'uncertain'), async t => {
     const h = setup(t);
     const state = h.interactions.transport.state;
     const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
@@ -3437,7 +3437,7 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     const outbox = new Outbox(state, sdk);
     await outbox.flush();
     assert.equal(attempts, 1);
-    assert.equal(state.pendingRefundReference(quote), code === undefined);
+    assert.equal(state.pendingRefundReference(quote), code === undefined || code === 230049);
     assert.deepEqual(sent, []);
     await outbox.flush();
     assert.equal(attempts, 1);

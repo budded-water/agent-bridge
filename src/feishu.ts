@@ -125,10 +125,13 @@ function reactionGone(value: unknown): boolean {
 export const FEISHU_START_TIMEOUT_MS = 30_000;
 export const FEISHU_HANDSHAKE_TIMEOUT_MS = 10_000;
 
-// Documented Feishu refusals for a private-chat send, excluding in-progress and missing-source outcomes.
+// Documented IM send/reply refusals and platform request limits. A missing
+// source and an in-progress reply take separate paths.
 const rejectedRefundReplies = new Set([
-  230001, 230006, 230013, 230017, 230020, 230022, 230025, 230027, 230028,
-  230034, 230035, 230038, 230050, 230053, 230075, 230099, 99991400,
+  230001, 230002, 230006, 230013, 230015, 230017, 230018, 230019, 230020,
+  230022, 230025, 230027, 230028, 230029, 230034, 230035, 230036, 230038,
+  230050, 230053, 230054, 230055, 230071, 230072, 230075, 230099, 230111, 232009,
+  99991400, 99991401, 99991403,
 ]);
 
 const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
