@@ -105,6 +105,9 @@ export class State {
       `);
       if (!(this.db.prepare('PRAGMA table_info(selections)').all() as { name: string }[]).some(column => column.name === 'revision')) this.db.exec('ALTER TABLE selections ADD COLUMN revision INTEGER DEFAULT 0');
       if (!(this.db.prepare('PRAGMA table_info(routing)').all() as { name: string }[]).some(column => column.name === 'source')) this.db.exec('ALTER TABLE routing ADD COLUMN source TEXT');
+      if (!(this.db.prepare('PRAGMA table_info(matter_cards)').all() as { name: string }[]).some(column => column.name === 'refund_delivery_error')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_error INTEGER');
+      }
       const taskColumns = this.db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
       if (!taskColumns.some(column => column.name === 'source')) this.db.exec('ALTER TABLE tasks ADD COLUMN source TEXT');
       if (!taskColumns.some(column => column.name === 'routed')) this.db.exec('ALTER TABLE tasks ADD COLUMN routed INTEGER DEFAULT 0');
@@ -927,6 +930,15 @@ export class State {
   switchRefundReplyToStandalone(delivery: string): void {
     const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1 WHERE id=?').run(delivery);
     if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
+  }
+
+  rejectRefundDelivery(delivery: string, providerCode: number): void {
+    this.transaction(() => {
+      const recorded = this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL')
+        .run(providerCode, delivery);
+      if (!recorded.changes) throw new Error('Refund recheck card is no longer queued');
+      this.db.prepare('DELETE FROM outbox WHERE id=?').run(delivery);
+    });
   }
 
   retry(delivery: Delivery, refundReplyRejected = false): void {

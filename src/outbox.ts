@@ -109,6 +109,11 @@ export class Outbox {
           this.state.visualReceiptFailed(delivery.id, 'delivery-unconfirmed');
           continue;
         }
+        if (error instanceof RefundRecheckRejected && error.permanent && !earlierRefundReplyUnconfirmed) {
+          this.state.rejectRefundDelivery(delivery.id, error.providerCode);
+          console.error('Feishu refused the refund recheck payload; failure recorded');
+          continue;
+        }
         this.state.retry(delivery, error instanceof RefundRecheckRejected && !earlierRefundReplyUnconfirmed);
         console.error('Message delivery failed; stored result will be retried');
       }

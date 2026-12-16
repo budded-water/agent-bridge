@@ -10,6 +10,8 @@ Before rollback, drain registered file acknowledgments and any attachment cleanu
 
 Managed [SLS refund observation](sls-refund-observer.md) adds an optional SQLite evidence directory to the pilot inventory. The closed-state rollback archive retains its database, along with the handoff and transport ledgers. Keep this evidence private.
 
+Drain accepted refund rechecks through the active pilot before quiescing for rollback. A terminal payload refusal is retained with the original card identity. An earlier delivery with an uncertain outcome still requires reconciliation.
+
 ## Prepare the private plan
 
 Use the actual legacy bridge configuration and registered pilot project. Select a separate pilot data directory and a fresh bundle directory whose parent already exists. The migration copies completed legacy data into the bundle and pilot transport store. Treat the bundle as private application data because it contains messages, account IDs and native execution references.

@@ -90,7 +90,11 @@ export function notificationPost(text: string, mentions: Mention[]) {
 
 export class ReplyTargetUnavailable extends Error {}
 export class VisualReplyRejected extends Error {}
-export class RefundRecheckRejected extends Error {}
+export class RefundRecheckRejected extends Error {
+  constructor(readonly providerCode: number, readonly permanent: boolean) {
+    super('Feishu refused the refund recheck delivery');
+  }
+}
 
 export function safeMentionText(text: string): string {
   let fence: Fence | undefined;

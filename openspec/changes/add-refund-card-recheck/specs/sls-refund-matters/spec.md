@@ -58,6 +58,14 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** only a confirmed missing source permits switching to standalone delivery
 - **AND** unrelated quotes SHALL remain routable when the recheck is unsent or confirmed refused and no earlier delivery is uncertain
 
+#### Scenario: A payload is permanently refused before any uncertain attempt
+- **WHEN** Feishu definitively rejects the refund recheck card payload and no earlier delivery attempt is uncertain
+- **THEN** transport SHALL retain the refusal against the card identity and settle the queued delivery
+
+#### Scenario: Rollback would strand an accepted recheck
+- **WHEN** any accepted recheck has yet to reach transport
+- **THEN** closed-state rollback SHALL require the active pilot to drain those rechecks first
+
 #### Scenario: An older gateway receives the new callback
 - **WHEN** a gateway that predates this change receives the snapshot button's callback
 - **THEN** the callback SHALL leave the selected matter unchanged

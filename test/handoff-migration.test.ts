@@ -13,6 +13,7 @@ import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
 import { pilotMaintenance } from '../src/handoff/maintenance.js';
 import { loadMigrationPlan, stageHandoff, rollbackHandoff } from '../src/handoff/migration.js';
+import { RefundObserver } from '../src/sls-refund/observer.js';
 import { acquireRoot, manageRuntime, openRuntimeControl, readFence, writePrivate, controllerFile, fenceFile } from '../src/handoff/ownership.js';
 import { CODEX_VERSION } from '../src/codex/generated/version.js';
 import { FakeCodex, until } from './helpers.js';
@@ -122,6 +123,20 @@ test('rollback treats empty additive tables as compatible with an older staged b
 
   assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
   assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
+});
+
+test('rollback requires accepted refund rechecks to reach transport before downgrading', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const observer = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  observer.acceptWindow(100, 120, [{ id: 'fire', at: 110, status: 'firing' }], 121);
+  const notice = observer.pendingNotices()[0]!;
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'om_fixture', 421), 'accepted');
+  observer.close();
+  await assert.rejects(rollbackHandoff(h.plan), /drain accepted refund rechecks/);
+  assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
 });
 
 test('rollback requires a committed attachment registration to be projected before downgrading', async t => {

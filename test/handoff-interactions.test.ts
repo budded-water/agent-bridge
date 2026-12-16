@@ -3478,7 +3478,14 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     assert.equal(attempts, 1);
     assert.equal(sent.length, 1);
     assert.match(sent[0]!, /后续任务通知/);
-    assert.equal(state.drainStatus().outbox, 1);
+    const permanentRefusal = [230001, 230028, 230099].includes(code ?? 0);
+    assert.equal(state.drainStatus().outbox, permanentRefusal ? 0 : 1);
+    if (permanentRefusal) {
+      const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+      try {
+        assert.equal(database.prepare('SELECT refund_delivery_error FROM matter_cards').get()?.refund_delivery_error, code);
+      } finally { database.close(); }
+    }
     if (code === undefined) {
       const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
       try { database.prepare('UPDATE outbox SET next=0').run(); } finally { database.close(); }
