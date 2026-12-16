@@ -9,7 +9,7 @@ import { attachImages, contextText, mentionText, postRows } from './chat-images.
 import { MAX_CONTEXT_IMAGES, MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
 import { naturalControl } from './ux.js';
 import { RECEIVED_EMOJI, type ReactionPort } from './feedback.js';
-import { markdownPost, notificationPost, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
+import { markdownPost, notificationPost, RefundRecheckRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
 import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions, type FileAttachment } from './types.js';
 import { approvalCard, normalizeApprovalClick, type ApprovalPresentation, type ApprovalView, type ApprovalClick, type CardResult } from './approval.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
@@ -254,15 +254,24 @@ export class Feishu implements ContextPort, ReactionPort {
     let content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
     const msg_type = card ? 'interactive' : 'post';
     const { replyTo, deliverBefore } = options;
+    const refundRecheck = Boolean(replyTo && options.matterCard?.source === 'sls-refund');
+    const checkRefundRejection = (code?: number) => {
+      // Explicit provider refusals prove that this attempt did not deliver a card.
+      if (refundRecheck && code !== undefined && [230017,230020,230022,230027,230028,230035,230050].includes(code)) {
+        throw new RefundRecheckRejected('Feishu refused the refund recheck delivery');
+      }
+    };
     if (replyTo) {
       assertDeliveryWindow(deliverBefore);
       const response = await this.deliveryWindow.run(deliverBefore, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
+        checkRefundRejection(code);
         if ([230011,230110].includes(code) || (options.visualImages && code === 230028)) return {code,data:undefined};
         throw error;
       });
       if (response.code === 0) return response.data?.message_id;
+      checkRefundRejection(response.code);
       if (options.visualImages && response.code === 230028) throw new VisualReplyRejected('Feishu explicitly denied visual receipt content');
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
       if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
@@ -273,7 +282,12 @@ export class Feishu implements ContextPort, ReactionPort {
     }
     assertDeliveryWindow(deliverBefore);
     const response = await this.deliveryWindow.run(deliverBefore, () =>
-      this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }));
+      this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
+      .catch(error => {
+        checkRefundRejection(Number(record(record(record(error).response).data).code ?? record(error).code));
+        throw error;
+      });
+    checkRefundRejection(response.code);
     if (response.code !== 0) throw new Error('Feishu rejected message delivery');
     return response.data?.message_id;
   }

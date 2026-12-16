@@ -185,7 +185,7 @@ function latestUnambiguous<T extends { at: number }>(samples: T[], include: (sam
 }
 
 function latestChannelSamples(source: Evidence, history: ReturnType<typeof evidenceHistory>,
-  observed: number, lower: number, through: number): BacklogSample[] {
+  observed: number, lower: number, through: number, include?: (sample: BacklogSample) => boolean): BacklogSample[] {
   const candidates: { run: string; sample: BacklogBatch }[] = source.backlogBatches
     ? Object.entries(source.backlogBatches).flatMap(([run, batch]) => Object.values(batch).map(sample => ({ run, sample })))
     : source.backlogRun ? source.backlog.map(sample => ({ run: source.backlogRun!, sample })) : [];
@@ -193,40 +193,43 @@ function latestChannelSamples(source: Evidence, history: ReturnType<typeof evide
   for (const channel of channels) {
     const eligible = candidates.filter(({ run, sample }) => sample.channel === channel &&
       !history.backlog[run]?.[channel]?.disputed && freshBacklog(sample, observed, lower, through)).map(({ sample }) => sample);
-    const latest = latestUnambiguous(eligible);
+    const latest = latestUnambiguous(eligible, include);
     if (latest) backlog.push(batchSample(latest));
   }
   return backlog;
+}
+
+function verifiedRecoveryRuns(source: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, lower: number, through: number): RecoverySample[] {
+  return Object.entries(source.recoveryBatches ?? {}).flatMap(([run, sample]) => {
+    const qualified = history.recovery[run];
+    if (!qualified || qualified.disputed || !freshRecovery(sample, observed, lower, through)) return [];
+    const result = batchSample(sample);
+    return [qualified.queryErrorsByChannel ? result : { ...result, queryErrorsByChannel: undefined }];
+  });
 }
 
 function availableEvidence(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
   observed: number, lower: number, through: number): Pick<Evidence, 'backlog' | 'recovery'> {
   return {
     backlog: latestChannelSamples(source, history, observed, lower, through),
-    recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, observed, lower, through) ? evidence.recovery : undefined,
+    recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, observed, lower, through)
+      ? evidence.recovery : latestUnambiguous(verifiedRecoveryRuns(source, history, observed, lower, through)),
   };
 }
 
 function diagnose(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
   observed: number, opened: number, through: number): Diagnosis | undefined {
-  const backlog = latestChannelSamples(source, history, observed, opened, through);
+  const backlog = latestChannelSamples(source, history, observed, opened, through, backlogHasFault);
   let recovery = evidence.recoveryRun && freshRecovery(evidence.recovery, observed, opened, through) &&
     recoveryHasFault(evidence.recovery) ? evidence.recovery : undefined;
   if (!recovery) {
-    const eligible: RecoverySample[] = [];
-    for (const [run, sample] of Object.entries(source.recoveryBatches ?? {})) {
-      const qualified = history.recovery[run];
-      if (qualified && !qualified.disputed && freshRecovery(sample, observed, opened, through)) {
-        const result = batchSample(sample);
-        eligible.push(qualified.queryErrorsByChannel ? result : { ...result, queryErrorsByChannel: undefined });
-      }
-    }
-    recovery = latestUnambiguous(eligible, recoveryHasFault);
+    recovery = latestUnambiguous(verifiedRecoveryRuns(source, history, observed, opened, through), recoveryHasFault);
   }
   const signals = issueSignals(backlog, recovery);
   if (!signals.length) return undefined;
   return {
-    backlog: backlog.filter(backlogHasFault),
+    backlog,
     recovery: signals.includes('recovery-job-unhealthy') ? recovery : undefined,
     signals,
   };
@@ -613,9 +616,12 @@ export class RefundObserver {
   recordRecheck(recheck: RefundRecheck, observed: number, from: number, through: number, source: Evidence): void {
     const history = evidenceHistory([...this.observationRows(recheck.incident), { evidence: source, observed, evidenceThrough: through }]);
     const evidence = qualifyEvidence(source, history);
+    const assessment = assess(evidence, observed, from, through);
+    const samples = assessment.state === 'unavailable'
+      ? availableEvidence(source, evidence, history, observed, from, through)
+      : { backlog: evidence.backlog, recovery: evidence.recovery };
     const result: RefundSnapshot = {
-      ...assess(evidence, observed, from, through), observed, through,
-      ...availableEvidence(source, evidence, history, observed, from, through),
+      ...assessment, ...samples, observed, through,
     };
     this.db.prepare('UPDATE refund_rechecks SET result=? WHERE source_card=? AND result IS NULL')
       .run(JSON.stringify(result), recheck.source_card);

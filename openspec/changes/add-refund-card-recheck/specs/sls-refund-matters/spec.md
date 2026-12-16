@@ -48,6 +48,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **WHEN** the recheck delivery is waiting for retry after a provider error
 - **THEN** the retained recheck reply SHALL yield to subsequent ordinary messages
 - **AND** only a confirmed missing source permits switching to standalone delivery
+- **AND** unrelated quotes SHALL remain routable when the recheck is unsent or confirmed refused and no earlier delivery is uncertain
 
 #### Scenario: An older gateway receives the new callback
 - **WHEN** a gateway that predates this change receives the snapshot button's callback

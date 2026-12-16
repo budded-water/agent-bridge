@@ -112,6 +112,9 @@ export class State {
       if (!taskColumns.some(column => column.name === 'routing_origin')) this.db.exec('ALTER TABLE tasks ADD COLUMN routing_origin TEXT');
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
+      if (!outboxColumns.some(column => column.name === 'refund_reply_unconfirmed')) {
+        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_unconfirmed INTEGER NOT NULL DEFAULT 0');
+      }
       for (const [name, definition] of Object.entries({ reply_to: 'TEXT', mentions: 'TEXT', response_task: 'TEXT', final: 'INTEGER DEFAULT 0', prompt_id: 'TEXT', approval: 'TEXT', update_message: 'TEXT', approval_view: 'TEXT', task_view: 'TEXT', review_card: 'TEXT', matter_card: 'TEXT', visual_images: 'TEXT', visual_expires: 'INTEGER', ordinary_answer: 'INTEGER NOT NULL DEFAULT 0' })) {
         if (!outboxColumns.some(column => column.name === name)) this.db.exec(`ALTER TABLE outbox ADD COLUMN ${name} ${definition}`);
       }
@@ -695,9 +698,10 @@ export class State {
 
   pendingRefundReference(message: IncomingMessage): boolean {
     if (!message.parentId) return false;
-    return Boolean(this.db.prepare(`SELECT 1 FROM matter_cards WHERE message IS NULL
-      AND json_extract(payload,'$.source')='sls-refund' AND json_extract(payload,'$.tenant')=?
-      AND json_extract(payload,'$.user')=? AND json_extract(payload,'$.chat')=? LIMIT 1`)
+    return Boolean(this.db.prepare(`SELECT 1 FROM matter_cards m JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
+      AND (o.reply_to IS NULL OR o.refund_reply_unconfirmed=1)
+      AND json_extract(m.payload,'$.source')='sls-refund' AND json_extract(m.payload,'$.tenant')=?
+      AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=? LIMIT 1`)
       .get(message.tenant, message.user, message.chat));
   }
 
@@ -910,10 +914,16 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  retry(delivery: Delivery): void {
+  beginRefundReply(delivery: string): boolean {
+    const marked = this.db.prepare('UPDATE outbox SET refund_reply_unconfirmed=1 WHERE id=? AND refund_reply_unconfirmed=0').run(delivery);
+    return !marked.changes;
+  }
+
+  retry(delivery: Delivery, refundReplyRejected = false): void {
     const attempts = delivery.attempts + 1;
-    this.db.prepare('UPDATE outbox SET attempts=?, next=? WHERE id=?').run(
-      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), delivery.id,
+    this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
+      refund_reply_unconfirmed=CASE WHEN ? THEN 0 ELSE refund_reply_unconfirmed END WHERE id=?`).run(
+      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), Number(refundReplyRejected), delivery.id,
     );
   }
 

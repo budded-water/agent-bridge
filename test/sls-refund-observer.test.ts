@@ -77,15 +77,43 @@ test('an owner recheck retains an undisputed channel without confirming incident
   const latest = samples(390);
   const [wechat, alipay] = latest.backlog;
   const evidence = { ...latest, backlog: [], backlogRun: undefined, unavailable: 'invalid-or-incomplete-source' as const,
-    backlogBatches: { disputed: { wechat_pay: { ...wechat!, disputed: true as const }, alipay: alipay! } } };
+    backlogBatches: { disputed: { wechat_pay: { ...wechat!, disputed: true as const }, alipay: alipay! } },
+    recovery: undefined, recoveryRun: undefined,
+    recoveryBatches: { previous: latest.recovery!, disputed: { ...latest.recovery!, at: 395, disputed: true as const } } };
   observer.recordRecheck(due, 461, 161, 401, evidence);
   const [completed] = observer.pendingRechecks();
   assert.ok(completed);
   assert.equal(completed.result.state, 'unavailable');
   assert.equal(completed.result.reason, 'invalid-or-incomplete-source');
   assert.deepEqual(completed.result.backlog, [alipay]);
+  assert.deepEqual(completed.result.recovery, latest.recovery);
   assert.equal(observer.nextRecheck(462), undefined);
   assert.deepEqual(observer.report(), initial);
+});
+
+test('a recheck labels the complete backlog batch that actually passed the assessment', t => {
+  const observer = setup(t).open();
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'first', at: 150, status: 'firing' }], 161);
+  const [notice] = observer.pendingNotices();
+  assert.ok(notice);
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'message', 461), 'accepted');
+  const due = observer.nextRecheck(461)!;
+  const batch = samples(390);
+  const [wechat, alipay] = batch.backlog;
+  const earlierAlipay = { ...alipay!, at: 389 };
+  const pairedEvidence = {
+    ...batch, backlog: [wechat!, earlierAlipay],
+    backlogBatches: {
+      [batch.backlogRun!]: { wechat_pay: wechat!, alipay: earlierAlipay },
+      overlapping: { alipay: { ...alipay!, pending: 1, queryable: 1, oldestSeconds: 961 } },
+    },
+  };
+  observer.recordRecheck(due, 461, 161, 401, pairedEvidence);
+  const [snapshot] = observer.pendingRechecks();
+  assert.ok(snapshot);
+  assert.equal(snapshot.result.state, 'healthy');
+  assert.deepEqual(snapshot.result.backlog, pairedEvidence.backlog);
 });
 
 test('changed evaluation identity rolls back a window and late overlaps do not create another incident', t => {

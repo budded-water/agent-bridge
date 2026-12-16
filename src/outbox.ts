@@ -2,7 +2,7 @@ import { redactMatterPresentation } from './matter-card.js';
 import type { ReviewPresentation } from './review-card.js';
 import type { DeliveryOptions } from './types.js';
 import { State, type Delivery } from './state.js';
-import { ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
+import { RefundRecheckRejected, ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
 import type { ApprovalPresentation, ApprovalView } from './approval.js';
 import { escapeTaskMarkdown, redactTaskPresentation, type TaskPresentation } from './task-card.js';
 import type { VisualAttachment, VisualReviewView } from './visual-review.js';
@@ -61,6 +61,7 @@ export class Outbox {
         return value;
       });
       if (taskView) text = taskView.text;
+      let earlierRefundReplyUnconfirmed = false;
       try {
         if (delivery.updateMessage && delivery.reviewCard) {
           if (!this.sender.updateReview) throw Error('Review card update transport unavailable');
@@ -80,6 +81,9 @@ export class Outbox {
         }
         const visualImages = delivery.visualImages ? await this.uploadVisualImages(delivery, delivery.visualImages) : undefined;
         if (delivery.visualImages && (!visualImages || this.visualReceiptExpired(delivery))) continue;
+        if (delivery.replyTo && delivery.matterCard?.source === 'sls-refund') {
+          earlierRefundReplyUnconfirmed = this.state.beginRefundReply(delivery.id);
+        }
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
           ...(delivery.visualExpires != null && { deliverBefore: delivery.visualExpires }),
@@ -99,7 +103,7 @@ export class Outbox {
           this.state.visualReceiptFailed(delivery.id, 'delivery-unconfirmed');
           continue;
         }
-        this.state.retry(delivery);
+        this.state.retry(delivery, error instanceof RefundRecheckRejected && !earlierRefundReplyUnconfirmed);
         console.error('Message delivery failed; stored result will be retried');
       }
     }

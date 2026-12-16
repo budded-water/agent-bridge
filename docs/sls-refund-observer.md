@@ -67,7 +67,7 @@ npm run sls:refund -- observe /absolute/path/to/private-state /absolute/path/to/
 
 在已确认送达的本人私聊卡片点「5 分钟后复查」，网关按原卡片登记一次预约，重复点击沿用该预约。自动观测完成本轮后，可开始一条到期复查，下一轮自动采样按其原有周期继续。结果引用原卡片并归入同一事项。飞书明确报告原卡片已撤回或删除时，结果在原私聊单独投递，并显示原告警首次触发时间和事项入口。复查回执等待重试期间，后续普通消息可继续投递。 [飞书回复错误码](https://open.larkoffice.com/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/reply)
 
-采样时间受日志延迟、维护暂停和网关在线时间影响。证据缺失或查询失败时，卡片显示原因和仍可核验的渠道样本。首屏显示最近样本，较早的异常和时间保留在证据中。恢复判定沿用自动观测，正文引用发起的任务走 Auto Loop 和 Codex。已发出的历史卡片仍可引用。见 [变更验收记录](../openspec/changes/add-refund-card-recheck/tasks.md)。
+采样时间受日志延迟、维护暂停和网关在线时间影响。证据缺失或查询失败时，卡片显示原因和仍可核验的样本。新告警卡片首屏显示最近样本，较早的异常和时间保留在证据中。有明确复查结论时，复查卡片展示该结论所依据的同批次积压记录和恢复 Job。恢复判定沿用自动观测，正文引用发起的任务走 Auto Loop 和 Codex。复查回执尚未发送或飞书明确拒绝本次发送且没有更早的未知投递时，其他引用照常处理。已发出的历史卡片仍可引用。见 [变更验收记录](../openspec/changes/add-refund-card-recheck/tasks.md)。
 
 停用时从私有配置移除 `slsRefundObserver` 后按正常网关流程重启。备份和迁移时保留稳定的观察库、`handoff.db` 和 `transport/bridge.db`。回滚归档会保留观察库，迁移到旧入口后使用兼容网关才能继续显示事项卡片。
 
