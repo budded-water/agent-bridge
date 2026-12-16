@@ -42,6 +42,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **WHEN** Feishu explicitly reports that the original notice is unavailable and no earlier reply attempt has an uncertain outcome
 - **THEN** the result SHALL identify that condition and the source incident's first firing time in the original private chat
 - **AND** the result SHALL retain the source matter for future quotations
+- **AND** the outbox SHALL persist the standalone route before sending and retry that route with the same delivery identifier
 
 #### Scenario: A reservation or result projection fails
 - **WHEN** a snapshot cannot be recorded or its result cannot be queued for delivery

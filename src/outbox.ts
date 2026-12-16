@@ -81,11 +81,16 @@ export class Outbox {
         }
         const visualImages = delivery.visualImages ? await this.uploadVisualImages(delivery, delivery.visualImages) : undefined;
         if (delivery.visualImages && (!visualImages || this.visualReceiptExpired(delivery))) continue;
-        if (delivery.replyTo && delivery.matterCard?.source === 'sls-refund') {
+        const refundRecheck = delivery.replyTo && delivery.matterCard?.source === 'sls-refund';
+        if (refundRecheck) {
           earlierRefundReplyUnconfirmed = this.state.beginRefundReply(delivery.id);
         }
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
           ...(earlierRefundReplyUnconfirmed && { earlierRefundReplyUnconfirmed }),
+          ...(refundRecheck && {
+            refundStandalone: Boolean(delivery.refundStandalone),
+            persistRefundStandalone: () => this.state.switchRefundReplyToStandalone(delivery.id),
+          }),
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
           ...(delivery.visualExpires != null && { deliverBefore: delivery.visualExpires }),
           mentions: delivery.mentions ? JSON.parse(delivery.mentions) : undefined, approval: delivery.approval, taskView, reviewCard: delivery.reviewCard,

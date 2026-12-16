@@ -3393,7 +3393,8 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
       return { code: 0, data: { message_id: 'fallback-result' } };
     },
   } } } } });
-  assert.equal(await sdk.send(result.chat, result.text, result.id, result.options), 'fallback-result');
+  assert.equal(await sdk.send(result.chat, result.text, result.id,
+    { replyTo: result.options?.replyTo, matterCard: result.options?.matterCard }), 'fallback-result');
   assert.match(chatFallback, /原告警消息已撤回或删除/);
   assert.match(chatFallback, /对应告警首发/);
   assert.match(chatFallback, /切到此事项/);
@@ -3404,6 +3405,40 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   assert.ok('request' in reply);
   assert.equal(reply.request.conversation, notice.anchor);
   assert.match(reply.request.input, /日志取证窗口/);
+});
+
+test('a refund recheck retries the standalone fallback with the same identity after restart', async t => {
+  const h = setup(t);
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const attempts: string[] = [];
+  let replies = 0;
+  Object.assign(sdk, { client: { im: { v1: { message: {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async (request: { data: { uuid: string; content: string } }) => {
+      assert.match(request.data.content, /原告警消息已撤回或删除/);
+      attempts.push(request.data.uuid);
+      if (attempts.length === 1) throw Error('Unconfirmed standalone delivery');
+      return { code: 0, data: { message_id: 'om_result' } };
+    },
+  } } } } });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  const state = h.interactions.transport.state;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  await new Outbox(state, sdk).flush();
+  assert.equal(state.drainStatus().outbox, 1);
+  await h.restart(true);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
+  try { database.prepare('UPDATE outbox SET next=0').run(); } finally { database.close(); }
+  const reopened = h.interactions.transport.state;
+  await new Outbox(reopened, sdk).flush();
+  assert.equal(replies, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(reopened.drainStatus().outbox, 0);
+  assert.equal(reopened.matterReference(h.actor('解读结果', { parentId: 'om_result' }))?.anchor, anchor);
 });
 
 test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {

@@ -270,7 +270,7 @@ export class Feishu implements ContextPort, ReactionPort {
         throw new RefundRecheckRejected('Feishu refused the refund recheck delivery');
       }
     };
-    if (replyTo) {
+    if (replyTo && !(refundRecheck && options.refundStandalone)) {
       assertDeliveryWindow(deliverBefore);
       const response = await this.deliveryWindow.run(deliverBefore, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
@@ -287,8 +287,11 @@ export class Feishu implements ContextPort, ReactionPort {
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
         if (options.earlierRefundReplyUnconfirmed) throw new Error('A prior refund recheck reply may have been delivered');
-        content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
+        options.persistRefundStandalone?.();
       }
+    }
+    if (refundRecheck && options.matterCard) {
+      content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
     }
     assertDeliveryWindow(deliverBefore);
     const response = await this.deliveryWindow.run(deliverBefore, () =>

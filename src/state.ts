@@ -23,6 +23,7 @@ export interface Delivery {
   attempts: number;
   next: number;
   replyTo?: string;
+  refundStandalone?: number;
   mentions?: string | null;
   taskId?: string;
   final?: number;
@@ -114,6 +115,9 @@ export class State {
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
       if (!outboxColumns.some(column => column.name === 'refund_reply_unconfirmed')) {
         this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_unconfirmed INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
+        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
       }
       for (const [name, definition] of Object.entries({ reply_to: 'TEXT', mentions: 'TEXT', response_task: 'TEXT', final: 'INTEGER DEFAULT 0', prompt_id: 'TEXT', approval: 'TEXT', update_message: 'TEXT', approval_view: 'TEXT', task_view: 'TEXT', review_card: 'TEXT', matter_card: 'TEXT', visual_images: 'TEXT', visual_expires: 'INTEGER', ordinary_answer: 'INTEGER NOT NULL DEFAULT 0' })) {
         if (!outboxColumns.some(column => column.name === name)) this.db.exec(`ALTER TABLE outbox ADD COLUMN ${name} ${definition}`);
@@ -779,7 +783,8 @@ export class State {
     this.db.prepare(`DELETE FROM outbox WHERE prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?))`).run(Date.now());
     // Visual supplements wait for earlier ordinary messages. A refund
     // recheck in backoff also yields to the next ordinary chat delivery.
-    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo, mentions, response_task AS taskId, final, approval,
+    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo,
+      refund_reply_standalone AS refundStandalone, mentions, response_task AS taskId, final, approval,
       update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard, matter_card AS matterCard,
       visual_images AS visualImages, visual_expires AS visualExpires FROM outbox AS current WHERE next<=?
       AND (current.visual_images IS NOT NULL OR current.visual_expires IS NOT NULL)=?
@@ -917,6 +922,11 @@ export class State {
   beginRefundReply(delivery: string): boolean {
     const marked = this.db.prepare('UPDATE outbox SET refund_reply_unconfirmed=1 WHERE id=? AND refund_reply_unconfirmed=0').run(delivery);
     return !marked.changes;
+  }
+
+  switchRefundReplyToStandalone(delivery: string): void {
+    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1 WHERE id=?').run(delivery);
+    if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
   }
 
   retry(delivery: Delivery, refundReplyRejected = false): void {
