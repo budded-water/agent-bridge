@@ -3501,8 +3501,8 @@ test('a restart before the first standalone request retains the route without in
   t.after(() => sdk.close());
   t.mock.method(console, 'error', () => {});
   const switchRoute = state.switchRefundReplyToStandalone.bind(state);
-  t.mock.method(state, 'switchRefundReplyToStandalone', (id: string) => {
-    switchRoute(id);
+  t.mock.method(state, 'switchRefundReplyToStandalone', (id: string, providerCode: number) => {
+    switchRoute(id, providerCode);
     throw Error('Process loss before standalone send');
   });
   let replies = 0, sends = 0;
@@ -3518,6 +3518,7 @@ test('a restart before the first standalone request retains the route without in
   await h.restart(true);
   const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
   try {
+    assert.equal(database.prepare('SELECT refund_delivery_error FROM matter_cards').get()?.refund_delivery_error, 230011);
     database.prepare('UPDATE outbox SET next=0').run();
     const reopened = h.interactions.transport.state;
     await new Outbox(reopened, sdk).flush();
@@ -3625,7 +3626,7 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     assert.equal(state.refundReferenceUncertainty(quote), code === undefined || code === 230049 ? 'pending' : undefined);
     assert.equal(sent.length, 1);
     assert.match(sent[0]!, /后续任务通知/);
-    const permanentRefusal = [230001, 230028, 230099].includes(code ?? 0);
+    const permanentRefusal = [230001, 230002, 230028, 230099].includes(code ?? 0);
     assert.equal(state.drainStatus().outbox, permanentRefusal ? 0 : 1);
     if (permanentRefusal) {
       const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });

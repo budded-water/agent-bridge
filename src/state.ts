@@ -961,10 +961,13 @@ export class State {
     if (!marked.changes) throw new Error('Refund card delivery is no longer queued');
   }
 
-  switchRefundReplyToStandalone(delivery: string): void {
-    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=? WHERE id=?')
-      .run(refundAttemptNotStarted, delivery);
-    if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
+  switchRefundReplyToStandalone(delivery: string, providerCode: number): void {
+    this.transaction(() => {
+      const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=? WHERE id=?')
+        .run(refundAttemptNotStarted, delivery);
+      if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL').run(providerCode, delivery);
+    });
   }
 
   settleRefundDeliveryRefusal(delivery: string, providerCode: number, earlierUnconfirmed: boolean): void {

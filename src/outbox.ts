@@ -91,7 +91,7 @@ export class Outbox {
               return attempt;
             },
             recordRefundDeliveryDispatch: () => this.state.recordRefundDeliveryDispatch(delivery.id),
-            persistRefundStandalone: () => this.state.switchRefundReplyToStandalone(delivery.id),
+            persistRefundStandalone: providerCode => this.state.switchRefundReplyToStandalone(delivery.id, providerCode),
           }),
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
           ...(delivery.visualExpires != null && { deliverBefore: delivery.visualExpires }),

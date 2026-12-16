@@ -133,7 +133,7 @@ const rejectedRefundReplies = new Set([
   230050, 230053, 230054, 230055, 230071, 230072, 230075, 230099, 230111, 232009,
   99991400, 99991401, 99991403,
 ]);
-const rejectedRefundPayloads = new Set([230001, 230022, 230025, 230028, 230054, 230055, 230099]);
+const rejectedRefundPayloads = new Set([230001, 230002, 230022, 230025, 230028, 230054, 230055, 230099]);
 
 const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
@@ -297,7 +297,7 @@ export class Feishu implements ContextPort, ReactionPort {
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
         if (attempt?.earlierUnconfirmed) throw new RefundCardRejected(response.code, true);
-        options.persistRefundStandalone?.();
+        options.persistRefundStandalone?.(response.code);
       }
     }
     if (refundRecheck && options.matterCard) {

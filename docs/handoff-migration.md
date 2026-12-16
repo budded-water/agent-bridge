@@ -12,7 +12,7 @@ Managed [SLS refund observation](sls-refund-observer.md) adds an optional SQLite
 
 Before upgrading to the refund recheck artifact, drain the old gateway's queued refund cards during the normal quiesced cutover. The old queue has no reliable first-attempt timestamp. If a refund card remains queued, the new gateway requires the previous artifact to finish its delivery before opening the new retry schema.
 
-Drain accepted refund rechecks through the active pilot before quiescing for rollback. A permanent payload refusal, disappearance of a reply target after an unconfirmed attempt, or expiry of the 55-minute retry window settles the queued card. The transport archive retains any provider refusal code and earlier uncertainty. Earlier unconfirmed delivery remains unknown and the bridge sends no replacement for it. The active pilot asks the owner to identify the matter if it cannot match a later quote to a confirmed message.
+Drain accepted refund rechecks through the active pilot before quiescing for rollback. A permanent payload refusal, disappearance of a reply target after an unconfirmed attempt, or expiry of the 55-minute retry window settles the queued card. The transport archive retains the most recent explicit provider refusal code and any earlier uncertainty. Earlier unconfirmed delivery remains unknown and the bridge sends no replacement for it. The active pilot asks the owner to identify the matter if it cannot match a later quote to a confirmed message.
 
 ## Prepare the private plan
 
