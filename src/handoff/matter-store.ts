@@ -133,17 +133,19 @@ export class MatterStore {
     if (latest?.choice !== focus.choice) return latest?.choice;
   }
 
-  latestOrdinary(scope: Scope, after: number, matter?: string) {
+  latestOrdinary(scope: Scope, after: number, filter: { inMatter?: string; outsideMatter?: string } = {}) {
     return this.db.prepare(`SELECT CASE WHEN c.title IS NULL THEN ? ELSE c.id END AS choice, c.title,
       r.id AS request, substr(r.input,1,160) AS excerpt
       FROM requests r JOIN submissions s ON s.request=r.id JOIN conversations c ON c.id=r.conversation
       WHERE c.owner=? AND c.project=? AND r.rowid>? AND json_extract(r.message,'$.chatType')='p2p'
-      AND (? IS NULL OR c.id=?)
+      AND c.id=COALESCE(?,c.id)
+      AND (? IS NULL OR c.id<>?)
       AND NOT EXISTS (SELECT 1 FROM verifications WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM repair_goals WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM permission_retries WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM browser_retries WHERE execution=r.execution)
-      ORDER BY r.rowid DESC LIMIT 1`).get(DEFAULT_MATTER, scope.owner, scope.project, after, matter ?? null, matter ?? null) as
+      ORDER BY r.rowid DESC LIMIT 1`).get(DEFAULT_MATTER, scope.owner, scope.project, after,
+        filter.inMatter ?? null, filter.outsideMatter ?? null, filter.outsideMatter ?? null) as
       { choice: string; title: string | null; request: string; excerpt: string } | undefined;
   }
 

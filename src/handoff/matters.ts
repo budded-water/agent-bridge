@@ -248,6 +248,7 @@ function editMatterChoices(candidates: Matter[], text: string): Matter[] {
 
 export class OwnerMatters {
   private intent?: { hold: string; controller: AbortController; work: Promise<void> };
+  private stopping = false;
 
   constructor(private admission: PilotAdmission, private state: State, private classifyIntent?: MatterIntentClassifier,
     private assertOwner = () => {}) {}
@@ -322,15 +323,20 @@ export class OwnerMatters {
 
   sync(): void {
     for (const notice of this.admission.store.matters.unprojectedNotices()) this.projectNotice(notice);
+    if (this.stopping) return;
     for (const held of this.admission.store.matters.unprojected()) {
       if (held.id !== this.intent?.hold) this.clarify(held);
     }
   }
 
+  stopRouting(): void {
+    this.stopping = true;
+    this.intent?.controller.abort();
+  }
+
   async close(): Promise<void> {
-    const intent = this.intent;
-    intent?.controller.abort();
-    await intent?.work;
+    this.stopRouting();
+    await this.intent?.work;
   }
 
   private clarify(held: HeldMatter): { status: 'matter-choice' | 'duplicate' } {
@@ -459,11 +465,11 @@ export class OwnerMatters {
 
     const { matters, maintenance } = this.admission.store;
     const scope = this.scope(message);
-    const current = matters.latestOrdinary(scope, 0, selected);
+    const current = matters.latestOrdinary(scope, 0, { inMatter: selected });
     // Leave the first request after explicitly creating an empty matter in that matter.
     if (!current?.title) return;
     const last = matters.latestOrdinary(scope, 0);
-    const recent = last?.choice !== selected ? last : undefined;
+    const recent = matters.latestOrdinary(scope, 0, { outsideMatter: selected });
     const other = related && related.id !== selected && related.id !== recent?.choice ? related : undefined;
     const choices = [...new Set([selected, ...[recent?.choice, other?.id].filter((id): id is string => Boolean(id)), NEW_MATTER_CHOICE])];
     const held = matters.hold(scope, message, choices);
@@ -476,7 +482,10 @@ export class OwnerMatters {
       recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: topicTitle(recent.excerpt) } : null,
       other: other?.title ?? null };
     // The saved hold is the recovery path if the gateway exits before committing a route.
-    const work = Promise.resolve().then(() => classify(summary, controller.signal)).then(decision => {
+    const work = Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return classify(summary, controller.signal);
+    }).then(decision => {
       if (controller.signal.aborted || (decision !== 'new' && decision !== 'continue')) return;
       const choice = decision === 'new' ? NEW_MATTER_CHOICE : selected;
       matters.consume(scope, held.id, choice, original => {

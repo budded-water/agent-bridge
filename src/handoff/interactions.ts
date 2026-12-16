@@ -532,6 +532,10 @@ export class PilotInteractions {
     })();
   }
 
+  stopMatterRouting(): void {
+    this.matters.stopRouting();
+  }
+
   close(): Promise<void> {
     return this.closing ??= (async () => {
       clearInterval(this.timer);

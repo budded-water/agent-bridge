@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync } from 'node:fs';
-import { classifyMatterIntent, type MatterIntentInput } from '../src/handoff/matter-intent.js';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CODEX_VERSION } from '../src/codex/generated/version.js';
+import { classifyMatterIntent, matterIntentClassifier, type MatterIntentInput } from '../src/handoff/matter-intent.js';
 import { FakeCodex, until } from './helpers.js';
 import { record } from '../src/types.js';
 
 class RoutingFixture extends FakeCodex {
+  hooksEnabled = false;
   async start() {}
   async close() { this.exit(); }
+  async request<T = unknown>(method: string, params: unknown): Promise<T> {
+    if (method === 'experimentalFeature/list') return { data: [{ name: 'hooks', enabled: this.hooksEnabled }] } as T;
+    return super.request<T>(method, params);
+  }
 }
 
 const input: MatterIntentInput = { request: '帮我看看小程序首页加载为什么慢',
@@ -24,6 +32,7 @@ test('matter intent uses an ephemeral read-only thread with bounded JSON output'
   assert.equal(thread.approvalPolicy, 'never');
   assert.equal(options.web_search, 'disabled');
   assert.equal(record(options.features).shell_tool, false);
+  assert.equal(record(options.features).hooks, false);
   const turn = client.calls.find(call => call.method === 'turn/start')!.params;
   assert.equal(turn.approvalPolicy, 'never');
   assert.deepEqual(JSON.parse((turn.input as { text: string }[])[0]!.text), input);
@@ -63,5 +72,41 @@ test('cancelling a pending intent closes the isolated app-server', async () => {
   await until(() => client.calls.some(call => call.method === 'turn/start'));
   abort.abort();
   await rejected;
+  assert.equal(client.ready, false);
+});
+
+test('the routing entry disables lifecycle hooks when launching its Codex process', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'feishu-matter-router-fixture-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'codex-fixture.cjs');
+  const ranWithHooks = join(directory, 'hooks-were-enabled');
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.includes('--version')) {
+  console.log('codex-cli ${CODEX_VERSION}');
+  process.exit(0);
+}
+if (!process.argv.includes('features.hooks=false')) fs.writeFileSync(${JSON.stringify(ranWithHooks)}, '');
+const send = value => console.log(JSON.stringify(value));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  if (!request.id) return;
+  if (request.method === 'experimentalFeature/list') return send({ id: request.id, result: { data: [{ name: 'hooks', enabled: process.argv.includes('features.hooks=false') === false }] } });
+  if (request.method === 'thread/start') return send({ id: request.id, result: { thread: { id: 'thread' } } });
+  if (request.method !== 'turn/start') return send({ id: request.id, result: {} });
+  send({ id: request.id, result: { turn: { id: 'turn' } } });
+  send({ method: 'item/completed', params: { threadId: 'thread', turnId: 'turn', item: { type: 'agentMessage', text: '{"kind":"new"}' } } });
+  send({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } } });
+});
+`, { mode: 0o700 });
+  assert.equal(await matterIntentClassifier(executable)(input, new AbortController().signal), 'new');
+  assert.equal(existsSync(ranWithHooks), false);
+});
+
+test('the classifier refuses to start a thread when lifecycle hooks are still enabled', async () => {
+  const client = new RoutingFixture();
+  client.hooksEnabled = true;
+  await assert.rejects(classifyMatterIntent(client, input, new AbortController().signal), /lifecycle hooks are disabled/);
+  assert.ok(!client.calls.some(call => call.method === 'thread/start'));
   assert.equal(client.ready, false);
 });
