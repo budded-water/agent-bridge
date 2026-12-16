@@ -987,12 +987,18 @@ export class State {
     });
   }
 
-  retry(delivery: Delivery, refundReplyRejected = false): void {
+  retry(delivery: Delivery, refundRefusal?: { code: number; earlierUnconfirmed: boolean }): void {
     const attempts = delivery.attempts + 1;
-    this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
+    const postpone = () => this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
       refund_attempt_started=CASE WHEN ? THEN ? ELSE refund_attempt_started END WHERE id=?`).run(
-      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), Number(refundReplyRejected), refundAttemptNotStarted, delivery.id,
-    );
+      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)),
+      Number(refundRefusal?.earlierUnconfirmed === false), refundAttemptNotStarted, delivery.id);
+    if (!refundRefusal) { postpone(); return; }
+    this.transaction(() => {
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL')
+        .run(refundRefusal.code, delivery.id);
+      postpone();
+    });
   }
 
   reviewCard(click: ReviewClick): ReviewPresentation | undefined {

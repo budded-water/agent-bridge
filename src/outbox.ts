@@ -118,7 +118,9 @@ export class Outbox {
             : 'Feishu refused the refund card payload; failure recorded');
           continue;
         }
-        this.state.retry(delivery, error instanceof RefundCardRejected && !earlierRefundDeliveryUnconfirmed);
+        this.state.retry(delivery, error instanceof RefundCardRejected
+          ? { code: error.providerCode, earlierUnconfirmed: earlierRefundDeliveryUnconfirmed }
+          : undefined);
         console.error('Message delivery failed; stored result will be retried');
       }
     }

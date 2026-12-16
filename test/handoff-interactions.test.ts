@@ -3746,8 +3746,9 @@ test('refund card delivery stops after persistent explicit refusals without intr
   assert.equal(state.refundReferenceUncertainty(h.actor('引用另一条消息', { parentId: 'om_other' })), undefined);
   const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
   try {
-    const expired = database.prepare('SELECT refund_delivery_expired_at,refund_delivery_unconfirmed FROM matter_cards WHERE id=?').get(id);
+    const expired = database.prepare('SELECT refund_delivery_expired_at,refund_delivery_error,refund_delivery_unconfirmed FROM matter_cards WHERE id=?').get(id);
     assert.equal(expired?.refund_delivery_expired_at, Date.now());
+    assert.equal(expired?.refund_delivery_error, 230027);
     assert.equal(expired?.refund_delivery_unconfirmed, 0);
   } finally { database.close(); }
 });
