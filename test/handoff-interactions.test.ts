@@ -3574,6 +3574,13 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       const steer = h.actor('/steer 核对当前证据');
       assert.equal(h.interactions.receive(steer).status, 'control');
       assert.equal(h.interactions.receive(h.actor('/steer 保留原范围', { parentId: steer.id })).status, 'control');
+      state.send(chat, '任务详情', { taskId: active.request.execution,
+        taskView: { id: randomUUID(), execution: active.request.execution, tenant, user, chat, text: '任务详情' } });
+      await drain(h);
+      const detail = h.sent.find(row => row.options?.taskView?.execution === active.request.execution);
+      assert.ok(detail);
+      const taskQuote = h.interactions.receive(h.actor('请整理当前输出', { parentId: 'delivered-' + detail.id }));
+      assert.ok('request' in taskQuote);
       await h.native.stop(); await active.running;
       h.interactions.receive(h.actor('/matter-new 样本核对'));
       const addressed = h.interactions.receive(h.actor('样本核对：统计已有证据', { parentId }));
@@ -3632,6 +3639,37 @@ test('a refund milestone in backoff delays later cards for the same incident whi
   assert.equal(state.pending(Date.now() + 60_000).length, 1);
   state.delivered(opening!.id, 'om_opening');
   assert.equal(state.pending()[0]?.body, '观测确认恢复');
+});
+
+test('refund card delivery stops after persistent explicit refusals without introducing quote uncertainty', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  let replies = 0;
+  Object.assign(sdk, { client: { im: { v1: { message: {
+    reply: async () => { replies++; return { code: 230027 }; },
+  } } } } });
+  const id = randomUUID(), anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id, tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  t.mock.timers.tick(2000);
+  await outbox.flush();
+  t.mock.timers.tick(3_600_000);
+  await outbox.flush();
+  assert.equal(replies, 2);
+  assert.equal(state.drainStatus().outbox, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用另一条消息', { parentId: 'om_other' })), undefined);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+  try {
+    const expired = database.prepare('SELECT refund_delivery_expired_at,refund_delivery_unconfirmed FROM matter_cards WHERE id=?').get(id);
+    assert.equal(expired?.refund_delivery_expired_at, Date.now());
+    assert.equal(expired?.refund_delivery_unconfirmed, 0);
+  } finally { database.close(); }
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

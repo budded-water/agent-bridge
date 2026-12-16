@@ -402,7 +402,8 @@ export class OwnerMatters {
     if (!uncertainty || !message.parentId) return;
     const parent = { ...message, id: message.parentId };
     const store = this.admission.store;
-    if (store.requestForMessage(parent) || store.control(parent) || store.retained(parent)) return;
+    if (this.state.referencedTask(parent.id, ownerKey(message)) ||
+      store.requestForMessage(parent) || store.control(parent) || store.retained(parent)) return;
     return uncertainty;
   }
 

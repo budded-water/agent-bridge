@@ -113,6 +113,9 @@ export class State {
       if (!matterCardColumns.some(column => column.name === 'refund_delivery_unconfirmed')) {
         this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_unconfirmed INTEGER NOT NULL DEFAULT 0');
       }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_expired_at')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_expired_at INTEGER');
+      }
       const taskColumns = this.db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
       if (!taskColumns.some(column => column.name === 'source')) this.db.exec('ALTER TABLE tasks ADD COLUMN source TEXT');
       if (!taskColumns.some(column => column.name === 'routed')) this.db.exec('ALTER TABLE tasks ADD COLUMN routed INTEGER DEFAULT 0');
@@ -130,6 +133,10 @@ export class State {
           throw new Error('Drain queued refund cards with the previous gateway before upgrading');
         }
         if (!hasRefundAttemptWindow) this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+        if (!outboxColumns.some(column => column.name === 'refund_retry_started')) {
+          this.db.exec(`ALTER TABLE outbox ADD COLUMN refund_retry_started INTEGER NOT NULL DEFAULT 0;
+            UPDATE outbox SET refund_retry_started=refund_attempt_started WHERE refund_attempt_started>0;`);
+        }
       });
       if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
         this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
@@ -794,7 +801,7 @@ export class State {
 
   pending(now = Date.now(), visual = false): Delivery[] {
     if (visual) this.expireVisualDeliveries(now);
-    else this.expireUnconfirmedRefundDeliveries(now);
+    else this.expireRefundDeliveries(now);
     this.queueCardUpdates(Date.now());
     // A delayed status must never appear after its task has finished.
     this.db.prepare(`DELETE FROM outbox WHERE task IS NOT NULL AND task IN
@@ -941,12 +948,17 @@ export class State {
 
   beginRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore: number } {
     return this.transaction(() => {
-      const row = this.db.prepare('SELECT refund_attempt_started AS started FROM outbox WHERE id=?').get(delivery) as { started: number } | undefined;
+      const row = this.db.prepare('SELECT refund_attempt_started AS attempt,refund_retry_started AS started FROM outbox WHERE id=?')
+        .get(delivery) as { attempt: number; started: number } | undefined;
       if (!row) throw new Error('Refund card delivery is no longer queued');
-      const earlierUnconfirmed = row.started > 0;
-      const started = earlierUnconfirmed ? row.started : Date.now();
-      if (!earlierUnconfirmed) this.db.prepare('UPDATE outbox SET refund_attempt_started=? WHERE id=?').run(started, delivery);
-      return { earlierUnconfirmed, deliverBefore: started + feishuMessageDeliveryWindowMs };
+      const earlierUnconfirmed = row.attempt > 0;
+      const now = Date.now();
+      const started = row.started || now;
+      const deliverBefore = started + feishuMessageDeliveryWindowMs;
+      if (!earlierUnconfirmed && now < deliverBefore) {
+        this.db.prepare('UPDATE outbox SET refund_attempt_started=?,refund_retry_started=? WHERE id=?').run(now, started, delivery);
+      }
+      return { earlierUnconfirmed, deliverBefore };
     });
   }
 
@@ -965,11 +977,13 @@ export class State {
     });
   }
 
-  private expireUnconfirmedRefundDeliveries(now: number): void {
+  private expireRefundDeliveries(now: number): void {
     const cutoff = now - feishuMessageDeliveryWindowMs;
-    const expired = 'SELECT id FROM outbox WHERE refund_attempt_started>0 AND refund_attempt_started<=?';
+    const expired = 'SELECT id FROM outbox WHERE refund_retry_started>0 AND refund_retry_started<=?';
     this.transaction(() => {
-      this.db.prepare(`UPDATE matter_cards SET refund_delivery_unconfirmed=1 WHERE delivery IN (${expired}) AND message IS NULL`).run(cutoff);
+      this.db.prepare(`UPDATE matter_cards SET refund_delivery_expired_at=?,
+        refund_delivery_unconfirmed=(SELECT refund_attempt_started>0 FROM outbox WHERE id=matter_cards.delivery)
+        WHERE delivery IN (${expired}) AND message IS NULL`).run(now, cutoff);
       this.db.prepare(`DELETE FROM outbox WHERE id IN (${expired})`).run(cutoff);
     });
   }

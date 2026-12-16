@@ -71,9 +71,10 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **THEN** transport SHALL retain the refusal against the card identity and settle the queued delivery
 - **AND** any earlier uncertain attempt SHALL remain recorded as unconfirmed
 
-#### Scenario: The first unconfirmed send is outside the retry window
-- **WHEN** the route's first unconfirmed send is 55 minutes old
-- **THEN** transport SHALL settle the queue entry and retain its uncertainty without sending another copy
+#### Scenario: The delivery retry window expires
+- **WHEN** the card's first send attempt is 55 minutes old
+- **THEN** transport SHALL record the expiry and settle the queue entry without sending another copy
+- **AND** confirmed refusals SHALL remain distinguishable from an earlier attempt with an uncertain outcome
 - **AND** a response without a message ID SHALL leave the delivery unconfirmed
 
 #### Scenario: The previous gateway still owns queued refund deliveries
