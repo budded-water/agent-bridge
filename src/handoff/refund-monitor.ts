@@ -1,8 +1,10 @@
 import { join } from 'node:path';
+import type { CardResult } from '../approval.js';
+import { refundRecheckMinutes, type MatterClick, type MatterPresentation } from '../matter-card.js';
 import type { State } from '../state.js';
 import { ownerKey } from '../types.js';
-import { channels, RefundObserver, type BacklogSample, type RecoverySample } from '../sls-refund/observer.js';
-import { logDelaySeconds, pollRefundObserver } from '../sls-refund/poll.js';
+import { channels, evidenceMaxAgeSeconds, RefundObserver, type BacklogSample, type RecoverySample } from '../sls-refund/observer.js';
+import { logDelaySeconds, pollRefundObserver, readRefundEvidence } from '../sls-refund/poll.js';
 import type { RefundQueue } from '../sls-refund/smq.js';
 import type { ObserverConfig } from '../sls-refund/sls-source.js';
 import type { PilotAdmission } from './gateway.js';
@@ -26,29 +28,49 @@ function jobLine(job: RecoverySample): string {
   return '恢复 Job · ' + outcomes[job.outcome] + ' · 查询错误 ' + job.queryErrors + detail + ' · 推迟 ' + job.deferred;
 }
 
-export function projectRefundNotices(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
-  if (admission.store.maintenance.paused || !admission.ownerPrivateChatConfirmed()) return;
+function summaryFacts(backlog: BacklogSample[], recovery?: RecoverySample): string[] {
+  return [
+    ...(backlog.length ? [backlog.map(row => channelLabels[row.channel] + '待处理 ' + row.pending).join(' · ')] : []),
+    ...(recovery ? [jobLine(recovery)] : []),
+  ];
+}
+
+function projectRefundCard(admission: PilotAdmission, transport: State, incident: string,
+  card: Pick<MatterPresentation, 'id' | 'title' | 'text' | 'refund'>, replyTo?: string): void {
   const { tenant, operator: user, chat } = admission.scope;
   const scope = { owner: ownerKey({ tenant, user, chat }), project: admission.project };
+  const matter = admission.store.matters.ensureRefundIncident(scope, incident);
+  transport.enqueueRefundMatter({ ...card, tenant, user, chat, source: 'sls-refund', action: 'switch',
+    anchor: matter.id, choices: [{ id: matter.id, label: '切到此事项' }] }, replyTo);
+}
+
+const sampleLine = (row: BacklogSample) => timestamp(row.at) + ' · ' + backlogLine(row);
+const jobSampleLine = (job: RecoverySample) => timestamp(job.at) + ' · ' + jobLine(job);
+
+export function projectRefundNotices(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
+  if (admission.store.maintenance.paused || !admission.ownerPrivateChatConfirmed()) return;
   for (const notice of observer.pendingNotices()) {
-    const matter = admission.store.matters.ensureRefundIncident(scope, notice.incident);
     const report = ['最后触发 ' + timestamp(notice.lastFiring)];
     const sample = notice.observation;
-    if (!sample) report.push('暂未采集到复查样本。');
+    const summary = [];
+    if (!sample) summary.push('等待首轮采样。');
     else {
       report.push('观察时间 ' + timestamp(sample.observed));
       if (sample.state === 'unavailable') {
-        report.push(sample.reason === 'source-query-failed' ? '诊断查询失败。' : '本轮结案证据不足。');
+        const reason = sample.reason === 'source-query-failed' ? '本轮诊断查询失败。' : '本轮恢复证据不足。';
+        report.push(reason);
+        summary.push(reason);
       }
       if (sample.diagnosis) {
         report.push('已观测到以下异常。');
-        for (const row of sample.diagnosis.backlog) report.push(timestamp(row.at) + ' · ' + backlogLine(row));
-        if (sample.diagnosis.recovery) {
-          report.push(timestamp(sample.diagnosis.recovery.at) + ' · ' + jobLine(sample.diagnosis.recovery));
-        }
+        report.push(...sample.diagnosis.backlog.map(sampleLine));
+        if (sample.diagnosis.recovery) report.push(jobSampleLine(sample.diagnosis.recovery));
+        summary.push(...summaryFacts(sample.diagnosis.backlog, sample.diagnosis.recovery));
       } else if (sample.state !== 'unavailable') {
-        report.push(...sample.evidence.backlog.map(backlogLine), jobLine(sample.evidence.recovery!));
+        report.push(...sample.evidence.backlog.map(sampleLine), jobSampleLine(sample.evidence.recovery!));
+        summary.push(...summaryFacts(sample.evidence.backlog, sample.evidence.recovery));
       }
+      summary.push('观察时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
         report.push('', `诊断补读 · ${channelLabels[supplement.channel]}`,
@@ -63,11 +85,26 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
       }
     }
     if (notice.state === 'needs-attention') report.push('当前证据未能确认恢复。');
+    if (notice.state !== 'resolved') summary.push('聚合告警，具体订单待定位。');
 
-    const text = report.join('\n');
-    transport.enqueueRefundMatter({ id: notice.card, tenant, user, chat, title: '商家退款 · ' + milestone[notice.state],
-      text: text + '\n\n回复这张卡片可在同一事项里追问。', source: 'sls-refund', action: 'switch', anchor: matter.id, choices: [{ id: matter.id, label: '切到此事项' }] });
+    projectRefundCard(admission, transport, notice.incident, { id: notice.card, title: '商家退款 · ' + milestone[notice.state],
+      text: report.join('\n') + '\n\n回复这张卡片可在同一事项里追问。', refund: { summary: summary.join('\n'), recheck: true } });
     observer.noticeProjected(notice.card);
+  }
+}
+
+function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
+  for (const { card, incident, message, result } of observer.pendingRechecks()) {
+    const { backlog, recovery, state, reason, observed, through } = result;
+    const conclusion = state === 'healthy' ? '本次聚合样本未见监控异常。' : state === 'issue' ? '本次聚合样本仍有异常。'
+      : reason === 'source-query-failed' ? '本次复查查询失败。' : '本次复查的有效样本不足。';
+    const timing = '复查时间 ' + timestamp(observed);
+    const scope = '仅展示最新聚合样本。事件状态沿用自动观测结论。';
+    const summary = [conclusion, ...summaryFacts(backlog, recovery), timing].join('\n');
+    const text = [conclusion, timing, '日志取证截止 ' + timestamp(through), ...backlog.map(sampleLine),
+      ...(recovery ? [jobSampleLine(recovery)] : []), scope].join('\n');
+    projectRefundCard(admission, transport, incident, { id: card, title: '商家退款 · 复查结果', text, refund: { summary } }, message);
+    observer.recheckProjected(card);
   }
 }
 
@@ -78,7 +115,16 @@ export class ManagedRefundObserver {
   private retryObservationAt = 0;
 
   constructor(private observer: RefundObserver, private config: ObserverConfig, private admission: PilotAdmission,
-    private transport: State, private assertHeld: () => void, private poll = pollRefundObserver, private queue?: RefundQueue) {}
+    private transport: State, private assertHeld: () => void, private poll = pollRefundObserver, private queue?: RefundQueue,
+    private readRecheck = readRefundEvidence) {}
+
+  scheduleRecheck(click: MatterClick): CardResult {
+    if (!click.recheck || !this.canContinue() || !this.admission.ownerPrivateChatConfirmed()) return 'rejected';
+    const card = this.transport.matterCard(click);
+    if (!card?.refund?.recheck || !card.anchor) return 'rejected';
+    const due = Math.floor(Date.now() / 1000) + refundRecheckMinutes * 60;
+    return this.observer.scheduleRecheck(card.id, card.anchor, click.message, due);
+  }
 
   start(): void {
     if (this.work || this.timer || this.stopping) throw Error('SLS refund observer already started or stopped');
@@ -104,6 +150,19 @@ export class ManagedRefundObserver {
 
   private async cycle(): Promise<void> {
     if (!this.canContinue()) return;
+    if (this.admission.ownerPrivateChatConfirmed()) {
+      const now = Math.floor(Date.now() / 1000);
+      const due = this.observer.nextRecheck(now);
+      if (due) {
+        const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
+        const through = now - logDelaySeconds;
+        const evidence = await this.readRecheck(this.config, from, through);
+        this.assertHeld();
+        this.observer.recordRecheck(due, now, from, through, evidence);
+        if (!this.canContinue()) return;
+      }
+      projectRefundRechecks(this.observer, this.admission, this.transport);
+    }
     if (this.queue) return this.subscriptionCycle(this.queue);
     const caughtUp = await this.poll(this.observer, this.config, { canContinue: () => this.canContinue() });
     if (caughtUp && this.canContinue()) projectRefundNotices(this.observer, this.admission, this.transport);

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { matterCard, normalizeMatterClick, type MatterClick } from './matter-card.js';
+import { matterCard, normalizeMatterClick, refundRecheckMinutes, type MatterClick } from './matter-card.js';
 import { mkdtemp, open, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -214,6 +214,9 @@ export class Feishu implements ContextPort, ReactionPort {
                 if (click && cardAction && !this.closed) result = cardAction(click);
               }
             } catch { console.error('Card decision could not be confirmed'); }
+            if (matter?.recheck) return { toast: { type: result === 'rejected' ? 'warning' : 'info', content:
+              result === 'accepted' ? '已预约约 ' + refundRecheckMinutes + ' 分钟后复查。'
+                : result === 'duplicate' ? '这张卡片已预约过复查，结果会回到原事项。' : '当前无法预约，请核对卡片或稍后再试。' } };
             return { toast: { type: result === 'rejected' ? 'warning' : 'info', content: result === 'rejected'
               ? '请求可能已处理、过期或尚未核实，请查看任务状态。' : visual ?
                 (result === 'duplicate' ? '此决定已记录，请查看卡片状态。' : '已记录本次决定，请查看卡片进度。')

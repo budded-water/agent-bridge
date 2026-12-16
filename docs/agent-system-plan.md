@@ -100,6 +100,8 @@ The first change is [verify-codex-autoloop-execution-boundary](../openspec/chang
 
 The first bounded P4 discovery slice is the delivered [verification findings change](../openspec/changes/archive/2026-11-16-add-verification-findings/proposal.md): an owner-requested read-only view over retained verification records, with exact historical references and evidence/applicability limits. M6 activation and the genuine owner-private latest-fixture query with unchanged execution/evidence records are verified in the dated acceptance record. It does not add a mutable backlog or infer that an observation authorizes a task. The [SLS refund observer](sls-refund-observer.md) provides a bounded external read and incident replay, plus optional managed scheduling, SMQ-based SLS notification intake and owner-private matter notices. M6 verified dedicated queue intake, owner-private delivery and genuine replies through ordinary admission. Machine-triggered Codex requests remain a separate design decision. [Live evidence](live-acceptance.md#2026-11-19-m6-sls-refund-subscription)
 
+The [refund card recheck](../openspec/changes/add-refund-card-recheck/proposal.md) gives the owner the current evidence and one scheduled aggregate recheck from the incident notice. The observer owns the read-only follow-up, and an ordinary quoted task uses the existing Auto Loop admission. Source and live acceptance are recorded in the change.
+
 | Candidate | Decision for this plan | Reason |
 | --- | --- | --- |
 | Hatchet | Defer | Durable orchestration is useful, but native Codex integration is still ours and the service/database adds operating cost. Revisit for demonstrated cross-task orchestration needs. |

@@ -682,11 +682,11 @@ export class State {
     return p?.id === click.id && p.choices.some(c => c.id === click.choice) ? p : undefined;
   }
 
-  enqueueRefundMatter(card: MatterPresentation): void {
+  enqueueRefundMatter(card: MatterPresentation, replyTo?: string): void {
     if (card.source !== 'sls-refund') throw Error('Expected refund incident card');
     this.transaction(() => {
       const row = this.db.prepare('SELECT payload FROM matter_cards WHERE id=?').get(card.id) as { payload: string } | undefined;
-      if (!row) return this.send(card.chat, card.text, { matterCard: card });
+      if (!row) return this.send(card.chat, card.text, { matterCard: card, replyTo });
       const previous = parseMatterPresentation(JSON.parse(row.payload));
       if (previous.source !== card.source || previous.anchor !== card.anchor || previous.tenant !== card.tenant ||
         previous.user !== card.user || previous.chat !== card.chat) throw Error('Refund card identity conflicts');

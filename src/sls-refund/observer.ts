@@ -30,6 +30,8 @@ type ObservedEvidence = { evidence: Evidence; observed: number; evidenceThrough:
 type Incident = { id: string; opened: number; last_firing: number; detected: number; state: 'open' | 'resolved' | 'needs-attention' };
 type Slot = 0 | 1 | 2;
 export type DueSample = { incident: string; slot: Slot; firing: number; dueAt: number; evidenceThrough: number };
+type RefundRecheck = { source_card: string; incident: string; message: string; card: string; due: number };
+type RefundSnapshot = Pick<Evidence, 'backlog' | 'recovery'> & Assessment & { observed: number; through: number };
 const followups = [0, 5 * 60, 15 * 60] as const;
 export const evidenceMaxAgeSeconds = 5 * 60;
 export const backlogSupplementSeconds = 15;
@@ -250,6 +252,11 @@ export class RefundObserver {
           CREATE TABLE IF NOT EXISTS refund_closure_checks (
             incident TEXT PRIMARY KEY REFERENCES incidents(id), checkpoint INTEGER NOT NULL,
             through INTEGER NOT NULL, due INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS refund_rechecks (
+            source_card TEXT PRIMARY KEY REFERENCES incident_notices(card), incident TEXT NOT NULL REFERENCES incidents(id),
+            message TEXT NOT NULL, card TEXT NOT NULL UNIQUE, due INTEGER NOT NULL, result TEXT,
+            projected INTEGER NOT NULL DEFAULT 0
           );
         `);
         const columns = this.db.prepare('PRAGMA table_info(observations)').all() as { name: string }[];
@@ -574,6 +581,39 @@ export class RefundObserver {
 
   noticeProjected(card: string): void {
     this.db.prepare('UPDATE incident_notices SET projected=1 WHERE card=?').run(card);
+  }
+
+  scheduleRecheck(source: string, incident: string, message: string, due: number): 'accepted' | 'duplicate' | 'rejected' {
+    if (!this.db.prepare('SELECT 1 FROM incident_notices WHERE card=? AND incident=?').get(source, incident)) return 'rejected';
+    const booking = this.db.prepare(`INSERT INTO refund_rechecks (source_card, incident, message, card, due)
+      VALUES (?,?,?,?,?) ON CONFLICT(source_card) DO NOTHING`).run(source, incident, message, randomUUID(), due);
+    return booking.changes ? 'accepted' : 'duplicate';
+  }
+
+  nextRecheck(now: number): RefundRecheck | undefined {
+    return this.db.prepare('SELECT * FROM refund_rechecks WHERE due<=? AND result IS NULL ORDER BY due,source_card LIMIT 1')
+      .get(now) as RefundRecheck | undefined;
+  }
+
+  recordRecheck(recheck: RefundRecheck, observed: number, from: number, through: number, source: Evidence): void {
+    const history = evidenceHistory([...this.observationRows(recheck.incident), { evidence: source, observed, evidenceThrough: through }]);
+    const evidence = qualifyEvidence(source, history);
+    const result: RefundSnapshot = {
+      ...assess(evidence, observed, from, through), observed, through,
+      backlog: evidence.backlogRun ? evidence.backlog.filter(row => freshBacklog(row, observed, from, through)) : [],
+      recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, observed, from, through) ? evidence.recovery : undefined,
+    };
+    this.db.prepare('UPDATE refund_rechecks SET result=? WHERE source_card=? AND result IS NULL')
+      .run(JSON.stringify(result), recheck.source_card);
+  }
+
+  pendingRechecks() {
+    return (this.db.prepare('SELECT * FROM refund_rechecks WHERE result IS NOT NULL AND projected=0 ORDER BY due,source_card LIMIT 10')
+      .all() as (RefundRecheck & { result: string })[]).map(row => ({ ...row, result: JSON.parse(row.result) as RefundSnapshot }));
+  }
+
+  recheckProjected(card: string): void {
+    this.db.prepare('UPDATE refund_rechecks SET projected=1 WHERE card=?').run(card);
   }
 
   report() {

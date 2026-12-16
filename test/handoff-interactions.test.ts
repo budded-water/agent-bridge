@@ -29,7 +29,7 @@ import type { ApprovalClick, ApprovalView, ApprovalPresentation } from '../src/a
 import { ManagedRefundObserver, projectRefundNotices } from '../src/handoff/refund-monitor.js';
 import { RefundObserver } from '../src/sls-refund/observer.js';
 import { parseObserverConfig, readEvaluations, readEvidence } from '../src/sls-refund/sls-source.js';
-import { pollRefundObserver } from '../src/sls-refund/poll.js';
+import { pollRefundObserver, readRefundEvidence } from '../src/sls-refund/poll.js';
 
 class ManagedFake extends FakeCodex implements ManagedCodex {
   async start() { this.ready = true; this.generation = randomUUID(); }
@@ -3185,6 +3185,111 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
     assert.equal(h.admission.store.requests().length, 0);
     assert.equal(h.codex.calls.length, 0);
   });
+});
+
+test('a confirmed refund card schedules one read and delivers one same-matter result across restarts', async t => {
+  const h = setup(t);
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/sls-refund-replay.json', import.meta.url), 'utf8'));
+  const frame = fixture.frames[0];
+  const config = parseObserverConfig(fixture.source, 'replay');
+  const directory = join(h.config.stateDirectory, 'sls-refund');
+  const due = frame.now + 300;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: frame.now * 1000 });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  const reads: [number, number][] = [];
+  const read: typeof readRefundEvidence = (source, from, through) => readRefundEvidence(source, from, through,
+    async (_config, kind, start, end) => {
+      assert.equal(kind, 'evidence');
+      reads.push([start, end]);
+      const evidence = fixture.frames[2].evidence;
+      return JSON.stringify({ ...evidence, data: evidence.data.map((row: { __time__: string }) => ({ ...row, __time__: String(end - 1) })) });
+    });
+  let observer = new RefundObserver(directory, config.binding);
+  const managed = () => new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
+    async () => true, undefined, read);
+  let monitor = managed();
+  t.after(() => monitor.close());
+  observer.acceptWindow(frame.from, frame.to, readEvaluations(frame.evaluations, config.binding), frame.now);
+  observer.observe(observer.nextSample(frame.now)!, frame.now, readEvidence(frame.evidence));
+  const before = observer.report();
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+  await drain(h);
+  const first = h.sent.find(delivery => delivery.options?.matterCard?.source === 'sls-refund')!;
+  const notice = first.options!.matterCard!;
+  assert.match(notice.refund!.summary, /微信支付待处理 1/);
+  assert.match(notice.refund!.summary, /具体订单待定位/);
+  assert.match(first.text, /最久 961 秒/);
+  const elements = matterCard(notice).body.elements;
+  assert.ok(elements.some(element => 'expanded' in element && element.expanded === false));
+  const button = elements.flatMap(element => 'behaviors' in element ? element.behaviors : [])
+    .find(behavior => behavior?.value.recheck);
+  assert.ok(button);
+  const parent = 'delivered-' + first.id;
+  const raw = { schema: '2.0', app_id: 'fixture', event_id: 'request-recheck', tenant_key: notice.tenant,
+    host: 'im_message', operator: { tenant_key: notice.tenant, open_id: notice.user },
+    context: { open_chat_id: notice.chat, open_message_id: parent }, action: { tag: 'button', value: button.value } };
+  const click = normalizeMatterClick(raw, 'fixture')!;
+  assert.ok(click.recheck);
+  assert.equal(normalizeMatterClick(raw, 'another-app'), undefined);
+  assert.equal(monitor.scheduleRecheck({ ...click, user: 'ou_other' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, chat: 'other-chat' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, message: 'unconfirmed-card' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, choice: randomUUID() }), 'rejected');
+  assert.equal(h.interactions.matterAction(click), 'rejected');
+  h.admission.store.maintenance.quiesce();
+  assert.equal(monitor.scheduleRecheck(click), 'rejected');
+  h.admission.store.maintenance.resume();
+  assert.equal(monitor.scheduleRecheck(click), 'accepted');
+  assert.equal(monitor.scheduleRecheck({ ...click, event: 'second-press' }), 'duplicate');
+  assert.equal(observer.nextRecheck(due - 1), undefined);
+  assert.deepEqual(reads, []);
+  await monitor.close();
+
+  await h.restart(true);
+  observer = new RefundObserver(directory, config.binding);
+  monitor = managed();
+  t.mock.timers.setTime(due * 1000);
+  h.admission.store.maintenance.quiesce();
+  monitor.start();
+  await settle();
+  assert.deepEqual(reads, []);
+  h.admission.store.maintenance.resume();
+  const lostAck = t.mock.method(observer, 'recheckProjected', () => { throw Error('lost projection acknowledgement'); });
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.deepEqual(reads, [[due - 180, due + 60]]);
+  assert.equal(lostAck.mock.callCount(), 1);
+  assert.equal(observer.pendingRechecks().length, 1);
+  assert.deepEqual(observer.report(), before);
+  await monitor.close();
+
+  await h.restart(true);
+  observer = new RefundObserver(directory, config.binding);
+  monitor = managed();
+  monitor.start();
+  await settle();
+  await drain(h);
+  const results = h.sent.filter(delivery => delivery.options?.replyTo === parent);
+  assert.equal(results.length, 1);
+  assert.equal(reads.length, 1);
+  assert.equal(observer.pendingRechecks().length, 0);
+  const result = results[0]!;
+  assert.equal(result.options!.matterCard!.anchor, notice.anchor);
+  assert.equal(result.options!.matterCard!.refund!.recheck, undefined);
+  assert.match(result.options!.matterCard!.refund!.summary, /微信支付待处理 0/);
+  assert.match(result.text, /聚合样本未见监控异常/);
+  assert.match(result.text, /日志取证截止/);
+  assert.match(result.text, /事件状态沿用自动观测结论/);
+  assert.doesNotMatch(result.text, /fixture-inspection|run_id/);
+  assert.equal(h.admission.store.requests().length, 0);
+  assert.equal(h.codex.calls.length, 0);
+  assert.equal(monitor.scheduleRecheck(click), 'duplicate');
+  const reply = h.interactions.receive(h.actor('解释这次复查', { parentId: 'delivered-' + result.id }));
+  assert.ok('request' in reply);
+  assert.equal(reply.request.conversation, notice.anchor);
+  assert.match(reply.request.input, /日志取证截止/);
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

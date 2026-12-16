@@ -107,7 +107,10 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       void interactions!.flush().catch(() => {});
     },
       click => interactions!.cardAction(click), click => interactions!.taskRefresh(click), click => interactions!.reviewAction(click),
-      click => interactions!.matterAction(click), click => stopping ? 'rejected' : interactions!.visualReviewAction(click));
+      click => {
+        if (stopping) return 'rejected';
+        return click.recheck ? observer?.scheduleRecheck(click) ?? 'rejected' : interactions!.matterAction(click);
+      }, click => stopping ? 'rejected' : interactions!.visualReviewAction(click));
     if (stopping) return;
     if (refund) {
       lease.assertHeld();

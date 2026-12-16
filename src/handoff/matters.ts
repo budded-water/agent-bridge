@@ -526,6 +526,7 @@ export class OwnerMatters {
   }
 
   click(click: MatterClick): { status: CardResult; flush?: true } {
+    if (click.recheck) return { status: 'rejected' };
     const actor: IncomingMessage = { tenant: click.tenant, chat: click.chat, user: click.user, chatType: 'p2p',
       id: 'matter-switch/' + click.event, text: '', parentId: click.message };
     if (!this.owner(actor)) return { status: 'rejected' };

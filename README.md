@@ -108,7 +108,7 @@ flowchart LR
 | [Agent 系统方案](docs/agent-system-plan.md) / [P0 执行探针](docs/autoloop-p0.md) / [OpenSpec 工作流](openspec/README.md) | 维护者：阶段规划、隔离验证与一个 M6 实例的 owner 私聊验收及恢复边界 |
 | [P1 交接方案与组件](openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/README.md) | 维护者：持久化接单、原生执行、控制转发和结果投递组件；迁移与回滚工具已通过临时数据演练，已完成限定范围的 owner 私聊验收 |
 | [实施状态](docs/implementation-plan.md) / [真实验收记录](docs/live-acceptance.md) | 维护者：已实现、已观察、待验收的区别 |
-| [SLS 商家退款只读观测](docs/sls-refund-observer.md) | 维护者：SLS 告警订阅、本人私聊投递和引用续接已在 M6 验收，见 [实际记录](docs/live-acceptance.md#2026-11-19-m6-sls-refund-subscription) |
+| [SLS 商家退款只读观测](docs/sls-refund-observer.md) | 本人私聊卡片汇总事件、折叠证据并支持预约一次只读复查。SLS 订阅、投递和引用续接的 M6 验收见 [实际记录](docs/live-acceptance.md#2026-11-19-m6-sls-refund-subscription)。新卡片操作的现场验收另行记录。 |
 
 ## 配置与授权
 
