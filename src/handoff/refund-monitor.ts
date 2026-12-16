@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import type { CardResult } from '../approval.js';
-import { refundRecheckMinutes, type MatterClick, type MatterPresentation } from '../matter-card.js';
+import { matterTextLimit, refundRecheckMinutes, type MatterClick, type MatterPresentation } from '../matter-card.js';
 import type { State } from '../state.js';
 import { ownerKey } from '../types.js';
 import { channels, evidenceMaxAgeSeconds, RefundObserver, type BacklogSample, type RecoverySample } from '../sls-refund/observer.js';
@@ -36,11 +36,14 @@ function summaryFacts(backlog: BacklogSample[], recovery?: RecoverySample): stri
 }
 
 function projectRefundCard(admission: PilotAdmission, transport: State, incident: string,
-  card: Pick<MatterPresentation, 'id' | 'title' | 'text' | 'refund'>, replyTo?: string): void {
+  card: Pick<MatterPresentation, 'id' | 'title' | 'text'> & { refund: NonNullable<MatterPresentation['refund']> }, replyTo?: string): void {
   const { tenant, operator: user, chat } = admission.scope;
   const scope = { owner: ownerKey({ tenant, user, chat }), project: admission.project };
   const matter = admission.store.matters.ensureRefundIncident(scope, incident);
-  transport.enqueueRefundMatter({ ...card, tenant, user, chat, source: 'sls-refund', action: 'switch',
+  // Keep the base text readable by earlier gateways while retaining all evidence for new cards and quotes.
+  const presentation = card.text.length <= matterTextLimit ? card
+    : { ...card, text: card.refund.summary, refund: { ...card.refund, evidence: card.text } };
+  transport.enqueueRefundMatter({ ...presentation, tenant, user, chat, source: 'sls-refund', action: 'switch',
     anchor: matter.id, choices: [{ id: matter.id, label: '切到此事项' }] }, replyTo);
 }
 

@@ -4,6 +4,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 // A reserved UUID keeps saved cards readable by older gateway versions.
 export const NEW_MATTER_CHOICE = '00000000-0000-0000-0000-000000000000';
 export const refundRecheckMinutes = 5;
+export const matterTextLimit = 1000;
 const target = (v: unknown): v is string => typeof v === 'string' && (v === 'default' || (v !== NEW_MATTER_CHOICE && uuid.test(v)));
 const bounded = (v: unknown, n: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= n;
 
@@ -13,7 +14,7 @@ export interface MatterPresentation {
   choices: { id: string; label: string }[];
   anchor?: string;
   source?: 'sls-refund';
-  refund?: { summary: string; recheck?: true };
+  refund?: { summary: string; recheck?: true; evidence?: string };
 }
 export interface MatterClick {
   id: string; event: string; tenant: string; user: string; chat: string; message: string; choice: string;
@@ -24,7 +25,7 @@ export function parseMatterPresentation(input: unknown): MatterPresentation {
   const p = record(input);
   const refund = record(p.refund);
   if (typeof p.id !== 'string' || !uuid.test(p.id) || ![p.tenant,p.user,p.chat].every(v => bounded(v,200)) ||
-    !bounded(p.title,100) || !bounded(p.text,1000) || (p.action !== 'switch' && p.action !== 'route') ||
+    !bounded(p.title,100) || !bounded(p.text,matterTextLimit) || (p.action !== 'switch' && p.action !== 'route') ||
     !Array.isArray(p.choices) || p.choices.length < 1 || p.choices.length > 7 ||
     p.choices.some(choice => {
       const { id, label } = record(choice);
@@ -32,6 +33,7 @@ export function parseMatterPresentation(input: unknown): MatterPresentation {
     }) ||
     (p.source !== undefined && (p.source !== 'sls-refund' || !p.anchor || p.anchor === 'default')) ||
     (p.refund !== undefined && (p.source !== 'sls-refund' || !bounded(refund.summary, 400) ||
+      (refund.evidence !== undefined && !bounded(refund.evidence, 4000)) ||
       (refund.recheck !== undefined && refund.recheck !== true))) ||
     (p.anchor !== undefined && (p.action !== 'switch' || !target(p.anchor) || p.anchor !== record(p.choices[0]).id || p.choices.length !== 1))) {
     throw Error('Invalid matter card');
@@ -41,7 +43,8 @@ export function parseMatterPresentation(input: unknown): MatterPresentation {
 
 export function redactMatterPresentation(p: MatterPresentation, redact: (text: string) => string): MatterPresentation {
   return { ...p, title: redact(p.title), text: redact(p.text), choices: p.choices.map(c => ({ ...c, label: redact(c.label) })),
-    ...(p.refund && { refund: { ...p.refund, summary: redact(p.refund.summary) } }) };
+    ...(p.refund && { refund: { ...p.refund, summary: redact(p.refund.summary),
+      evidence: p.refund.evidence && redact(p.refund.evidence) } }) };
 }
 
 export function matterCard(p: MatterPresentation, note?: string) {
@@ -59,7 +62,7 @@ export function matterCard(p: MatterPresentation, note?: string) {
       ...(refund ? [{ tag: 'collapsible_panel', expanded: false,
         header: { title: { tag: 'markdown', content: "<font color='blue'>**查看证据**</font>" }, padding: '12px', vertical_align: 'center',
           icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', color: 'blue', size: '20px 20px' }, icon_position: 'right', icon_expanded_angle: -180 },
-        border: { color: 'grey', corner_radius: '8px' }, padding: '12px', elements: [{ tag: 'div', text: text(p.text) }] }] : []),
+        border: { color: 'grey', corner_radius: '8px' }, padding: '12px', elements: [{ tag: 'div', text: text(refund.evidence ?? p.text) }] }] : []),
       ...(refund?.recheck && p.anchor ? [button(refundRecheckMinutes + ' 分钟后复查', p.anchor, true)] : []),
       ...p.choices.map(choice => button(choice.label, choice.id)),
     ] } };

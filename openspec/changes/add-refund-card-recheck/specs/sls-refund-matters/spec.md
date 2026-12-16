@@ -14,6 +14,11 @@ New owner-private refund notice cards SHALL show the incident state, observation
 - **AND** evidence details SHALL retain the historical fault and its sample time
 - **AND** evidence details SHALL identify the complete assessed samples when those differ from the latest independently verified rows
 
+#### Scenario: The evidence exceeds the legacy card body limit
+- **WHEN** the full set of normalized details cannot fit in the legacy matter card text field
+- **THEN** the notice SHALL remain deliverable with an abbreviated legacy body
+- **AND** the current gateway SHALL retain the complete details in the expandable card and same-matter quote
+
 ### Requirement: Run a single owner-requested refund snapshot per notice
 The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from a newly delivered notice. The snapshot SHALL use the configured evidence source and the existing managed observation cycle. The snapshot SHALL NOT change the incident's automatic recovery state or submit an Agent task.
 

@@ -3101,6 +3101,43 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   assert.equal(h.codex.calls.length, 0);
 });
 
+test('long refund evidence remains deliverable, expandable and linked to the original matter', async t => {
+  const h = setup(t);
+  const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: 100 }, 'replay');
+  const observer = new RefundObserver(join(h.config.stateDirectory, 'sls-refund'), config.binding);
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 1006, [{ id: 'fire', at: 110, status: 'firing' }], 1006);
+  observer.acceptWindow(1006, 1900, [{ id: 'quiet', at: 1899, status: 'inactive' }], 2000);
+  const max = Number.MAX_SAFE_INTEGER;
+  const half = Math.floor(max / 2);
+  const backlog = (channel: 'alipay' | 'wechat_pay', at: number, issue: boolean) => ({
+    channel, at, pending: max, queryable: issue ? half : max, missing: issue ? max - half : 0, oldestSeconds: issue ? max : 899,
+  });
+  const primary = backlog('alipay', 1899, true);
+  const recovery = { at: 1899, outcome: 'completed' as const, queryErrors: 0, deferred: 0 };
+  assert.ok(observer.observe(observer.nextSample(2000)!, 2000, {
+    backlog: [primary], backlogRun: 'chosen', recovery, recoveryRun: 'latest',
+    backlogBatches: { chosen: { alipay: primary }, older: { wechat_pay: backlog('wechat_pay', 1896, true) },
+      recent: { wechat_pay: backlog('wechat_pay', 1898, false) } },
+    recoveryBatches: { latest: recovery, older: { at: 1897, outcome: 'overlap_skipped', queryErrors: max, deferred: max,
+      queryErrorsByChannel: { wechat_pay: half, alipay: max - half } } },
+    backlogSupplement: { status: 'matched', channel: 'wechat_pay', through: 1915, row: backlog('wechat_pay', 1904, true) },
+  }));
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+  await drain(h);
+  const delivered = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
+  assert.ok(delivered);
+  const presentation = delivered.options!.matterCard!;
+  assert.equal(presentation.text, presentation.refund!.summary);
+  assert.ok(presentation.refund!.evidence!.length > 1000);
+  assert.match(JSON.stringify(matterCard(presentation)), /恢复判定仍使用原截止点内的证据/);
+  const followup = h.interactions.receive(h.actor('解释这条观察', { parentId: 'delivered-' + delivered.id }));
+  assert.ok('request' in followup);
+  assert.equal(followup.request.conversation, presentation.anchor);
+  assert.match(followup.request.input, /恢复判定仍使用原截止点内的证据/);
+});
+
 test('a healthy refund observation keeps old faults and the actual assessed batch in the evidence', async t => {
   const h = setup(t);
   const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: 100 }, 'replay');

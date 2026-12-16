@@ -412,7 +412,7 @@ export class OwnerMatters {
   private submit(message: IncomingMessage, selected?: string, input?: string): Admission {
     const reference = selected ? this.state.matterReference(message) : undefined;
     if (reference?.source === 'sls-refund' && reference.anchor === selected) {
-      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + reference.text;
+      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + (reference.refund?.evidence ?? reference.text);
     }
     return this.admission.receive(message, selected && conversation(selected), input);
   }
