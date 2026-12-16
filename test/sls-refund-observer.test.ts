@@ -62,7 +62,7 @@ test('sanitized replay retains one incident across duplicate evaluation windows 
   } finally { reopened.close(); }
 });
 
-test('an owner recheck retains partial evidence without confirming incident recovery', t => {
+test('an owner recheck retains an undisputed channel without confirming incident recovery', t => {
   const observer = setup(t).open();
   t.after(() => observer.close());
   observer.acceptWindow(100, 160, [{ id: 'first', at: 150, status: 'firing' }], 161);
@@ -75,12 +75,15 @@ test('an owner recheck retains partial evidence without confirming incident reco
   const due = observer.nextRecheck(461);
   assert.ok(due);
   const latest = samples(390);
-  observer.recordRecheck(due, 461, 161, 401, { ...latest, backlog: latest.backlog.slice(0, 1) });
+  const [wechat, alipay] = latest.backlog;
+  const evidence = { ...latest, backlog: [], backlogRun: undefined, unavailable: 'invalid-or-incomplete-source' as const,
+    backlogBatches: { disputed: { wechat_pay: { ...wechat!, disputed: true as const }, alipay: alipay! } } };
+  observer.recordRecheck(due, 461, 161, 401, evidence);
   const [completed] = observer.pendingRechecks();
   assert.ok(completed);
   assert.equal(completed.result.state, 'unavailable');
-  assert.equal(completed.result.reason, 'insufficient-fresh-evidence');
-  assert.deepEqual(completed.result.backlog, latest.backlog.slice(0, 1));
+  assert.equal(completed.result.reason, 'invalid-or-incomplete-source');
+  assert.deepEqual(completed.result.backlog, [alipay]);
   assert.equal(observer.nextRecheck(462), undefined);
   assert.deepEqual(observer.report(), initial);
 });

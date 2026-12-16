@@ -66,14 +66,12 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
         report.push(...sample.diagnosis.backlog.map(sampleLine));
         if (sample.diagnosis.recovery) report.push(jobSampleLine(sample.diagnosis.recovery));
       }
-      const current = !sample.diagnosis || sample.state === 'unavailable' ? available : { backlog: [], recovery: undefined };
-      const known = [...current.backlog.map(sampleLine), ...(current.recovery ? [jobSampleLine(current.recovery)] : [])]
+      const known = [...available.backlog.map(sampleLine), ...(available.recovery ? [jobSampleLine(available.recovery)] : [])]
         .filter(line => !report.includes(line));
-      if (sample.diagnosis && known.length) report.push('本轮其余可用样本。');
+      if (sample.diagnosis && known.length) report.push('本轮最新可用样本。');
       report.push(...known);
-      const backlog = channels.flatMap(channel =>
-        sample.diagnosis?.backlog.find(row => row.channel === channel) ?? current.backlog.find(row => row.channel === channel) ?? []);
-      summary.push(...summaryFacts(backlog, sample.diagnosis?.recovery ?? current.recovery));
+      summary.push(...summaryFacts(available.backlog, available.recovery));
+      if (sample.diagnosis && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
       summary.push('观察时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
@@ -116,6 +114,7 @@ function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmissi
 export class ManagedRefundObserver {
   private timer?: NodeJS.Timeout;
   private work?: Promise<void>;
+  private recheckWork?: Promise<void>;
   private stopping = false;
   private retryObservationAt = 0;
 
@@ -143,7 +142,12 @@ export class ManagedRefundObserver {
       if (this.queue) delay = retryMs;
     }).finally(() => {
       this.work = undefined;
-      if (!this.stopping) this.timer = setTimeout(() => { this.timer = undefined; this.schedule(); }, delay);
+      if (!this.stopping) {
+        this.timer = setTimeout(() => { this.timer = undefined; this.schedule(); }, delay);
+        this.recheckWork ??= this.recheck().catch(() => {
+          console.error('SLS refund recheck unavailable; retained state will be retried');
+        }).finally(() => { this.recheckWork = undefined; });
+      }
     });
   }
 
@@ -155,27 +159,24 @@ export class ManagedRefundObserver {
 
   private async cycle(): Promise<void> {
     if (!this.canContinue()) return;
-    if (this.admission.ownerPrivateChatConfirmed()) {
-      try {
-        const now = Math.floor(Date.now() / 1000);
-        const due = this.observer.nextRecheck(now);
-        if (due) {
-          const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
-          const through = now - logDelaySeconds;
-          const evidence = await this.readRecheck(this.config, from, through);
-          this.assertHeld();
-          this.observer.recordRecheck(due, now, from, through, evidence);
-          if (!this.canContinue()) return;
-        }
-        projectRefundRechecks(this.observer, this.admission, this.transport);
-      } catch {
-        console.error('SLS refund recheck unavailable; retained state will be retried');
-        if (!this.canContinue()) return;
-      }
-    }
     if (this.queue) return this.subscriptionCycle(this.queue);
     const caughtUp = await this.poll(this.observer, this.config, { canContinue: () => this.canContinue() });
     if (caughtUp && this.canContinue()) projectRefundNotices(this.observer, this.admission, this.transport);
+  }
+
+  private async recheck(): Promise<void> {
+    if (!this.canContinue() || !this.admission.ownerPrivateChatConfirmed()) return;
+    const now = Math.floor(Date.now() / 1000);
+    const due = this.observer.nextRecheck(now);
+    if (due) {
+      const from = Math.max(this.config.binding.start, now - evidenceMaxAgeSeconds);
+      const through = now - logDelaySeconds;
+      const evidence = await this.readRecheck(this.config, from, through);
+      this.assertHeld();
+      this.observer.recordRecheck(due, now, from, through, evidence);
+      if (!this.canContinue()) return;
+    }
+    projectRefundRechecks(this.observer, this.admission, this.transport);
   }
 
   private async subscriptionCycle(queue: RefundQueue): Promise<void> {
@@ -199,10 +200,10 @@ export class ManagedRefundObserver {
   }
 
   async close(): Promise<void> {
-    if (this.stopping) { await this.work; return; }
+    if (this.stopping) { await Promise.all([this.work, this.recheckWork]); return; }
     this.stopping = true;
     clearTimeout(this.timer);
-    await this.work;
+    await Promise.all([this.work, this.recheckWork]);
     this.observer.close();
   }
 }

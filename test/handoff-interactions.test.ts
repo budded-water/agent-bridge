@@ -3141,8 +3141,10 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
     await drain(h);
     const original = notices()[0]?.options?.matterCard?.anchor;
     assert.ok(original);
-    assert.match(notices()[0]!.text, /00:02:50Z · 微信支付 · 待处理 1/);
-    assert.doesNotMatch(notices()[0]!.text, /支付宝|恢复 Job · 完成/);
+    const [faultDetails, currentDetails] = notices()[0]!.text.split('本轮最新可用样本。');
+    assert.match(faultDetails!, /00:02:50Z · 微信支付 · 待处理 1/);
+    assert.doesNotMatch(faultDetails!, /支付宝|恢复 Job · 完成/);
+    assert.match(currentDetails!, /支付宝 · 待处理 0/);
 
     const data = [
       row(1041, { event: 'merchant_refund_backlog', run_id: 'private-backlog', channel: 'wechat_pay',
@@ -3179,6 +3181,12 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
       assert.doesNotMatch(followup!.text, /00:17:21Z|00:17:22Z/);
     } else {
       if (!healthyFinal) assert.match(followup!.text, /00:17:21Z · 微信支付 · 待处理 1/);
+      if (healthyFinal) {
+        const summary = followup!.options!.matterCard!.refund!.summary;
+        assert.match(summary, /微信支付待处理 0 · 支付宝待处理 0/);
+        assert.match(summary, /恢复 Job · 完成 · 查询错误 0/);
+        assert.doesNotMatch(summary, /降级|查询错误 1/);
+      }
       assert.match(followup!.text, /00:17:22Z · 恢复 Job · 降级 · 查询错误 1（微信支付 1）/);
     }
     assert.match(followup!.text, /当前证据未能确认恢复/);
@@ -3198,10 +3206,12 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: frame.now * 1000 });
   const settle = () => new Promise<void>(resolve => setImmediate(resolve));
   const reads: [number, number][] = [];
+  let finishRead = () => {};
   const read: typeof readRefundEvidence = (source, from, through) => readRefundEvidence(source, from, through,
     async (_config, kind, start, end) => {
       assert.equal(kind, 'evidence');
       reads.push([start, end]);
+      await new Promise<void>(resolve => { finishRead = resolve; });
       const evidence = fixture.frames[2].evidence;
       return JSON.stringify({ ...evidence, data: evidence.data.map((row: { __time__: string }) => ({ ...row, __time__: String(end - 1) })) });
     });
@@ -3210,7 +3220,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   const managed = () => new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
     async () => { automaticCycles++; return true; }, undefined, read);
   let monitor = managed();
-  t.after(() => monitor.close());
+  t.after(() => { finishRead(); return monitor.close(); });
   observer.acceptWindow(frame.from, frame.to, readEvaluations(frame.evaluations, config.binding), frame.now);
   observer.observe(observer.nextSample(frame.now)!, frame.now, readEvidence(frame.evidence));
   const before = observer.report();
@@ -3262,8 +3272,14 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   t.mock.timers.tick(120_000);
   await settle();
   assert.deepEqual(reads, [[due - 180, due + 60]]);
-  assert.equal(lostAck.mock.callCount(), 1);
   assert.equal(automaticCycles, 1);
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.equal(automaticCycles, 2);
+  assert.equal(reads.length, 1);
+  finishRead();
+  await settle();
+  assert.equal(lostAck.mock.callCount(), 1);
   assert.equal(observer.pendingRechecks().length, 1);
   assert.deepEqual(observer.report(), before);
   await monitor.close();
@@ -3313,6 +3329,38 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   assert.ok('request' in reply);
   assert.equal(reply.request.conversation, notice.anchor);
   assert.match(reply.request.input, /日志取证截止/);
+});
+
+test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
+  for (const code of [230020, 230017, 230028]) await t.test(String(code), async t => {
+    const h = setup(t);
+    const state = h.interactions.transport.state;
+    const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+    t.after(() => sdk.close());
+    t.mock.method(console, 'error', () => {});
+    let attempts = 0;
+    const sent: string[] = [];
+    Object.assign(sdk, { client: { im: { v1: { message: {
+      reply: async () => { attempts++; return { code }; },
+      create: async (input: { data: { content: string } }) => {
+        sent.push(input.data.content);
+        return { code: 0, data: { message_id: 'om_next' } };
+      },
+    } } } } });
+    const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+    state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+      title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+    state.send(chat, '后续任务通知');
+    const outbox = new Outbox(state, sdk);
+    await outbox.flush();
+    assert.equal(attempts, 1);
+    assert.deepEqual(sent, []);
+    await outbox.flush();
+    assert.equal(attempts, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /后续任务通知/);
+    assert.equal(state.drainStatus().outbox, 1);
+  });
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

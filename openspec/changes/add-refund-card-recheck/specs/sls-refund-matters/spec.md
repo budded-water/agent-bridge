@@ -8,6 +8,11 @@ New owner-private refund notice cards SHALL show the incident state, observation
 - **THEN** the notice SHALL describe the gap and present independently verified observations with their original timing in the details
 - **AND** the notice SHALL identify aggregate evidence as insufficient for locating an individual refund
 
+#### Scenario: A recent sample and an older fault both matter
+- **WHEN** the newest verified metrics differ from an eligible historical fault in the current observation
+- **THEN** the summary SHALL show the newest verified metrics
+- **AND** evidence details SHALL retain the historical fault and its sample time
+
 ### Requirement: Run a single owner-requested refund snapshot per notice
 The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from a newly delivered notice. The snapshot SHALL use the configured evidence source and the existing managed observation cycle. The snapshot SHALL NOT change the incident's automatic recovery state or submit an Agent task.
 
@@ -34,6 +39,15 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: A reservation or result projection fails
 - **WHEN** a snapshot cannot be recorded or its result cannot be queued for delivery
 - **THEN** the managed cycle SHALL continue automatic observation when it still holds valid ownership and is outside maintenance
+
+#### Scenario: An owner-requested read is slow
+- **WHEN** a recheck is still reading its evidence
+- **THEN** scheduled automatic observation SHALL continue on its existing cycle
+
+#### Scenario: Feishu has not accepted a recheck reply
+- **WHEN** the recheck delivery is waiting for retry after a provider error
+- **THEN** the retained recheck reply SHALL yield to subsequent ordinary messages
+- **AND** only a confirmed missing source permits switching to standalone delivery
 
 #### Scenario: An older gateway receives the new callback
 - **WHEN** a gateway that predates this change receives the snapshot button's callback
