@@ -125,6 +125,29 @@ test('rollback treats empty additive tables as compatible with an older staged b
   assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
 });
 
+test('a gateway upgrade requires the old refund delivery queue to drain before starting a new retry window', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const directory = join(h.plan.pilotDirectory, 'transport');
+  const transport = new State(directory);
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '退款告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  transport.close();
+  const legacy = new DatabaseSync(join(directory, 'bridge.db'));
+  try {
+    legacy.exec('ALTER TABLE outbox DROP COLUMN refund_attempt_started');
+    assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
+    assert.ok(legacy.prepare('SELECT id FROM outbox').get());
+    legacy.prepare('UPDATE matter_cards SET message=?').run('om_delivered_by_old_gateway');
+    legacy.exec('DELETE FROM outbox');
+  } finally { legacy.close(); }
+  const upgraded = new State(directory);
+  assert.equal(upgraded.drainStatus().outbox, 0);
+  upgraded.close();
+});
+
 test('rollback drains accepted refund rechecks and archives an unconfirmed delivery when its target disappears', async t => {
   const h = await fixture(t);
   await stageHandoff(h.plan);

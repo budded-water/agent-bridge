@@ -121,7 +121,13 @@ export class State {
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
       if (!outboxColumns.some(column => column.name === 'refund_attempt_started')) {
-        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+        this.transaction(() => {
+          if (outboxColumns.some(column => column.name === 'matter_card') &&
+            this.db.prepare("SELECT 1 FROM outbox WHERE json_extract(matter_card,'$.source')='sls-refund' LIMIT 1").get()) {
+            throw new Error('Drain queued refund cards with the previous gateway before upgrading');
+          }
+          this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+        });
       }
       if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
         this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');

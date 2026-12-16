@@ -75,6 +75,10 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **THEN** transport SHALL settle the queue entry and retain its uncertainty without sending another copy
 - **AND** a response without a message ID SHALL leave the delivery unconfirmed
 
+#### Scenario: The previous gateway still owns queued refund deliveries
+- **WHEN** a previous gateway queued a refund card without recording a send window
+- **THEN** the upgrade SHALL require the previous gateway to drain that delivery before it changes the refund retry schema
+
 #### Scenario: A reply target disappears after an unconfirmed attempt
 - **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
 - **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
