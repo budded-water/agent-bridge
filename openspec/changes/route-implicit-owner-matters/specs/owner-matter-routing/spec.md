@@ -31,5 +31,6 @@ An opted-in P1 gateway SHALL classify eligible unquoted owner-private text befor
 
 - **WHEN** the gateway submits an eligible request for semantic classification
 - **THEN** it SHALL provide the current request and bounded summaries of owned matter context, including the last other matter when available, and accept only the enumerated routing decision
-- **AND** classification SHALL use an ephemeral, read-only Codex turn with a bounded deadline, disabled tools and disabled lifecycle hooks
+- **AND** classification SHALL use an ephemeral, read-only Codex turn with a bounded deadline, disabled execution tools, disabled lifecycle hooks and no external notification command
+- **AND** the gateway SHALL reject app-server tool or question callbacks during classification
 - **AND** a classifier result SHALL NOT create a control, select an arbitrary target, change permissions or send task instructions beyond the original request

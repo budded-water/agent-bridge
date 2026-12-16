@@ -8,12 +8,16 @@ import { classifyMatterIntent, matterIntentClassifier, type MatterIntentInput } 
 import { FakeCodex, until } from './helpers.js';
 import { record } from '../src/types.js';
 
+const isolatedFeatures = ['hooks', 'image_generation', 'view_image', 'sleep_tool', 'browser_use', 'browser_use_external', 'goals', 'default_mode_request_user_input'];
+
 class RoutingFixture extends FakeCodex {
-  hooksEnabled = false;
+  enabledFeature?: string;
+  notifier: string[] = [];
   async start() {}
   async close() { this.exit(); }
   async request<T = unknown>(method: string, params: unknown): Promise<T> {
-    if (method === 'experimentalFeature/list') return { data: [{ name: 'hooks', enabled: this.hooksEnabled }] } as T;
+    if (method === 'experimentalFeature/list') return { data: isolatedFeatures.map(name => ({ name, enabled: name === this.enabledFeature })) } as T;
+    if (method === 'config/read') return { config: { notify: this.notifier } } as T;
     return super.request<T>(method, params);
   }
 }
@@ -32,7 +36,9 @@ test('matter intent uses an ephemeral read-only thread with bounded JSON output'
   assert.equal(thread.approvalPolicy, 'never');
   assert.equal(options.web_search, 'disabled');
   assert.equal(record(options.features).shell_tool, false);
-  assert.equal(record(options.features).hooks, false);
+  for (const feature of isolatedFeatures) assert.equal(record(options.features)[feature], false);
+  assert.deepEqual(options.notify, []);
+  assert.deepEqual(thread.environments, []);
   const turn = client.calls.find(call => call.method === 'turn/start')!.params;
   assert.equal(turn.approvalPolicy, 'never');
   assert.deepEqual(JSON.parse((turn.input as { text: string }[])[0]!.text), input);
@@ -42,14 +48,15 @@ test('matter intent uses an ephemeral read-only thread with bounded JSON output'
   assert.equal(existsSync(String(thread.cwd)), false);
 });
 
-test('a completed classification rejects a fake target, the wrong turn, a stale answer and any tool request', async t => {
-  for (const failure of ['target', 'turn', 'stale-answer', 'tool'] as const) {
+test('classification rejects a fake target, the wrong turn, a stale answer, tool approval and native questions', async t => {
+  for (const failure of ['target', 'turn', 'stale-answer', 'tool', 'question'] as const) {
     await t.test(failure, async () => {
       const client = new RoutingFixture();
       const operation = classifyMatterIntent(client, input, new AbortController().signal);
       const rejected = assert.rejects(operation, /matter intent|classification turn/);
       await until(() => client.calls.some(call => call.method === 'turn/start'));
       if (failure === 'tool') client.ask(7, 'item/commandExecution/requestApproval', {});
+      if (failure === 'question') client.ask(7, 'item/tool/requestUserInput', {});
       if (failure === 'stale-answer') {
         client.notify('item/completed', { threadId: 'thread-1', turnId: 'unrelated', item: { type: 'agentMessage', text: '{"kind":"new"}' } });
         client.notify('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-2', status: 'completed' } });
@@ -58,7 +65,7 @@ test('a completed classification rejects a fake target, the wrong turn, a stale 
           failure === 'target' ? '{"kind":"continue","target":"some-other-thread"}' : '{"kind":"new"}');
       }
       await rejected;
-      if (failure === 'tool') assert.deepEqual(client.rejected, [7]);
+      if (failure === 'tool' || failure === 'question') assert.deepEqual(client.rejected, [7]);
       assert.equal(client.ready, false);
     });
   }
@@ -75,23 +82,26 @@ test('cancelling a pending intent closes the isolated app-server', async () => {
   assert.equal(client.ready, false);
 });
 
-test('the routing entry disables lifecycle hooks when launching its Codex process', async t => {
+test('the routing entry launches Codex with isolated feature and notification settings', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'feishu-matter-router-fixture-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const executable = join(directory, 'codex-fixture.cjs');
-  const ranWithHooks = join(directory, 'hooks-were-enabled');
+  const unisolated = join(directory, 'isolation-overrides-missing');
   writeFileSync(executable, `#!/usr/bin/env node
 const fs = require('node:fs');
 if (process.argv.includes('--version')) {
   console.log('codex-cli ${CODEX_VERSION}');
   process.exit(0);
 }
-if (!process.argv.includes('features.hooks=false')) fs.writeFileSync(${JSON.stringify(ranWithHooks)}, '');
+const flags = ${JSON.stringify(isolatedFeatures)}.map(name => ({ name, enabled: !process.argv.includes('features.' + name + '=false') }));
+const notify = process.argv.includes('notify=[]') ? [] : ['fixture-notifier'];
+if (flags.some(flag => flag.enabled) || notify.length) fs.writeFileSync(${JSON.stringify(unisolated)}, '');
 const send = value => console.log(JSON.stringify(value));
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line);
   if (!request.id) return;
-  if (request.method === 'experimentalFeature/list') return send({ id: request.id, result: { data: [{ name: 'hooks', enabled: process.argv.includes('features.hooks=false') === false }] } });
+  if (request.method === 'experimentalFeature/list') return send({ id: request.id, result: { data: flags } });
+  if (request.method === 'config/read') return send({ id: request.id, result: { config: { notify } } });
   if (request.method === 'thread/start') return send({ id: request.id, result: { thread: { id: 'thread' } } });
   if (request.method !== 'turn/start') return send({ id: request.id, result: {} });
   send({ id: request.id, result: { turn: { id: 'turn' } } });
@@ -100,13 +110,18 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
 });
 `, { mode: 0o700 });
   assert.equal(await matterIntentClassifier(executable)(input, new AbortController().signal), 'new');
-  assert.equal(existsSync(ranWithHooks), false);
+  assert.equal(existsSync(unisolated), false);
 });
 
-test('the classifier refuses to start a thread when lifecycle hooks are still enabled', async () => {
-  const client = new RoutingFixture();
-  client.hooksEnabled = true;
-  await assert.rejects(classifyMatterIntent(client, input, new AbortController().signal), /lifecycle hooks are disabled/);
-  assert.ok(!client.calls.some(call => call.method === 'thread/start'));
-  assert.equal(client.ready, false);
+test('the classifier refuses to start a thread when hooks, image generation or a notifier are enabled', async t => {
+  for (const setting of ['hooks', 'image_generation', 'notify']) {
+    await t.test(setting, async () => {
+      const client = new RoutingFixture();
+      if (setting === 'notify') client.notifier = ['fixture-notifier'];
+      else client.enabledFeature = setting;
+      await assert.rejects(classifyMatterIntent(client, input, new AbortController().signal), /isolated Codex routing settings/);
+      assert.ok(!client.calls.some(call => call.method === 'thread/start'));
+      assert.equal(client.ready, false);
+    });
+  }
 });

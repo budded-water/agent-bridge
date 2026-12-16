@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexClient } from '../codex/client.js';
 import type { JsonValue } from '../codex/generated/serde_json/JsonValue.js';
-import { routingConfig } from '../routing.js';
+import { toolDisabledConfig } from '../routing.js';
 import { record, string, type CodexPort } from '../types.js';
 
 export type MatterIntent = 'new' | 'continue' | 'ask';
@@ -15,9 +15,20 @@ export type MatterIntentInput = {
 };
 export type MatterIntentClassifier = (input: MatterIntentInput, signal: AbortSignal) => Promise<MatterIntent>;
 type RoutingClient = CodexPort & { start(): Promise<void>; close(): Promise<void> };
+const isolatedFeatures = {
+  hooks: false,
+  image_generation: false,
+  view_image: false,
+  sleep_tool: false,
+  browser_use: false,
+  browser_use_external: false,
+  goals: false,
+  default_mode_request_user_input: false,
+};
 
 export function matterIntentClassifier(executable: string): MatterIntentClassifier {
-  return (input, signal) => classifyMatterIntent(new CodexClient(executable, ['-c', 'features.hooks=false']), input, signal);
+  const args = [...Object.keys(isolatedFeatures).flatMap(feature => ['-c', 'features.' + feature + '=false']), '-c', 'notify=[]'];
+  return (input, signal) => classifyMatterIntent(new CodexClient(executable, args), input, signal);
 }
 
 const schema: JsonValue = { type: 'object', additionalProperties: false, required: ['kind'],
@@ -35,17 +46,21 @@ function parseIntent(answer: string): MatterIntent {
 async function classify(client: RoutingClient, cwd: string, input: MatterIntentInput, signal: AbortSignal): Promise<MatterIntent> {
   await client.start();
   signal.throwIfAborted();
-  const flags = record(await client.request('experimentalFeature/list', { limit: 256 })).data;
-  if (!Array.isArray(flags) || !flags.some(value => {
-    const flag = record(value);
-    return flag.name === 'hooks' && flag.enabled === false;
-  })) throw Error('Cannot verify that Codex lifecycle hooks are disabled');
+  const [featureResponse, configResponse] = await Promise.all([
+    client.request('experimentalFeature/list', { limit: 256 }),
+    client.request('config/read', { includeLayers: false }),
+  ]);
+  const flags = record(featureResponse).data;
+  const disabled = new Set(Array.isArray(flags) ? flags.map(record).filter(flag => flag.enabled === false).map(flag => string(flag.name)) : []);
+  const rawConfig = record(record(configResponse).config);
+  if (!Object.keys(isolatedFeatures).every(feature => disabled.has(feature)) ||
+    !Array.isArray(rawConfig.notify) || rawConfig.notify.length !== 0) throw Error('Cannot verify isolated Codex routing settings');
   signal.throwIfAborted();
-  const config = await routingConfig(client);
-  signal.throwIfAborted();
+  const config = toolDisabledConfig(rawConfig);
   const started = await client.request<{ thread: { id: string } }>('thread/start', {
-    cwd, ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never',
-    config: { ...config, features: { ...record(config.features), hooks: false } }, developerInstructions: instructions,
+    cwd, ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never', environments: [],
+    config: { ...config, features: { ...record(config.features), ...isolatedFeatures }, notify: [] },
+    developerInstructions: instructions,
     serviceName: 'codex_feishu_matter_router',
   });
   const threadId = started.thread?.id;
