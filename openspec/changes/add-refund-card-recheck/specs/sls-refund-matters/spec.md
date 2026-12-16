@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Present a useful incident summary and retain evidence
-New owner-private refund notice cards SHALL show the incident state, observation time when available, and verified aggregate evidence. The card SHALL make the detailed historical evidence available within the same message.
+New owner-private refund notice cards SHALL show the incident state, verified aggregate evidence, and its sample time or range when available. The notice and recheck summaries SHALL separately label when the observer obtained that evidence. The card SHALL make the detailed historical evidence available within the same message.
 
 #### Scenario: A refund notice contains incomplete evidence
 - **WHEN** a notice has missing or insufficient evidence

@@ -29,10 +29,14 @@ function jobLine(job: RecoverySample): string {
 }
 
 function summaryFacts(backlog: BacklogSample[], recovery?: RecoverySample): string[] {
-  return [
+  const facts = [
     ...(backlog.length ? [backlog.map(row => channelLabels[row.channel] + '待处理 ' + row.pending).join(' · ')] : []),
     ...(recovery ? [jobLine(recovery)] : []),
   ];
+  const sampleTimes = [...backlog.map(row => row.at), ...(recovery ? [recovery.at] : [])];
+  if (!sampleTimes.length) return facts;
+  const first = Math.min(...sampleTimes), last = Math.max(...sampleTimes);
+  return [...facts, '样本时间 ' + timestamp(first) + (first === last ? '' : ' 至 ' + timestamp(last))];
 }
 
 function projectRefundCard(admission: PilotAdmission, transport: State, incident: string,
@@ -79,7 +83,7 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
       }
       summary.push(...summaryFacts(available.backlog, available.recovery));
       if (faults && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
-      summary.push('观察时间 ' + timestamp(sample.observed));
+      summary.push('读取时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
         report.push('', `诊断补读 · ${channelLabels[supplement.channel]}`,

@@ -3164,6 +3164,7 @@ test('a healthy refund observation keeps old faults and the actual assessed batc
   const delivery = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
   assert.ok(delivery);
   assert.match(delivery.options!.matterCard!.refund!.summary, /微信支付待处理 1 · 支付宝待处理 0/);
+  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n读取时间 1970-01-01T00:02:41Z/);
   assert.match(delivery.text, /已观测到以下异常。\n.*00:02:32Z · 微信支付 · 待处理 1.*最久 961 秒/);
   assert.match(delivery.text, /本轮最新可用样本。\n.*00:02:37Z · 微信支付 · 待处理 1/);
   assert.match(delivery.text, /监控判定使用的样本。\n.*00:02:35Z · 微信支付 · 待处理 0 ·/);
@@ -3366,6 +3367,9 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   assert.equal(result.options!.matterCard!.anchor, notice.anchor);
   assert.equal(result.options!.matterCard!.refund!.recheck, undefined);
   assert.match(result.options!.matterCard!.refund!.summary, /微信支付待处理 0/);
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
+  assert.ok(result.options!.matterCard!.refund!.summary.includes(
+    '样本时间 ' + iso(due + 59) + '\n复查时间 ' + iso(due + 120)));
   assert.match(result.options!.matterCard!.refund!.summary, /对应告警首发/);
   assert.match(result.text, /聚合样本未见监控异常/);
   assert.match(result.text, /日志取证截止/);
