@@ -51,7 +51,7 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
   if (admission.store.maintenance.paused || !admission.ownerPrivateChatConfirmed()) return;
   for (const notice of observer.pendingNotices()) {
     const report = ['告警首发 ' + timestamp(notice.opened), '最后触发 ' + timestamp(notice.lastFiring)];
-    const { observation: sample, available } = notice;
+    const { observation: sample, available, faults } = notice;
     const summary = [];
     if (!sample || !available) summary.push('等待首轮采样。');
     else {
@@ -61,17 +61,21 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
         report.push(reason);
         summary.push(reason);
       }
-      if (sample.diagnosis) {
+      if (faults) {
         report.push('已观测到以下异常。');
-        report.push(...sample.diagnosis.backlog.map(sampleLine));
-        if (sample.diagnosis.recovery) report.push(jobSampleLine(sample.diagnosis.recovery));
+        report.push(...faults.backlog.map(sampleLine));
+        if (faults.recovery) report.push(jobSampleLine(faults.recovery));
       }
-      const known = [...available.backlog.map(sampleLine), ...(available.recovery ? [jobSampleLine(available.recovery)] : [])]
-        .filter(line => !report.includes(line));
-      if (sample.diagnosis && known.length) report.push('本轮最新可用样本。');
+      const latest = [...available.backlog.map(sampleLine), ...(available.recovery ? [jobSampleLine(available.recovery)] : [])];
+      const known = latest.filter(line => !report.includes(line));
+      if (faults && known.length) report.push('本轮最新可用样本。');
       report.push(...known);
+      if (sample.state !== 'unavailable') {
+        const assessed = [...sample.evidence.backlog.map(sampleLine), jobSampleLine(sample.evidence.recovery!)];
+        if (assessed.some(line => !latest.includes(line))) report.push('监控判定使用的样本。', ...assessed);
+      }
       summary.push(...summaryFacts(available.backlog, available.recovery));
-      if (sample.diagnosis && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
+      if (faults && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
       summary.push('观察时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {

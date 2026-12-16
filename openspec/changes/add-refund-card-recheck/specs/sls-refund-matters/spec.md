@@ -12,6 +12,7 @@ New owner-private refund notice cards SHALL show the incident state, observation
 - **WHEN** the newest verified metrics differ from an eligible historical fault in the current observation
 - **THEN** the summary SHALL show the newest verified metrics
 - **AND** evidence details SHALL retain the historical fault and its sample time
+- **AND** evidence details SHALL identify the complete assessed samples when those differ from the latest independently verified rows
 
 ### Requirement: Run a single owner-requested refund snapshot per notice
 The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from a newly delivered notice. The snapshot SHALL use the configured evidence source and the existing managed observation cycle. The snapshot SHALL NOT change the incident's automatic recovery state or submit an Agent task.

@@ -554,8 +554,9 @@ export class RefundObserver {
         ? { assessment: row.assessment, recovery: row.evidence.recovery } : undefined;
       const disputedBacklog = row.evidence.backlogRun && !evidence.backlogRun;
       const assessment = originalRecovery || disputedBacklog ? assess(evidence, row.observed, row.firing + 1, through) : row.assessment;
+      const faults = diagnose(row.evidence, evidence, history, row.observed, incident.opened, through);
       const diagnosis = assessment.state !== 'healthy' || (row.slot === 2 && incident.state === 'needs-attention')
-        ? diagnose(row.evidence, evidence, history, row.observed, incident.opened, through) : undefined;
+        ? faults : undefined;
       const previousFault = row.evidence.observedDiagnosis?.recovery;
       const originalFaultRecovery = previousFault && JSON.stringify(previousFault) !== JSON.stringify(diagnosis?.recovery)
         ? previousFault : undefined;
@@ -578,7 +579,7 @@ export class RefundObserver {
         ...(originalFaultBacklog?.length && { originalFaultBacklog }), ...(disputedEvidence && { disputedEvidence }),
         ...(originalBacklogSupplement && { originalBacklogSupplement }),
         ...(backlogSupplement && { backlogSupplement }) };
-      return { observation, available: availableEvidence(row.evidence, evidence, history, row.observed, incident.opened, through) };
+      return { observation, faults, available: availableEvidence(row.evidence, evidence, history, row.observed, incident.opened, through) };
     });
   }
 

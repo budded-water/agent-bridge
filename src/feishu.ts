@@ -125,6 +125,12 @@ function reactionGone(value: unknown): boolean {
 export const FEISHU_START_TIMEOUT_MS = 30_000;
 export const FEISHU_HANDSHAKE_TIMEOUT_MS = 10_000;
 
+// Documented Feishu refusals for a private-chat send, excluding in-progress and missing-source outcomes.
+const rejectedRefundReplies = new Set([
+  230001, 230006, 230013, 230017, 230020, 230022, 230025, 230027, 230028,
+  230034, 230035, 230038, 230050, 230053, 230075, 230099, 99991400,
+]);
+
 const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
 export class Feishu implements ContextPort, ReactionPort {
@@ -257,7 +263,7 @@ export class Feishu implements ContextPort, ReactionPort {
     const refundRecheck = Boolean(replyTo && options.matterCard?.source === 'sls-refund');
     const checkRefundRejection = (code?: number) => {
       // Explicit provider refusals prove that this attempt did not deliver a card.
-      if (refundRecheck && code !== undefined && [230017,230020,230022,230027,230028,230035,230050].includes(code)) {
+      if (refundRecheck && code !== undefined && rejectedRefundReplies.has(code)) {
         throw new RefundRecheckRejected('Feishu refused the refund recheck delivery');
       }
     };
