@@ -2022,9 +2022,9 @@ test('an additive subject offers the current topic or a fresh start with the sam
   assert.equal(h.admission.store.matters.focus(scope), latest);
 });
 
-function setupMatterIntent(t: TestContext, classify: MatterIntentClassifier) {
+function setupMatterIntent(t: TestContext, classify: MatterIntentClassifier, firstTask = '商家退款复查') {
   const h = setup(t, undefined, undefined, [], {}, false, classify);
-  const seed = h.actor('换个话题，商家退款复查');
+  const seed = h.actor('换个话题，' + firstTask);
   const routed = h.interactions.receive(seed);
   assert.ok('request' in routed && routed.request);
   const scope = { owner: ownerKey(seed), project: h.admission.project };
@@ -2189,13 +2189,13 @@ test('a stale semantic verdict offers the newly selected matter on the original 
 });
 
 test('semantic routing defers when selection, ordinary history or admission changes during inference', async t => {
-  for (const change of ['selection', 'history', 'maintenance'] as const) {
+  for (const change of ['selection', 'history', 'quoted supplement', 'long queued supplement', 'maintenance'] as const) {
     await t.test(change, async child => {
       let decide: ((intent: MatterIntent) => void) | undefined;
-      const { h, current, scope } = setupMatterIntent(child, (_input, signal) => new Promise(resolve => {
+      const { h, seed, current, scope } = setupMatterIntent(child, (_input, signal) => new Promise(resolve => {
         decide = resolve;
         signal.addEventListener('abort', () => resolve('ask'), { once: true });
-      }));
+      }), change === 'long queued supplement' ? '商家退款复查\n' + '甲'.repeat(180) : undefined);
       const pending = h.actor('帮我分析首页加载过程');
       assert.equal(h.interactions.receive(pending).status, 'matter-routing');
       await until(() => Boolean(decide));
@@ -2204,6 +2204,11 @@ test('semantic routing defers when selection, ordinary history or admission chan
         assert.ok(h.admission.store.matters.select(scope, current));
       } else if (change === 'history') {
         assert.equal(h.interactions.receive(h.actor('商家退款复查：检查另一个订单')).status, 'accepted');
+      } else if (change === 'quoted supplement' || change === 'long queued supplement') {
+        const supplement = h.actor('也核对小程序首页加载对退款链接的影响', { parentId: seed.id });
+        assert.equal(h.interactions.receive(supplement).status, 'task-reply');
+        assert.ok(h.admission.store.requestForMessage(seed)?.input.includes(supplement.text));
+        assert.equal(h.admission.store.requests().length, 1);
       } else {
         h.admission.store.maintenance.quiesce();
         h.admission.store.maintenance.resume();

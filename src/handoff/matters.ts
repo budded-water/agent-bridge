@@ -474,11 +474,15 @@ export class OwnerMatters {
 
     const { matters, maintenance } = this.admission.store;
     const scope = this.scope(message);
-    const current = matters.latestOrdinary(scope, 0, { inMatter: selected });
+    const readHistory = () => ({
+      current: matters.latestOrdinary(scope, 0, { inMatter: selected }),
+      recent: matters.latestOrdinary(scope, 0, { outsideMatter: selected }),
+      latest: matters.latestOrdinary(scope, 0)?.request,
+    });
+    const history = readHistory();
+    const { current, recent } = history;
     // Leave the first request after explicitly creating an empty matter in that matter.
     if (!current?.title) return;
-    const last = matters.latestOrdinary(scope, 0);
-    const recent = matters.latestOrdinary(scope, 0, { outsideMatter: selected });
     const other = related && related.id !== selected && related.id !== recent?.choice ? related : undefined;
     const choices = [...new Set([selected, ...[recent?.choice, other?.id].filter((id): id is string => Boolean(id)), NEW_MATTER_CHOICE])];
     const held = matters.hold(scope, message, choices);
@@ -487,6 +491,7 @@ export class OwnerMatters {
     const controller = new AbortController();
     const selection = matters.selectionCount;
     const pauses = maintenance.pauseCount;
+    const historySnapshot = JSON.stringify(history);
     const summary = { request: message.text, current: { title: current.title, lastRequest: intentExcerpt(current.excerpt) },
       recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: intentExcerpt(recent.excerpt) } : null,
       other: other?.title ?? null };
@@ -500,7 +505,7 @@ export class OwnerMatters {
       matters.consume(scope, held.id, choice, original => {
         this.assertOwner();
         if (maintenance.paused || maintenance.pauseCount !== pauses || matters.selectionCount !== selection ||
-          matters.focus(scope) !== selected || matters.latestOrdinary(scope, 0)?.request !== last?.request) return;
+          matters.focus(scope) !== selected || JSON.stringify(readHistory()) !== historySnapshot) return;
         const result = decision === 'new' ? this.startTopic(original, original.text) : this.submit(original, selected);
         if (result.status === 'accepted') return 'admitted';
         if (result.status === 'blocked' || result.status === 'rejected') return 'refused';
