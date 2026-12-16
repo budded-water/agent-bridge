@@ -12,6 +12,15 @@ export function evidenceFrom(value: unknown, window?: EvidenceWindow): Evidence 
   catch { return { backlog: [], unavailable: 'invalid-or-incomplete-source' }; }
 }
 
+export async function readRefundEvidence(config: ObserverConfig, from: number, through: number, read = readSls): Promise<Evidence> {
+  if (from >= through) return { backlog: [] };
+  try {
+    return evidenceFrom(await read(config, 'evidence', from, through), { from, through });
+  } catch {
+    return { backlog: [], unavailable: 'source-query-failed' };
+  }
+}
+
 async function readBacklogSupplement(evidence: Evidence, sample: DueSample, now: number, config: ObserverConfig,
   read: typeof readSls, canContinue: () => boolean): Promise<Pick<Evidence, 'backlogSupplement' | 'supplementBacklogBatches' | 'supplementRecoveryBatches'> | undefined> {
   const [known] = evidence.backlog;
@@ -57,13 +66,8 @@ export async function pollRefundObserver(observer: RefundObserver, config: Obser
   if (caughtUp && observer.notificationReadDue(to)) observer.finishNotificationReads(now);
   const sample = caughtUp ? observer.nextSample(now, true) : undefined;
   if (sample) {
-    let evidence: Evidence = { backlog: [] };
     const from = Math.max(0, now - evidenceMaxAgeSeconds);
-    if (from < sample.evidenceThrough) {
-      try {
-        evidence = evidenceFrom(await read(config, 'evidence', from, sample.evidenceThrough), { from, through: sample.evidenceThrough });
-      } catch { evidence = { backlog: [], unavailable: 'source-query-failed' }; }
-    }
+    const evidence = await readRefundEvidence(config, from, sample.evidenceThrough, read);
     const supplement = await readBacklogSupplement(evidence, sample, now, config, read, canContinue);
     observer.observe(sample, now, { ...evidence, ...supplement },
       subscription ? now + overlapSeconds : undefined);

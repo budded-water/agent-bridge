@@ -30,6 +30,8 @@ type ObservedEvidence = { evidence: Evidence; observed: number; evidenceThrough:
 type Incident = { id: string; opened: number; last_firing: number; detected: number; state: 'open' | 'resolved' | 'needs-attention' };
 type Slot = 0 | 1 | 2;
 export type DueSample = { incident: string; slot: Slot; firing: number; dueAt: number; evidenceThrough: number };
+type RefundRecheck = { source_card: string; incident: string; message: string; card: string; due: number };
+type RefundSnapshot = Pick<Evidence, 'backlog' | 'recovery'> & Assessment & { observed: number; from?: number; through: number; completed?: number };
 const followups = [0, 5 * 60, 15 * 60] as const;
 export const evidenceMaxAgeSeconds = 5 * 60;
 export const backlogSupplementSeconds = 15;
@@ -146,10 +148,6 @@ function qualifyEvidence(evidence: Evidence, history: ReturnType<typeof evidence
     ? { ...evidence, recovery: { ...recovery, queryErrorsByChannel: undefined } } : evidence;
 }
 
-export function backlogHasFault(sample: BacklogSample): boolean {
-  return sample.oldestSeconds > backlogThreshold || sample.missing > 0;
-}
-
 function recoveryHasFault(recovery: RecoverySample): boolean {
   return recovery.outcome !== 'completed' || recovery.queryErrors > 0 || recovery.deferred > 0;
 }
@@ -182,35 +180,54 @@ function latestUnambiguous<T extends { at: number }>(samples: T[], include: (sam
     counts.get(sample.at) === 1 && include(sample) && (!latest || sample.at > latest.at) ? sample : latest, undefined);
 }
 
-function diagnose(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
-  observed: number, opened: number, through: number): Diagnosis | undefined {
+function latestChannelSamples(source: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, lower: number, through: number,
+  predicates: readonly ((sample: BacklogSample) => boolean)[] = [() => true]): BacklogSample[] {
   const candidates: { run: string; sample: BacklogBatch }[] = source.backlogBatches
     ? Object.entries(source.backlogBatches).flatMap(([run, batch]) => Object.values(batch).map(sample => ({ run, sample })))
     : source.backlogRun ? source.backlog.map(sample => ({ run: source.backlogRun!, sample })) : [];
   const backlog: BacklogSample[] = [];
   for (const channel of channels) {
     const eligible = candidates.filter(({ run, sample }) => sample.channel === channel &&
-      !history.backlog[run]?.[channel]?.disputed && freshBacklog(sample, observed, opened, through)).map(({ sample }) => sample);
-    const latest = latestUnambiguous(eligible);
-    if (latest) backlog.push(batchSample(latest));
+      !history.backlog[run]?.[channel]?.disputed && freshBacklog(sample, observed, lower, through)).map(({ sample }) => sample);
+    const latest = new Set(predicates.map(include => latestUnambiguous(eligible, include)));
+    for (const sample of latest) if (sample) backlog.push(batchSample(sample));
   }
+  return backlog;
+}
+
+function verifiedRecoveryRuns(source: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, lower: number, through: number): RecoverySample[] {
+  return Object.entries(source.recoveryBatches ?? {}).flatMap(([run, sample]) => {
+    const qualified = history.recovery[run];
+    if (!qualified || qualified.disputed || !freshRecovery(sample, observed, lower, through)) return [];
+    const result = batchSample(sample);
+    return [qualified.queryErrorsByChannel ? result : { ...result, queryErrorsByChannel: undefined }];
+  });
+}
+
+function availableEvidence(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, lower: number, through: number): Pick<Evidence, 'backlog' | 'recovery'> {
+  return {
+    backlog: latestChannelSamples(source, history, observed, lower, through),
+    recovery: evidence.recoveryRun && freshRecovery(evidence.recovery, observed, lower, through)
+      ? evidence.recovery : latestUnambiguous(verifiedRecoveryRuns(source, history, observed, lower, through)),
+  };
+}
+
+function diagnose(source: Evidence, evidence: Evidence, history: ReturnType<typeof evidenceHistory>,
+  observed: number, opened: number, through: number): Diagnosis | undefined {
+  const backlog = latestChannelSamples(source, history, observed, opened, through,
+    [sample => sample.oldestSeconds > backlogThreshold, sample => sample.missing > 0]);
   let recovery = evidence.recoveryRun && freshRecovery(evidence.recovery, observed, opened, through) &&
     recoveryHasFault(evidence.recovery) ? evidence.recovery : undefined;
   if (!recovery) {
-    const eligible: RecoverySample[] = [];
-    for (const [run, sample] of Object.entries(source.recoveryBatches ?? {})) {
-      const qualified = history.recovery[run];
-      if (qualified && !qualified.disputed && freshRecovery(sample, observed, opened, through)) {
-        const result = batchSample(sample);
-        eligible.push(qualified.queryErrorsByChannel ? result : { ...result, queryErrorsByChannel: undefined });
-      }
-    }
-    recovery = latestUnambiguous(eligible, recoveryHasFault);
+    recovery = latestUnambiguous(verifiedRecoveryRuns(source, history, observed, opened, through), recoveryHasFault);
   }
   const signals = issueSignals(backlog, recovery);
   if (!signals.length) return undefined;
   return {
-    backlog: backlog.filter(backlogHasFault),
+    backlog,
     recovery: signals.includes('recovery-job-unhealthy') ? recovery : undefined,
     signals,
   };
@@ -251,10 +268,19 @@ export class RefundObserver {
             incident TEXT PRIMARY KEY REFERENCES incidents(id), checkpoint INTEGER NOT NULL,
             through INTEGER NOT NULL, due INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS refund_rechecks (
+            source_card TEXT PRIMARY KEY REFERENCES incident_notices(card), incident TEXT NOT NULL REFERENCES incidents(id),
+            message TEXT NOT NULL, card TEXT NOT NULL UNIQUE, due INTEGER NOT NULL, result TEXT,
+            projected INTEGER NOT NULL DEFAULT 0
+          );
         `);
         const columns = this.db.prepare('PRAGMA table_info(observations)').all() as { name: string }[];
         if (!columns.some(column => column.name === 'evidence_through')) {
           this.db.exec('ALTER TABLE observations ADD COLUMN evidence_through INTEGER');
+        }
+        const recheckColumns = this.db.prepare('PRAGMA table_info(refund_rechecks)').all() as { name: string }[];
+        if (!recheckColumns.some(column => column.name === 'source_evidence')) {
+          this.db.exec('ALTER TABLE refund_rechecks ADD COLUMN source_evidence TEXT');
         }
         const sourceColumns = this.db.prepare('PRAGMA table_info(source)').all() as { name: string }[];
         if (sourceColumns.some(column => column.name === 'idle_floor')) {
@@ -530,8 +556,9 @@ export class RefundObserver {
         ? { assessment: row.assessment, recovery: row.evidence.recovery } : undefined;
       const disputedBacklog = row.evidence.backlogRun && !evidence.backlogRun;
       const assessment = originalRecovery || disputedBacklog ? assess(evidence, row.observed, row.firing + 1, through) : row.assessment;
+      const faults = diagnose(row.evidence, evidence, history, row.observed, incident.opened, through);
       const diagnosis = assessment.state !== 'healthy' || (row.slot === 2 && incident.state === 'needs-attention')
-        ? diagnose(row.evidence, evidence, history, row.observed, incident.opened, through) : undefined;
+        ? faults : undefined;
       const previousFault = row.evidence.observedDiagnosis?.recovery;
       const originalFaultRecovery = previousFault && JSON.stringify(previousFault) !== JSON.stringify(diagnosis?.recovery)
         ? previousFault : undefined;
@@ -548,12 +575,13 @@ export class RefundObserver {
         ? { backlog: disputedBacklogSamples, recovery: disputedRecoverySamples } : undefined;
       const originalBacklogSupplement = row.evidence.backlogSupplement?.status === 'matched' && backlogSupplement?.status !== 'matched'
         ? row.evidence.backlogSupplement : undefined;
-      return { slot: row.slot, observed: row.observed, evidenceThrough: row.evidenceThrough, ...assessment,
+      const observation = { slot: row.slot, observed: row.observed, evidenceThrough: row.evidenceThrough, ...assessment,
         evidence: { backlog, recovery }, ...(originalRecovery && { originalRecovery }),
         ...(originalFaultRecovery && { originalFaultRecovery }), ...(diagnosis && { diagnosis }),
         ...(originalFaultBacklog?.length && { originalFaultBacklog }), ...(disputedEvidence && { disputedEvidence }),
         ...(originalBacklogSupplement && { originalBacklogSupplement }),
         ...(backlogSupplement && { backlogSupplement }) };
+      return { observation, faults, available: availableEvidence(row.evidence, evidence, history, row.observed, incident.opened, through) };
     });
   }
 
@@ -566,8 +594,8 @@ export class RefundObserver {
           .run(incident.id, incident.state, randomUUID());
         const { card } = this.db.prepare('SELECT card FROM incident_notices WHERE incident=? AND state=?')
           .get(incident.id, incident.state) as { card: string };
-        return { card, incident: incident.id, state: incident.state, lastFiring: incident.last_firing,
-          observation: this.observations(incident).at(-1) };
+        return { card, incident: incident.id, opened: incident.opened, state: incident.state, lastFiring: incident.last_firing,
+          ...this.observations(incident).at(-1) };
       });
     });
   }
@@ -576,9 +604,50 @@ export class RefundObserver {
     this.db.prepare('UPDATE incident_notices SET projected=1 WHERE card=?').run(card);
   }
 
+  scheduleRecheck(source: string, incident: string, message: string, due: number): 'accepted' | 'duplicate' | 'rejected' {
+    if (!this.db.prepare('SELECT 1 FROM incident_notices WHERE card=? AND incident=?').get(source, incident)) return 'rejected';
+    const booking = this.db.prepare(`INSERT INTO refund_rechecks (source_card, incident, message, card, due)
+      VALUES (?,?,?,?,?) ON CONFLICT(source_card) DO NOTHING`).run(source, incident, message, randomUUID(), due);
+    return booking.changes ? 'accepted' : 'duplicate';
+  }
+
+  nextRecheck(now: number): RefundRecheck | undefined {
+    return this.db.prepare('SELECT * FROM refund_rechecks WHERE due<=? AND result IS NULL ORDER BY due,source_card LIMIT 1')
+      .get(now) as RefundRecheck | undefined;
+  }
+
+  recordRecheck(recheck: RefundRecheck, observed: number, from: number, through: number, source: Evidence, completed = observed): void {
+    this.transaction(() => {
+      const previous = (this.db.prepare('SELECT result,source_evidence FROM refund_rechecks WHERE incident=? AND source_evidence IS NOT NULL')
+        .all(recheck.incident) as { result: string; source_evidence: string }[]).map(row => {
+        const snapshot = JSON.parse(row.result) as RefundSnapshot;
+        return { evidence: JSON.parse(row.source_evidence) as Evidence, observed: snapshot.observed, evidenceThrough: snapshot.through };
+      });
+      const history = evidenceHistory([...this.observationRows(recheck.incident), ...previous, { evidence: source, observed, evidenceThrough: through }]);
+      const evidence = qualifyEvidence(source, history);
+      const assessment = assess(evidence, observed, from, through);
+      const samples = assessment.state === 'unavailable'
+        ? availableEvidence(source, evidence, history, observed, from, through)
+        : { backlog: evidence.backlog, recovery: evidence.recovery };
+      const result: RefundSnapshot = { ...assessment, ...samples, observed, from, through, completed };
+      this.db.prepare('UPDATE refund_rechecks SET result=?,source_evidence=? WHERE source_card=? AND result IS NULL')
+        .run(JSON.stringify(result), JSON.stringify(source), recheck.source_card);
+    });
+  }
+
+  pendingRechecks() {
+    return (this.db.prepare(`SELECT r.source_card,r.incident,r.message,r.card,r.due,r.result,i.opened FROM refund_rechecks r JOIN incidents i ON i.id=r.incident
+      WHERE r.result IS NOT NULL AND r.projected=0 ORDER BY r.due,r.source_card LIMIT 10`)
+      .all() as (RefundRecheck & { result: string; opened: number })[]).map(row => ({ ...row, result: JSON.parse(row.result) as RefundSnapshot }));
+  }
+
+  recheckProjected(card: string): void {
+    this.db.prepare('UPDATE refund_rechecks SET projected=1 WHERE card=?').run(card);
+  }
+
   report() {
     const latest = this.latestIncident();
-    const observations = latest ? this.observations(latest) : [];
+    const observations = latest ? this.observations(latest).map(row => row.observation) : [];
     const evaluations = (this.db.prepare('SELECT COUNT(*) AS total FROM evaluations').get() as { total: number }).total;
     const handoffs = this.db.prepare("SELECT id,opened,last_firing AS lastFiring FROM incidents WHERE state='needs-attention' ORDER BY rowid DESC LIMIT 10").all();
     return {

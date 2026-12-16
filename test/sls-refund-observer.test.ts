@@ -29,6 +29,31 @@ function samples(at: number, oldestSeconds = 0, missing = 0): Evidence {
     recovery, recoveryRun, recoveryBatches: { [recoveryRun]: recovery },
   };
 }
+
+test('a newer owner recheck excludes batches that contradict a prior recheck after restart', t => {
+  const h = setup(t);
+  let observer = h.open();
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'fire', at: 150, status: 'firing' }], 161);
+  const source = observer.pendingNotices()[0]!;
+  const automatic = observer.report();
+  const database = new DatabaseSync(join(h.directory, 'refund-observer.db'));
+  try {
+    database.prepare('INSERT INTO incident_notices(incident,state,card,projected) VALUES (?,?,?,1)')
+      .run(source.incident, 'needs-attention', 'previous-attention-notice');
+  } finally { database.close(); }
+  assert.equal(observer.scheduleRecheck(source.card, source.incident, 'om_first', 461), 'accepted');
+  assert.equal(observer.scheduleRecheck('previous-attention-notice', source.incident, 'om_second', 481), 'accepted');
+  const first = observer.nextRecheck(461)!;
+  observer.recordRecheck(first, 461, 161, 401, samples(399, 1200));
+  assert.equal(observer.pendingRechecks()[0]!.result.state, 'issue');
+  observer.recheckProjected(first.card);
+  observer.close();
+  observer = h.open();
+  observer.recordRecheck(observer.nextRecheck(481)!, 481, 181, 421, samples(399));
+  assert.equal(observer.pendingRechecks()[0]!.result.state, 'unavailable');
+  assert.deepEqual(observer.report(), automatic);
+});
 function response<Row>(data: Row[], progress = 'Complete') {
   return { meta: { progress, isAccurate: true, count: data.length }, data };
 }
@@ -60,6 +85,60 @@ test('sanitized replay retains one incident across duplicate evaluation windows 
     assert.deepEqual(report.incident?.observations.slice(1).map(item => item.state), ['healthy', 'healthy']);
     assert.throws(() => new RefundObserver(directory, { ...binding, mode: 'live' }), /different source/);
   } finally { reopened.close(); }
+});
+
+test('an owner recheck retains an undisputed channel without confirming incident recovery', t => {
+  const observer = setup(t).open();
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'first', at: 150, status: 'firing' }], 161);
+  assert.equal(observer.observe(observer.nextSample(161)!, 161, samples(155, 960)), true);
+  const initial = observer.report();
+  const [notice] = observer.pendingNotices();
+  assert.ok(notice);
+  assert.equal(observer.scheduleRecheck(notice.card, 'another-incident', 'message', 461), 'rejected');
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'message', 461), 'accepted');
+  const due = observer.nextRecheck(461);
+  assert.ok(due);
+  const latest = samples(390);
+  const [wechat, alipay] = latest.backlog;
+  const evidence = { ...latest, backlog: [], backlogRun: undefined, unavailable: 'invalid-or-incomplete-source' as const,
+    backlogBatches: { disputed: { wechat_pay: { ...wechat!, disputed: true as const }, alipay: alipay! } },
+    recovery: undefined, recoveryRun: undefined,
+    recoveryBatches: { previous: latest.recovery!, disputed: { ...latest.recovery!, at: 395, disputed: true as const } } };
+  observer.recordRecheck(due, 461, 161, 401, evidence);
+  const [completed] = observer.pendingRechecks();
+  assert.ok(completed);
+  assert.equal(completed.result.state, 'unavailable');
+  assert.equal(completed.result.reason, 'invalid-or-incomplete-source');
+  assert.deepEqual(completed.result.backlog, [alipay]);
+  assert.deepEqual(completed.result.recovery, latest.recovery);
+  assert.equal(observer.nextRecheck(462), undefined);
+  assert.deepEqual(observer.report(), initial);
+});
+
+test('a recheck labels the complete backlog batch that actually passed the assessment', t => {
+  const observer = setup(t).open();
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'first', at: 150, status: 'firing' }], 161);
+  const [notice] = observer.pendingNotices();
+  assert.ok(notice);
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'message', 461), 'accepted');
+  const due = observer.nextRecheck(461)!;
+  const batch = samples(390);
+  const [wechat, alipay] = batch.backlog;
+  const earlierAlipay = { ...alipay!, at: 389 };
+  const pairedEvidence = {
+    ...batch, backlog: [wechat!, earlierAlipay],
+    backlogBatches: {
+      [batch.backlogRun!]: { wechat_pay: wechat!, alipay: earlierAlipay },
+      overlapping: { alipay: { ...alipay!, pending: 1, queryable: 1, oldestSeconds: 961 } },
+    },
+  };
+  observer.recordRecheck(due, 461, 161, 401, pairedEvidence);
+  const [snapshot] = observer.pendingRechecks();
+  assert.ok(snapshot);
+  assert.equal(snapshot.result.state, 'healthy');
+  assert.deepEqual(snapshot.result.backlog, pairedEvidence.backlog);
 });
 
 test('changed evaluation identity rolls back a window and late overlaps do not create another incident', t => {

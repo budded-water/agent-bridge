@@ -13,6 +13,7 @@ import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
 import { pilotMaintenance } from '../src/handoff/maintenance.js';
 import { loadMigrationPlan, stageHandoff, rollbackHandoff } from '../src/handoff/migration.js';
+import { RefundObserver } from '../src/sls-refund/observer.js';
 import { acquireRoot, manageRuntime, openRuntimeControl, readFence, writePrivate, controllerFile, fenceFile } from '../src/handoff/ownership.js';
 import { CODEX_VERSION } from '../src/codex/generated/version.js';
 import { FakeCodex, until } from './helpers.js';
@@ -122,6 +123,74 @@ test('rollback treats empty additive tables as compatible with an older staged b
 
   assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
   assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
+});
+
+test('a gateway upgrade requires the old refund delivery queue to drain before starting a new retry window', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const directory = join(h.plan.pilotDirectory, 'transport');
+  const transport = new State(directory);
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '退款告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  transport.close();
+  const legacy = new DatabaseSync(join(directory, 'bridge.db'));
+  try {
+    legacy.exec('ALTER TABLE outbox DROP COLUMN refund_attempt_started');
+    assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
+    assert.ok(legacy.prepare('SELECT id FROM outbox').get());
+    legacy.prepare('UPDATE matter_cards SET message=?').run('om_delivered_by_old_gateway');
+    legacy.exec('DELETE FROM outbox');
+  } finally { legacy.close(); }
+  const upgraded = new State(directory);
+  assert.equal(upgraded.drainStatus().outbox, 0);
+  upgraded.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '回退后收到的告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  upgraded.close();
+  const downgraded = new DatabaseSync(join(directory, 'bridge.db'));
+  try { downgraded.exec('UPDATE outbox SET refund_attempt_started=0'); } finally { downgraded.close(); }
+  assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
+});
+
+test('rollback drains accepted refund rechecks and archives an unconfirmed delivery when its target disappears', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const observer = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  observer.acceptWindow(100, 120, [{ id: 'fire', at: 110, status: 'firing' }], 121);
+  const notice = observer.pendingNotices()[0]!;
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'om_fixture', 421), 'accepted');
+  observer.close();
+  await assert.rejects(rollbackHandoff(h.plan), /drain accepted refund rechecks/);
+  assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
+
+  const resumed = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  const recheck = resumed.nextRecheck(421)!;
+  resumed.recordRecheck(recheck, 421, 240, 421, { backlog: [] });
+  const transport = new State(join(h.plan.pilotDirectory, 'transport'));
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: recheck.card, tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_fixture');
+  resumed.recheckProjected(recheck.card); resumed.close();
+  const delivery = transport.pending()[0]!;
+  assert.equal(transport.prepareRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, false);
+  transport.recordRefundDeliveryDispatch(delivery.id);
+  transport.close();
+  await assert.rejects(rollbackHandoff(h.plan), /delivery or uncertainty has not drained/);
+
+  const retry = new State(join(h.plan.pilotDirectory, 'transport'));
+  assert.equal(retry.prepareRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, true);
+  retry.settleRefundDeliveryRefusal(delivery.id, 230110, true); retry.close();
+  assert.equal((await rollbackHandoff(h.plan)).restored, true);
+  const operation = JSON.parse(readFileSync(join(h.plan.bundleDirectory, 'handoff-operation.json'), 'utf8'));
+  const receipt = read(join(h.plan.bundleDirectory, operation.archive, 'transport.db'), db =>
+    db.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards WHERE id=?').get(recheck.card));
+  assert.deepEqual({ ...receipt }, { refund_delivery_error: 230110, refund_delivery_unconfirmed: 1, message: null });
 });
 
 test('rollback requires a committed attachment registration to be projected before downgrading', async t => {

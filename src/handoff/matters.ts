@@ -397,13 +397,23 @@ export class OwnerMatters {
     return this.owner(message) && newTopic.test(message.text.trim()) && !this.address(message);
   }
 
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    const uncertainty = this.state.refundReferenceUncertainty(message);
+    if (!uncertainty || !message.parentId) return;
+    const parent = { ...message, id: message.parentId };
+    const store = this.admission.store;
+    if (this.state.referencedTask(parent.id, ownerKey(message)) ||
+      store.requestForMessage(parent) || store.control(parent) || store.retained(parent)) return;
+    return uncertainty;
+  }
+
   overridesNaturalSteer(message: IncomingMessage): boolean {
     if (!this.owner(message)) return false;
     const scope = this.scope(message), store = this.admission.store.matters;
     if (this.state.matterReference(message) || this.address(message) ||
       pullRequests(message.text).some(ref => store.bound(scope, ref))) return true;
     if (message.parentId) return !this.state.referencedTask(message.parentId, scope.owner) &&
-      (this.hasNamedMatters(message) || this.state.pendingRefundReference(message));
+      (this.hasNamedMatters(message) || !!this.refundReferenceUncertainty(message));
     const focus = store.focus(scope);
     return Boolean(focus && focus !== DEFAULT_MATTER && /^只(?:看|统计|查询|分析|读取)/.test(message.text.trim()) &&
       !this.admission.store.unsettled().some(execution => execution.status === 'active'));
@@ -412,7 +422,7 @@ export class OwnerMatters {
   private submit(message: IncomingMessage, selected?: string, input?: string): Admission {
     const reference = selected ? this.state.matterReference(message) : undefined;
     if (reference?.source === 'sls-refund' && reference.anchor === selected) {
-      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + reference.text;
+      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + (reference.refund?.evidence ?? reference.text);
     }
     return this.admission.receive(message, selected && conversation(selected), input);
   }
@@ -457,10 +467,13 @@ export class OwnerMatters {
 
     if (!address && this.admission.projectAddress(message.text)?.outsidePilot) return submit();
     const reference = this.state.matterReference(message);
-    if (!reference && this.state.pendingRefundReference(message)) {
-      return this.requireResend(message, '还有告警卡片在确认投递。请稍后重发这条引用，或去掉引用并写明事项。');
-    }
     const targets = this.explicitTargets(message, reference?.anchor, address?.matter);
+    const refundReferenceUncertainty = !targets.length && this.refundReferenceUncertainty(message);
+    if (refundReferenceUncertainty) {
+      return this.requireResend(message, refundReferenceUncertainty === 'pending'
+        ? '还有告警卡片在确认投递。请稍后重发，或用「事项名：需求」直接指定。'
+        : '这条引用无法核实对应的事项。请引用原告警卡片，或用「事项名：需求」直接指定。');
+    }
     if (targets.length > 1) return this.holdConflict(message, targets, address?.input);
 
     const focus = store.focus(scope);
@@ -526,6 +539,7 @@ export class OwnerMatters {
   }
 
   click(click: MatterClick): { status: CardResult; flush?: true } {
+    if (click.recheck) return { status: 'rejected' };
     const actor: IncomingMessage = { tenant: click.tenant, chat: click.chat, user: click.user, chatType: 'p2p',
       id: 'matter-switch/' + click.event, text: '', parentId: click.message };
     if (!this.owner(actor)) return { status: 'rejected' };

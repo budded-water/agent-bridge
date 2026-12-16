@@ -1,3 +1,4 @@
+import { defaultHttpInstance, type Client } from '@larksuiteoapi/node-sdk';
 import { visualReceiptCard } from '../src/visual-receipt-card.js';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
@@ -29,7 +30,7 @@ import type { ApprovalClick, ApprovalView, ApprovalPresentation } from '../src/a
 import { ManagedRefundObserver, projectRefundNotices } from '../src/handoff/refund-monitor.js';
 import { RefundObserver } from '../src/sls-refund/observer.js';
 import { parseObserverConfig, readEvaluations, readEvidence } from '../src/sls-refund/sls-source.js';
-import { pollRefundObserver } from '../src/sls-refund/poll.js';
+import { pollRefundObserver, readRefundEvidence } from '../src/sls-refund/poll.js';
 
 class ManagedFake extends FakeCodex implements ManagedCodex {
   async start() { this.ready = true; this.generation = randomUUID(); }
@@ -3038,6 +3039,8 @@ test('refund milestones retain one private matter across failed projection ackno
     h.sent.push({ chat, text, id, options });
     const message = 'delivered-' + id;
     if (options?.matterCard?.source === 'sls-refund') {
+      options.prepareRefundDeliveryAttempt?.();
+      options.recordRefundDeliveryDispatch?.();
       interactedBeforeAcknowledgement = true;
       assert.equal(h.interactions.receive(h.actor('Could you explain?', { parentId: message })).status, 'matter-choice');
       assert.equal(h.interactions.receive(h.actor('/steer check recovery', { parentId: message })).status, 'rejected');
@@ -3091,6 +3094,9 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   const [notice] = delivered;
   assert.equal(notice!.chat, h.admission.scope.chat);
   assert.match(notice!.options!.matterCard!.title, /需人工核对/);
+  const summary = notice!.options!.matterCard!.refund!.summary;
+  assert.match(summary, /本轮恢复证据不足[\s\S]*支付宝待处理 0 · 微信支付待处理 1/);
+  assert.match(summary, /样本时间 1970-01-01T00:31:38Z 至 1970-01-01T00:31:44Z\n样本含诊断补读。/);
   assert.match(notice!.text, /诊断补读 · 微信支付/);
   assert.match(notice!.text, /支付宝 · 待处理 0/);
   assert.match(notice!.text, /微信支付 · 待处理 1/);
@@ -3098,6 +3104,78 @@ test('the owner-private refund card displays a persisted diagnosis beside the or
   assert.doesNotMatch(notice!.text, /private-batch-reference/);
   assert.equal(h.admission.store.requests().length, 0);
   assert.equal(h.codex.calls.length, 0);
+});
+
+test('long refund evidence remains deliverable, expandable and linked to the original matter', async t => {
+  const h = setup(t);
+  const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: 100 }, 'replay');
+  const observer = new RefundObserver(join(h.config.stateDirectory, 'sls-refund'), config.binding);
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 1006, [{ id: 'fire', at: 110, status: 'firing' }], 1006);
+  observer.acceptWindow(1006, 1900, [{ id: 'quiet', at: 1899, status: 'inactive' }], 2000);
+  const max = Number.MAX_SAFE_INTEGER;
+  const half = Math.floor(max / 2);
+  const backlog = (channel: 'alipay' | 'wechat_pay', at: number, issue: boolean) => ({
+    channel, at, pending: max, queryable: issue ? half : max, missing: issue ? max - half : 0, oldestSeconds: issue ? max : 899,
+  });
+  const primary = backlog('alipay', 1899, true);
+  const recovery = { at: 1899, outcome: 'completed' as const, queryErrors: 0, deferred: 0 };
+  assert.ok(observer.observe(observer.nextSample(2000)!, 2000, {
+    backlog: [primary], backlogRun: 'chosen', recovery, recoveryRun: 'latest',
+    backlogBatches: { chosen: { alipay: primary }, older: { wechat_pay: backlog('wechat_pay', 1896, true) },
+      recent: { wechat_pay: backlog('wechat_pay', 1898, false) } },
+    recoveryBatches: { latest: recovery, older: { at: 1897, outcome: 'overlap_skipped', queryErrors: max, deferred: max,
+      queryErrorsByChannel: { wechat_pay: half, alipay: max - half } } },
+    backlogSupplement: { status: 'matched', channel: 'wechat_pay', through: 1915, row: backlog('wechat_pay', 1904, true) },
+  }));
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+  await drain(h);
+  const delivered = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
+  assert.ok(delivered);
+  const presentation = delivered.options!.matterCard!;
+  assert.equal(presentation.text, presentation.refund!.summary);
+  assert.ok(presentation.refund!.evidence!.length > 1000);
+  assert.match(JSON.stringify(matterCard(presentation)), /恢复判定仍使用原截止点内的证据/);
+  const followup = h.interactions.receive(h.actor('解释这条观察', { parentId: 'delivered-' + delivered.id }));
+  assert.ok('request' in followup);
+  assert.equal(followup.request.conversation, presentation.anchor);
+  assert.match(followup.request.input, /恢复判定仍使用原截止点内的证据/);
+});
+
+test('a healthy refund observation keeps old faults and the actual assessed batch in the evidence', async t => {
+  const h = setup(t);
+  const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: 100 }, 'replay');
+  const observer = new RefundObserver(join(h.config.stateDirectory, 'sls-refund'), config.binding);
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'fire', at: 150, status: 'firing' }], 161);
+  const row = (at: number, entry: Record<string, unknown>) => ({ __time__: String(at),
+    content: JSON.stringify({ ...entry, scope: 'managed:local_product_order:native_case_refunds' }) });
+  const backlog = (at: number, run: string, channel: string, pending: number, oldestSeconds: number, missing = 0) =>
+    row(at, { event: 'merchant_refund_backlog', outcome: 'completed', run_id: run, channel, pending, queryable: pending - missing,
+      missing_channel_identity: missing, oldest_age_seconds: oldestSeconds });
+  const data = [
+    backlog(152, 'older-fault', 'wechat_pay', 1, 961),
+    backlog(155, 'assessment-batch', 'wechat_pay', 0, 0),
+    backlog(157, 'independently-verified', 'wechat_pay', 1, 2, 1),
+    backlog(158, 'assessment-batch', 'alipay', 0, 0),
+    row(159, { event: 'merchant_refund_recovery', run_id: 'recovery', outcome: 'completed', query_errors: 0, deferred: 0 }),
+  ];
+  observer.observe(observer.nextSample(161)!, 161, readEvidence({ meta: { count: data.length, progress: 'Complete', isAccurate: true }, data }));
+  assert.equal(observer.report().incident?.observations[0]?.state, 'healthy');
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+  await drain(h);
+  const delivery = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
+  assert.ok(delivery);
+  assert.match(delivery.options!.matterCard!.refund!.summary, /微信支付待处理 1 · 支付宝待处理 0/);
+  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n本轮观测开始 1970-01-01T00:02:41Z/);
+  assert.match(delivery.text, /已观测到以下异常。\n.*00:02:32Z · 微信支付 · 待处理 1.*最久 961 秒/);
+  assert.match(delivery.text, /00:02:37Z · 微信支付 · 待处理 1.*缺渠道身份 1/);
+  assert.match(delivery.text, /监控判定使用的样本。\n.*00:02:35Z · 微信支付 · 待处理 0 ·/);
+  const quote = h.interactions.receive(h.actor('解释两条异常', { parentId: 'delivered-' + delivery.id }));
+  assert.ok('request' in quote);
+  assert.match(quote.request.input, /最久 961 秒[\s\S]*缺渠道身份 1/);
 });
 
 test('repeated refund firings retain a dated diagnostic in the existing owner-private matter', async t => {
@@ -3140,8 +3218,10 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
     await drain(h);
     const original = notices()[0]?.options?.matterCard?.anchor;
     assert.ok(original);
-    assert.match(notices()[0]!.text, /00:02:50Z · 微信支付 · 待处理 1/);
-    assert.doesNotMatch(notices()[0]!.text, /支付宝|恢复 Job · 完成/);
+    const [faultDetails, currentDetails] = notices()[0]!.text.split('本轮最新可用样本。');
+    assert.match(faultDetails!, /00:02:50Z · 微信支付 · 待处理 1/);
+    assert.doesNotMatch(faultDetails!, /支付宝|恢复 Job · 完成/);
+    assert.match(currentDetails!, /支付宝 · 待处理 0/);
 
     const data = [
       row(1041, { event: 'merchant_refund_backlog', run_id: 'private-backlog', channel: 'wechat_pay',
@@ -3177,7 +3257,13 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
       assert.match(followup!.text, /诊断查询失败/);
       assert.doesNotMatch(followup!.text, /00:17:21Z|00:17:22Z/);
     } else {
-      if (!healthyFinal) assert.match(followup!.text, /00:17:21Z · 微信支付 · 待处理 1/);
+      assert.match(followup!.text, /00:17:21Z · 微信支付 · 待处理 1/);
+      if (healthyFinal) {
+        const summary = followup!.options!.matterCard!.refund!.summary;
+        assert.match(summary, /微信支付待处理 0 · 支付宝待处理 0/);
+        assert.match(summary, /恢复 Job · 完成 · 查询错误 0/);
+        assert.doesNotMatch(summary, /降级|查询错误 1/);
+      }
       assert.match(followup!.text, /00:17:22Z · 恢复 Job · 降级 · 查询错误 1（微信支付 1）/);
     }
     assert.match(followup!.text, /当前证据未能确认恢复/);
@@ -3185,6 +3271,487 @@ test('repeated refund firings retain a dated diagnostic in the existing owner-pr
     assert.equal(h.admission.store.requests().length, 0);
     assert.equal(h.codex.calls.length, 0);
   });
+});
+
+function mockRefundHttp(t: TestContext, sdk: Feishu, endpoints: {
+  reply?: (input: { path: { message_id: string }; data: { content: string; uuid: string } }) => Promise<unknown>;
+  create?: (input: { data: { content: string; uuid: string; receive_id: string; msg_type: string } }) => Promise<unknown>;
+}, authenticate = async () => 'fixture-token') {
+  const client = Reflect.get(sdk, 'client') as Client;
+  t.mock.method(client.tokenManager, 'getTenantAccessToken', authenticate);
+  t.mock.method(defaultHttpInstance, 'request', async (request: {
+    url: string;
+    data: { content: string; uuid: string; receive_id: string; msg_type: string };
+  }) => {
+    const reply = /\/messages\/([^/]+)\/reply$/.exec(request.url);
+    if (reply && endpoints.reply) return endpoints.reply({ path: { message_id: reply[1]! }, data: request.data });
+    if (request.url.endsWith('/messages') && endpoints.create) return endpoints.create({ data: request.data });
+    throw new Error('Unexpected Feishu request');
+  });
+}
+
+test('a confirmed refund card schedules one read and delivers one same-matter result across restarts', async t => {
+  const h = setup(t);
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/sls-refund-replay.json', import.meta.url), 'utf8'));
+  const frame = fixture.frames[0];
+  const config = parseObserverConfig(fixture.source, 'replay');
+  const directory = join(h.config.stateDirectory, 'sls-refund');
+  const due = frame.now + 300;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: frame.now * 1000 });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  const reads: [number, number][] = [];
+  let finishRead = () => {};
+  const read: typeof readRefundEvidence = (source, from, through) => readRefundEvidence(source, from, through,
+    async (_config, kind, start, end) => {
+      assert.equal(kind, 'evidence');
+      reads.push([start, end]);
+      await new Promise<void>(resolve => { finishRead = resolve; });
+      const evidence = fixture.frames[2].evidence;
+      return JSON.stringify({ ...evidence, data: evidence.data.map((row: { __time__: string }) => ({ ...row, __time__: String(end - 1) })) });
+    });
+  let observer = new RefundObserver(directory, config.binding);
+  let automaticCycles = 0;
+  const managed = () => new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
+    async () => { automaticCycles++; return true; }, undefined, read);
+  let monitor = managed();
+  t.after(() => { finishRead(); return monitor.close(); });
+  observer.acceptWindow(frame.from, frame.to, readEvaluations(frame.evaluations, config.binding), frame.now);
+  observer.observe(observer.nextSample(frame.now)!, frame.now, readEvidence(frame.evidence));
+  const before = observer.report();
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  projectRefundNotices(observer, h.admission, h.interactions.transport.state);
+  await drain(h);
+  const first = h.sent.find(delivery => delivery.options?.matterCard?.source === 'sls-refund')!;
+  const notice = first.options!.matterCard!;
+  assert.match(notice.refund!.summary, /微信支付待处理 1/);
+  assert.match(notice.refund!.summary, /具体订单待定位/);
+  assert.match(first.text, /最久 961 秒/);
+  const elements = matterCard(notice).body.elements;
+  assert.ok(elements.some(element => 'expanded' in element && element.expanded === false));
+  const button = elements.flatMap(element => 'behaviors' in element ? element.behaviors : [])
+    .find(behavior => behavior?.value.kind === 'refund_recheck');
+  assert.ok(button);
+  const parent = 'delivered-' + first.id;
+  const raw = { schema: '2.0', app_id: 'fixture', event_id: 'request-recheck', tenant_key: notice.tenant,
+    host: 'im_message', operator: { tenant_key: notice.tenant, open_id: notice.user },
+    context: { open_chat_id: notice.chat, open_message_id: parent }, action: { tag: 'button', value: button.value } };
+  const click = normalizeMatterClick(raw, 'fixture')!;
+  assert.ok(click.recheck);
+  assert.equal(normalizeMatterClick(raw, 'another-app'), undefined);
+  assert.equal(monitor.scheduleRecheck({ ...click, user: 'ou_other' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, chat: 'other-chat' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, message: 'unconfirmed-card' }), 'rejected');
+  assert.equal(monitor.scheduleRecheck({ ...click, choice: randomUUID() }), 'rejected');
+  assert.equal(h.interactions.matterAction(click), 'rejected');
+  h.admission.store.maintenance.quiesce();
+  assert.equal(monitor.scheduleRecheck(click), 'rejected');
+  h.admission.store.maintenance.resume();
+  assert.equal(monitor.scheduleRecheck(click), 'accepted');
+  assert.equal(monitor.scheduleRecheck({ ...click, event: 'second-press' }), 'duplicate');
+  assert.equal(observer.nextRecheck(due - 1), undefined);
+  assert.deepEqual(reads, []);
+  await monitor.close();
+
+  await h.restart(true);
+  observer = new RefundObserver(directory, config.binding);
+  monitor = managed();
+  t.mock.timers.setTime(due * 1000);
+  h.admission.store.maintenance.quiesce();
+  monitor.start();
+  await settle();
+  assert.deepEqual(reads, []);
+  h.admission.store.maintenance.resume();
+  const lostAck = t.mock.method(observer, 'recheckProjected', () => { throw Error('lost projection acknowledgement'); });
+  t.mock.method(console, 'error', () => {});
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.deepEqual(reads, [[due - 180, due + 60]]);
+  assert.equal(automaticCycles, 1);
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.equal(automaticCycles, 2);
+  assert.equal(reads.length, 1);
+  finishRead();
+  await settle();
+  assert.equal(lostAck.mock.callCount(), 1);
+  assert.equal(observer.pendingRechecks().length, 1);
+  assert.deepEqual(observer.report(), before);
+  await monitor.close();
+
+  await h.restart(true);
+  observer = new RefundObserver(directory, config.binding);
+  monitor = managed();
+  monitor.start();
+  await settle();
+  await drain(h);
+  const results = h.sent.filter(delivery => delivery.options?.replyTo === parent);
+  assert.equal(results.length, 1);
+  assert.equal(reads.length, 1);
+  assert.equal(observer.pendingRechecks().length, 0);
+  const result = results[0]!;
+  assert.equal(result.options!.matterCard!.anchor, notice.anchor);
+  assert.equal(result.options!.matterCard!.refund!.recheck, undefined);
+  assert.match(result.options!.matterCard!.refund!.summary, /微信支付待处理 0/);
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
+  assert.ok(result.options!.matterCard!.refund!.summary.includes(
+    '样本时间 ' + iso(due + 59) + '\n复查完成时间 ' + iso(due + 240)));
+  assert.match(result.options!.matterCard!.refund!.summary, /对应告警首发/);
+  assert.match(result.text, /聚合样本未见监控异常/);
+  assert.ok(result.text.includes('日志取证窗口 ' + iso(due - 180) + ' 至 ' + iso(due + 60)));
+  assert.match(result.text, /事件状态沿用自动观测结论/);
+  assert.doesNotMatch(result.text, /fixture-inspection|run_id/);
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  let chatFallback = '';
+  mockRefundHttp(t, sdk, {
+    reply: async (input: { path: { message_id: string }; data: { content: string } }) => {
+      assert.equal(input.path.message_id, parent);
+      assert.doesNotMatch(input.data.content, /原告警消息已撤回或删除/);
+      return { code: 230011 };
+    },
+    create: async (input: { data: { receive_id: string; content: string } }) => {
+      assert.equal(input.data.receive_id, result.chat);
+      chatFallback = input.data.content;
+      return { code: 0, data: { message_id: 'fallback-result' } };
+    },
+  });
+  assert.equal(await sdk.send(result.chat, result.text, result.id,
+    { replyTo: result.options?.replyTo, matterCard: result.options?.matterCard }), 'fallback-result');
+  assert.match(chatFallback, /原告警消息已撤回或删除/);
+  assert.match(chatFallback, /对应告警首发/);
+  assert.match(chatFallback, /切到此事项/);
+  assert.equal(h.admission.store.requests().length, 0);
+  assert.equal(h.codex.calls.length, 0);
+  assert.equal(monitor.scheduleRecheck(click), 'duplicate');
+  const reply = h.interactions.receive(h.actor('解释这次复查', { parentId: 'delivered-' + result.id }));
+  assert.ok('request' in reply);
+  assert.equal(reply.request.conversation, notice.anchor);
+  assert.match(reply.request.input, /日志取证窗口/);
+});
+
+test('a refund recheck retries the standalone fallback with the same identity after restart', async t => {
+  const h = setup(t);
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const attempts: string[] = [];
+  let replies = 0;
+  mockRefundHttp(t, sdk, {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async (request: { data: { uuid: string; content: string } }) => {
+      assert.match(request.data.content, /原告警消息已撤回或删除/);
+      attempts.push(request.data.uuid);
+      if (attempts.length === 1) throw Error('Unconfirmed standalone delivery');
+      return { code: 0, data: { message_id: 'om_result' } };
+    },
+  });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  const state = h.interactions.transport.state;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  await new Outbox(state, sdk).flush();
+  assert.equal(state.drainStatus().outbox, 1);
+  await h.restart(true);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
+  try { database.prepare('UPDATE outbox SET next=0').run(); } finally { database.close(); }
+  const reopened = h.interactions.transport.state;
+  await new Outbox(reopened, sdk).flush();
+  assert.equal(replies, 1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(reopened.drainStatus().outbox, 0);
+  assert.equal(reopened.matterReference(h.actor('解读结果', { parentId: 'om_result' }))?.anchor, anchor);
+});
+
+test('the recheck worker drains overdue reservations in order while automatic observation is still reading', async t => {
+  const h = setup(t);
+  const now = Math.floor(Date.now() / 1000);
+  const config = parseObserverConfig({ region: 'fixture', project: 'fixture', rule: 'refund', start: now - 600 }, 'replay');
+  const directory = join(h.config.stateDirectory, 'sls-refund');
+  const observer = new RefundObserver(directory, config.binding);
+  h.admission.confirmOwnerPrivateChat(h.actor('/status'));
+  observer.acceptWindow(now - 600, now - 120, [{ id: 'fire', at: now - 500, status: 'firing' }], now - 120);
+  const notice = observer.pendingNotices()[0]!;
+  const cards = [notice.card, randomUUID(), randomUUID()];
+  const database = new DatabaseSync(join(directory, 'refund-observer.db'));
+  try {
+    const previousNotice = database.prepare('INSERT INTO incident_notices(incident,state,card,projected) VALUES (?,?,?,1)');
+    previousNotice.run(notice.incident, 'needs-attention', cards[1]!);
+    previousNotice.run(notice.incident, 'resolved', cards[2]!);
+  } finally { database.close(); }
+  const parents = ['om_open', 'om_attention', 'om_resolved'];
+  cards.forEach((card, index) => assert.equal(observer.scheduleRecheck(card, notice.incident, parents[index]!, now - 3 + index), 'accepted'));
+  let finishPoll: () => void = () => {};
+  let reads = 0;
+  const slowPoll = new Promise<boolean>(resolve => { finishPoll = () => resolve(false); });
+  const monitor = new ManagedRefundObserver(observer, config, h.admission, h.interactions.transport.state, () => {},
+    () => slowPoll, undefined, async () => { reads++; return { backlog: [] }; });
+  try {
+    monitor.start();
+    await until(() => reads === 3);
+    await drain(h);
+    assert.deepEqual(h.sent.filter(row => row.options?.matterCard?.source === 'sls-refund').map(row => row.options?.replyTo), parents);
+  } finally { finishPoll(); await monitor.close(); }
+});
+
+test('a restart before the first standalone request retains the route without inventing an earlier send', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const switchRoute = state.switchRefundReplyToStandalone.bind(state);
+  t.mock.method(state, 'switchRefundReplyToStandalone', (id: string, providerCode: number) => {
+    switchRoute(id, providerCode);
+    throw Error('Process loss before standalone send');
+  });
+  let replies = 0, sends = 0;
+  mockRefundHttp(t, sdk, {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async () => { sends++; return { code: 230028 }; },
+  });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  await new Outbox(state, sdk).flush();
+  assert.equal(sends, 0);
+  await h.restart(true);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
+  try {
+    assert.equal(database.prepare('SELECT refund_delivery_error FROM matter_cards').get()?.refund_delivery_error, 230011);
+    database.prepare('UPDATE outbox SET next=0').run();
+    const reopened = h.interactions.transport.state;
+    await new Outbox(reopened, sdk).flush();
+    assert.equal(replies, 1);
+    assert.equal(sends, 1);
+    assert.equal(reopened.drainStatus().outbox, 0);
+    const refusal = database.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed FROM matter_cards').get();
+    assert.equal(refusal?.refund_delivery_error, 230028);
+    assert.equal(refusal?.refund_delivery_unconfirmed, 0);
+  } finally { database.close(); }
+});
+
+test('failed Feishu authentication before a recheck POST still allows a fallback when the source is recalled', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  let authenticated = false, replies = 0, sends = 0;
+  mockRefundHttp(t, sdk, {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async () => { sends++; return { code: 0, data: { message_id: 'om_result' } }; },
+  }, async () => {
+    if (!authenticated) throw new Error('Token unavailable before send');
+    return 'fixture-token';
+  });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  assert.equal(replies, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用之前的消息', { parentId: 'om_other' })), undefined);
+  authenticated = true;
+  t.mock.timers.tick(3_600_000);
+  await outbox.flush();
+  assert.equal(replies, 1);
+  assert.equal(sends, 1);
+  assert.equal(state.matterReference(h.actor('解释复查', { parentId: 'om_result' }))?.anchor, anchor);
+});
+
+test('refund replies and standalone messages stop retrying an unconfirmed send after the deduplication window', async t => {
+  for (const standalone of [false, true]) await t.test(standalone ? 'standalone' : 'reply', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const h = setup(t);
+    const state = h.interactions.transport.state;
+    const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+    t.after(() => sdk.close());
+    t.mock.method(console, 'error', () => {});
+    let replies = 0, sends = 0;
+    mockRefundHttp(t, sdk, {
+      reply: async () => { replies++; return { code: standalone ? 230011 : 0 }; },
+      create: async () => { sends++; return { code: 0 }; },
+    });
+    const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+    state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+      title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+    await new Outbox(state, sdk).flush();
+    const quote = h.actor('引用未知结果', { parentId: 'om_unconfirmed' });
+    assert.equal(state.refundReferenceUncertainty(quote), 'pending');
+    await h.restart(true);
+    t.mock.timers.tick(3_600_000);
+    const reopened = h.interactions.transport.state;
+    await new Outbox(reopened, sdk).flush();
+    assert.equal(replies, 1);
+    assert.equal(sends, standalone ? 1 : 0);
+    assert.equal(reopened.refundReferenceUncertainty(quote), 'settled');
+    assert.equal(reopened.drainStatus().outbox, 0);
+  });
+});
+
+test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
+  for (const code of [230001, 230002, 230017, 230020, 230028, 230099, 99991400, 99991401, 99991403, 230049, undefined]) await t.test(String(code ?? 'uncertain'), async t => {
+    const h = setup(t);
+    const state = h.interactions.transport.state;
+    const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+    const parentId = 'om_other';
+    const quote = h.actor('引用另一条消息', { parentId });
+    t.after(() => sdk.close());
+    t.mock.method(console, 'error', () => {});
+    let attempts = 0;
+    let providerCode = code;
+    const sent: string[] = [];
+    mockRefundHttp(t, sdk, {
+      reply: async () => {
+        attempts++;
+        assert.equal(state.refundReferenceUncertainty(quote), 'pending');
+        if (!providerCode) throw Error('Unconfirmed reply');
+        return { code: providerCode };
+      },
+      create: async (input: { data: { content: string } }) => {
+        sent.push(input.data.content);
+        return { code: 0, data: { message_id: 'om_next' } };
+      },
+    });
+    const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+    state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+      title: '商家退款 · 复查结果', text: '测试样本', refund: { summary: '测试样本' }, choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+    assert.equal(state.refundReferenceUncertainty(quote), undefined);
+    state.send(chat, '后续任务通知');
+    const outbox = new Outbox(state, sdk);
+    await outbox.flush();
+    assert.equal(attempts, 1);
+    assert.equal(state.refundReferenceUncertainty(quote), code === undefined || code === 230049 ? 'pending' : undefined);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /后续任务通知/);
+    const permanentRefusal = [230001, 230002, 230028, 230099].includes(code ?? 0);
+    assert.equal(state.drainStatus().outbox, permanentRefusal ? 0 : 1);
+    if (permanentRefusal) {
+      const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+      try {
+        assert.equal(database.prepare('SELECT refund_delivery_error FROM matter_cards').get()?.refund_delivery_error, code);
+      } finally { database.close(); }
+    }
+    if (code === undefined) {
+      const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
+      try { database.prepare('UPDATE outbox SET next=0').run(); } finally { database.close(); }
+      providerCode = 230011;
+      await outbox.flush();
+      assert.equal(attempts, 2);
+      assert.equal(state.refundReferenceUncertainty(quote), 'settled');
+      state.remember(h.actor('之前的确认', { id: 'om_known_inbound' }));
+      assert.equal(state.refundReferenceUncertainty(h.actor('引用已有消息', { parentId: 'om_known_inbound' })), undefined);
+      state.send(chat, '选择事项', { matterCard: { id: randomUUID(), tenant, user, chat, action: 'switch',
+        title: '选择当前事项', text: '选择事项', choices: [{ id: anchor, label: '切到此事项' }] } });
+      state.delivered(state.pending()[0]!.id, 'om_matter_picker');
+      assert.equal(state.refundReferenceUncertainty(h.actor('引用事项列表', { parentId: 'om_matter_picker' })), undefined);
+      assert.equal(sent.length, 1);
+      assert.equal(state.drainStatus().outbox, 0);
+      assert.equal(h.interactions.receive(quote).status, 'matter-choice');
+      assert.equal(h.admission.store.requestForMessage(quote), undefined);
+      const active = await h.launch();
+      const steer = h.actor('/steer 核对当前证据');
+      assert.equal(h.interactions.receive(steer).status, 'control');
+      assert.equal(h.interactions.receive(h.actor('/steer 保留原范围', { parentId: steer.id })).status, 'control');
+      state.send(chat, '任务详情', { taskId: active.request.execution,
+        taskView: { id: randomUUID(), execution: active.request.execution, tenant, user, chat, text: '任务详情' } });
+      await drain(h);
+      const detail = h.sent.find(row => row.options?.taskView?.execution === active.request.execution);
+      assert.ok(detail);
+      const taskQuote = h.interactions.receive(h.actor('请整理当前输出', { parentId: 'delivered-' + detail.id }));
+      assert.ok('request' in taskQuote);
+      await h.native.stop(); await active.running;
+      h.interactions.receive(h.actor('/matter-new 样本核对'));
+      const addressed = h.interactions.receive(h.actor('样本核对：统计已有证据', { parentId }));
+      assert.ok('request' in addressed && addressed.status === 'accepted');
+      assert.equal(addressed.request.input, '统计已有证据');
+      const audit = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+      try {
+        const refusal = audit.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards').get();
+        assert.equal(refusal?.refund_delivery_error, 230011);
+        assert.equal(refusal?.refund_delivery_unconfirmed, 1);
+        assert.equal(refusal?.message, null);
+      } finally { audit.close(); }
+    }
+  });
+});
+
+test('a refund alert refused for invalid content leaves later Feishu messages deliverable', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  mockRefundHttp(t, sdk, { create: async ({ data }: { data: { msg_type: string } }) => {
+    calls.push(data.msg_type);
+    return data.msg_type === 'interactive' ? { code: 230099 } : { code: 0, data: { message_id: 'om_next' } };
+  } });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  state.send(chat, '后续任务通知');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  await outbox.flush();
+  assert.deepEqual(calls, ['interactive', 'post']);
+  assert.equal(state.drainStatus().outbox, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用另一个通知', { parentId: 'om_other' })), undefined);
+});
+
+test('a refund milestone in backoff delays later cards for the same incident while ordinary messages proceed', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  const card = { tenant, user, chat, source: 'sls-refund' as const, anchor, action: 'switch' as const,
+    title: '商家退款', choices: [{ id: anchor, label: '切到此事项' }] };
+  state.enqueueRefundMatter({ ...card, id: randomUUID(), text: '持续观测中' });
+  state.retry(state.pending()[0]!);
+  state.enqueueRefundMatter({ ...card, id: randomUUID(), text: '观测确认恢复' });
+  state.send(chat, '后续任务通知');
+  const [ordinary] = state.pending();
+  assert.equal(ordinary?.body, '后续任务通知');
+  assert.equal(state.pending().length, 1);
+  state.delivered(ordinary!.id, 'om_ordinary');
+  const [opening] = state.pending(Date.now() + 60_000);
+  assert.equal(opening?.body, '持续观测中');
+  assert.equal(state.pending(Date.now() + 60_000).length, 1);
+  state.delivered(opening!.id, 'om_opening');
+  assert.equal(state.pending()[0]?.body, '观测确认恢复');
+});
+
+test('refund card delivery stops after persistent explicit refusals without introducing quote uncertainty', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  let replies = 0;
+  mockRefundHttp(t, sdk, {
+    reply: async () => { replies++; return { code: 230027 }; },
+  });
+  const id = randomUUID(), anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id, tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  t.mock.timers.tick(2000);
+  await outbox.flush();
+  t.mock.timers.tick(3_600_000);
+  await outbox.flush();
+  assert.equal(replies, 2);
+  assert.equal(state.drainStatus().outbox, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用另一条消息', { parentId: 'om_other' })), undefined);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+  try {
+    const expired = database.prepare('SELECT refund_delivery_expired_at,refund_delivery_error,refund_delivery_unconfirmed FROM matter_cards WHERE id=?').get(id);
+    assert.equal(expired?.refund_delivery_expired_at, Date.now());
+    assert.equal(expired?.refund_delivery_error, 230027);
+    assert.equal(expired?.refund_delivery_unconfirmed, 0);
+  } finally { database.close(); }
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

@@ -222,6 +222,12 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
   const transport = new State(join(plan.pilotDirectory, 'transport'));
   try {
     if (admission.store.hasPendingFollowups()) throw new Error('Revoke pending owner follow-ups before rollback');
+    const refundPath = join(plan.pilotDirectory, 'sls-refund', 'refund-observer.db');
+    if (existsSync(refundPath) && database(refundPath, false, db =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='refund_rechecks'").get() &&
+      db.prepare("SELECT 1 FROM refund_rechecks WHERE projected=0 LIMIT 1").get())) {
+      throw new Error('Resume the pilot and drain accepted refund rechecks before rollback');
+    }
     const status = admission.store.drainStatus();
     const delivery = transport.drainStatus();
     if (!status.paused || Object.entries(status).some(([key, value]) => key !== 'paused' && value !== 0) ||

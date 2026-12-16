@@ -39,6 +39,8 @@ The subscription, read-only observation, owner-private card delivery and quoted 
 
 The active [refund diagnosis supplement](changes/add-refund-diagnostic-companion/proposal.md) adds a bounded same-batch read and presents it beside the original incident assessment. The existing recovery boundary remains authoritative and deployment evidence is tracked separately.
 
+The active [refund card recheck](changes/add-refund-card-recheck/proposal.md) covers the summary layout, owner-requested snapshot and same-matter delivery. Its acceptance record tracks source checks and the genuine owner-private test.
+
 ## Active P3 change
 
 [Owner-deferred follow-up](changes/add-owner-deferred-followup/proposal.md) defines a fixed Auto Loop wakeup and a single owner-authorized continuation in the original Codex conversation. The change retains separate isolated and live acceptance.

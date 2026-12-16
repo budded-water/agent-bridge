@@ -2,7 +2,7 @@ import { redactMatterPresentation } from './matter-card.js';
 import type { ReviewPresentation } from './review-card.js';
 import type { DeliveryOptions } from './types.js';
 import { State, type Delivery } from './state.js';
-import { ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
+import { RefundCardRejected, ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
 import type { ApprovalPresentation, ApprovalView } from './approval.js';
 import { escapeTaskMarkdown, redactTaskPresentation, type TaskPresentation } from './task-card.js';
 import type { VisualAttachment, VisualReviewView } from './visual-review.js';
@@ -61,6 +61,7 @@ export class Outbox {
         return value;
       });
       if (taskView) text = taskView.text;
+      let earlierRefundDeliveryUnconfirmed = false;
       try {
         if (delivery.updateMessage && delivery.reviewCard) {
           if (!this.sender.updateReview) throw Error('Review card update transport unavailable');
@@ -80,7 +81,18 @@ export class Outbox {
         }
         const visualImages = delivery.visualImages ? await this.uploadVisualImages(delivery, delivery.visualImages) : undefined;
         if (delivery.visualImages && (!visualImages || this.visualReceiptExpired(delivery))) continue;
+        const refundCard = delivery.matterCard?.source === 'sls-refund';
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
+          ...(refundCard && {
+            refundStandalone: Boolean(delivery.refundStandalone),
+            prepareRefundDeliveryAttempt: () => {
+              const attempt = this.state.prepareRefundDeliveryAttempt(delivery.id);
+              earlierRefundDeliveryUnconfirmed = attempt.earlierUnconfirmed;
+              return attempt;
+            },
+            recordRefundDeliveryDispatch: () => this.state.recordRefundDeliveryDispatch(delivery.id),
+            persistRefundStandalone: providerCode => this.state.switchRefundReplyToStandalone(delivery.id, providerCode),
+          }),
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
           ...(delivery.visualExpires != null && { deliverBefore: delivery.visualExpires }),
           mentions: delivery.mentions ? JSON.parse(delivery.mentions) : undefined, approval: delivery.approval, taskView, reviewCard: delivery.reviewCard,
@@ -99,7 +111,16 @@ export class Outbox {
           this.state.visualReceiptFailed(delivery.id, 'delivery-unconfirmed');
           continue;
         }
-        this.state.retry(delivery);
+        if (error instanceof RefundCardRejected && error.permanent) {
+          this.state.settleRefundDeliveryRefusal(delivery.id, error.providerCode, earlierRefundDeliveryUnconfirmed);
+          console.error(earlierRefundDeliveryUnconfirmed
+            ? 'Feishu refused further refund card delivery; earlier delivery remains unconfirmed'
+            : 'Feishu refused the refund card payload; failure recorded');
+          continue;
+        }
+        this.state.retry(delivery, error instanceof RefundCardRejected
+          ? { code: error.providerCode, earlierUnconfirmed: earlierRefundDeliveryUnconfirmed }
+          : undefined);
         console.error('Message delivery failed; stored result will be retried');
       }
     }
