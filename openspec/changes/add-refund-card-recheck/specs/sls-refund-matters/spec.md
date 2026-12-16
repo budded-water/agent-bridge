@@ -48,6 +48,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **THEN** the result SHALL identify that condition and the source incident's first firing time in the original private chat
 - **AND** the result SHALL retain the source matter for future quotations
 - **AND** the outbox SHALL persist the standalone route before sending and retry that route with the same delivery identifier
+- **AND** an attempt on the standalone route SHALL have its own send boundary for uncertainty
 
 #### Scenario: A reservation or result projection fails
 - **WHEN** a snapshot cannot be recorded or its result cannot be queued for delivery
@@ -71,7 +72,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: A reply target disappears after an unconfirmed attempt
 - **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
 - **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
-- **AND** an unknown quoted message that could be the unconfirmed result SHALL require an explicit matter reference
+- **AND** an unknown quoted message that could be the unconfirmed result SHALL require an explicit matter reference and allow the owner to supply it in the same message
 
 #### Scenario: Rollback would strand an accepted recheck
 - **WHEN** any accepted recheck has yet to reach transport

@@ -457,13 +457,13 @@ export class OwnerMatters {
 
     if (!address && this.admission.projectAddress(message.text)?.outsidePilot) return submit();
     const reference = this.state.matterReference(message);
-    const refundReferenceUncertainty = !reference && this.state.refundReferenceUncertainty(message);
+    const targets = this.explicitTargets(message, reference?.anchor, address?.matter);
+    const refundReferenceUncertainty = !targets.length && this.state.refundReferenceUncertainty(message);
     if (refundReferenceUncertainty) {
       return this.requireResend(message, refundReferenceUncertainty === 'pending'
-        ? '还有告警卡片在确认投递。请稍后重发这条引用，或去掉引用并写明事项。'
-        : '这条引用无法核实对应的事项。请引用原告警卡片，或去掉引用并写明事项。');
+        ? '还有告警卡片在确认投递。请稍后重发，或用「事项名：需求」直接指定。'
+        : '这条引用无法核实对应的事项。请引用原告警卡片，或用「事项名：需求」直接指定。');
     }
-    const targets = this.explicitTargets(message, reference?.anchor, address?.matter);
     if (targets.length > 1) return this.holdConflict(message, targets, address?.input);
 
     const focus = store.focus(scope);

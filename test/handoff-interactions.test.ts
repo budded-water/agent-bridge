@@ -3443,12 +3443,49 @@ test('a refund recheck retries the standalone fallback with the same identity af
   assert.equal(reopened.matterReference(h.actor('解读结果', { parentId: 'om_result' }))?.anchor, anchor);
 });
 
+test('a restart before the first standalone request retains the route without inventing an earlier send', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const switchRoute = state.switchRefundReplyToStandalone.bind(state);
+  t.mock.method(state, 'switchRefundReplyToStandalone', (id: string) => {
+    switchRoute(id);
+    throw Error('Process loss before standalone send');
+  });
+  let replies = 0, sends = 0;
+  Object.assign(sdk, { client: { im: { v1: { message: {
+    reply: async () => { replies++; return { code: 230011 }; },
+    create: async () => { sends++; return { code: 230028 }; },
+  } } } } });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+  await new Outbox(state, sdk).flush();
+  assert.equal(sends, 0);
+  await h.restart(true);
+  const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
+  try {
+    database.prepare('UPDATE outbox SET next=0').run();
+    const reopened = h.interactions.transport.state;
+    await new Outbox(reopened, sdk).flush();
+    assert.equal(replies, 1);
+    assert.equal(sends, 1);
+    assert.equal(reopened.drainStatus().outbox, 0);
+    const refusal = database.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed FROM matter_cards').get();
+    assert.equal(refusal?.refund_delivery_error, 230028);
+    assert.equal(refusal?.refund_delivery_unconfirmed, 0);
+  } finally { database.close(); }
+});
+
 test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
   for (const code of [230001, 230002, 230017, 230020, 230028, 230099, 99991400, 99991401, 99991403, 230049, undefined]) await t.test(String(code ?? 'uncertain'), async t => {
     const h = setup(t);
     const state = h.interactions.transport.state;
     const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
-    const quote = h.actor('引用另一条消息', { parentId: 'om_other' });
+    const parentId = 'om_other';
+    const quote = h.actor('引用另一条消息', { parentId });
     t.after(() => sdk.close());
     t.mock.method(console, 'error', () => {});
     let attempts = 0;
@@ -3499,6 +3536,10 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       assert.equal(state.drainStatus().outbox, 0);
       assert.equal(h.interactions.receive(quote).status, 'matter-choice');
       assert.equal(h.admission.store.requestForMessage(quote), undefined);
+      h.interactions.receive(h.actor('/matter-new 样本核对'));
+      const addressed = h.interactions.receive(h.actor('样本核对：统计已有证据', { parentId }));
+      assert.ok('request' in addressed && addressed.status === 'accepted');
+      assert.equal(addressed.request.input, '统计已有证据');
       const audit = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
       try {
         const refusal = audit.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards').get();

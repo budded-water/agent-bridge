@@ -928,13 +928,13 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  beginRefundReply(delivery: string): boolean {
+  beginRefundDeliveryAttempt(delivery: string): boolean {
     const marked = this.db.prepare('UPDATE outbox SET refund_reply_unconfirmed=1 WHERE id=? AND refund_reply_unconfirmed=0').run(delivery);
     return !marked.changes;
   }
 
   switchRefundReplyToStandalone(delivery: string): void {
-    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1 WHERE id=?').run(delivery);
+    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_reply_unconfirmed=0 WHERE id=?').run(delivery);
     if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
   }
 

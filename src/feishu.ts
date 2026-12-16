@@ -273,6 +273,7 @@ export class Feishu implements ContextPort, ReactionPort {
     };
     if (replyTo && !(refundRecheck && options.refundStandalone)) {
       assertDeliveryWindow(deliverBefore);
+      const earlierReplyUnconfirmed = options.beginRefundDeliveryAttempt?.();
       const response = await this.deliveryWindow.run(deliverBefore, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
@@ -287,7 +288,7 @@ export class Feishu implements ContextPort, ReactionPort {
       if (response.code !== 230011 && response.code !== 230110) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
-        if (options.earlierRefundReplyUnconfirmed) throw new RefundRecheckRejected(response.code, true);
+        if (earlierReplyUnconfirmed) throw new RefundRecheckRejected(response.code, true);
         options.persistRefundStandalone?.();
       }
     }
@@ -295,6 +296,7 @@ export class Feishu implements ContextPort, ReactionPort {
       content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
     }
     assertDeliveryWindow(deliverBefore);
+    options.beginRefundDeliveryAttempt?.();
     const response = await this.deliveryWindow.run(deliverBefore, () =>
       this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
       .catch(error => {

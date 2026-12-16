@@ -61,7 +61,7 @@ export class Outbox {
         return value;
       });
       if (taskView) text = taskView.text;
-      let earlierRefundReplyUnconfirmed = false;
+      let earlierRefundDeliveryUnconfirmed = false;
       try {
         if (delivery.updateMessage && delivery.reviewCard) {
           if (!this.sender.updateReview) throw Error('Review card update transport unavailable');
@@ -82,13 +82,13 @@ export class Outbox {
         const visualImages = delivery.visualImages ? await this.uploadVisualImages(delivery, delivery.visualImages) : undefined;
         if (delivery.visualImages && (!visualImages || this.visualReceiptExpired(delivery))) continue;
         const refundRecheck = delivery.replyTo && delivery.matterCard?.source === 'sls-refund';
-        if (refundRecheck) {
-          earlierRefundReplyUnconfirmed = this.state.beginRefundReply(delivery.id);
-        }
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
-          ...(earlierRefundReplyUnconfirmed && { earlierRefundReplyUnconfirmed }),
           ...(refundRecheck && {
             refundStandalone: Boolean(delivery.refundStandalone),
+            beginRefundDeliveryAttempt: () => {
+              earlierRefundDeliveryUnconfirmed = this.state.beginRefundDeliveryAttempt(delivery.id);
+              return earlierRefundDeliveryUnconfirmed;
+            },
             persistRefundStandalone: () => this.state.switchRefundReplyToStandalone(delivery.id),
           }),
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
@@ -110,13 +110,13 @@ export class Outbox {
           continue;
         }
         if (error instanceof RefundRecheckRejected && error.permanent) {
-          this.state.settleRefundDeliveryRefusal(delivery.id, error.providerCode, earlierRefundReplyUnconfirmed);
-          console.error(earlierRefundReplyUnconfirmed
+          this.state.settleRefundDeliveryRefusal(delivery.id, error.providerCode, earlierRefundDeliveryUnconfirmed);
+          console.error(earlierRefundDeliveryUnconfirmed
             ? 'Feishu refused further refund recheck delivery; earlier delivery remains unconfirmed'
             : 'Feishu refused the refund recheck payload; failure recorded');
           continue;
         }
-        this.state.retry(delivery, error instanceof RefundRecheckRejected && !earlierRefundReplyUnconfirmed);
+        this.state.retry(delivery, error instanceof RefundRecheckRejected && !earlierRefundDeliveryUnconfirmed);
         console.error('Message delivery failed; stored result will be retried');
       }
     }
