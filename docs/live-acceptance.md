@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-17 M6 Auto Loop package upgrade
+
+The managed Hub and Worker moved from v1.12.3 to [v1.13.1](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.13.1) at signed commit `f40385a4cddb3b30f77237658ab4c4b0035c43bf`. The existing Feishu gateway continued running. The cutover quiesced and drained admission, captured the closed scheduler state and service definition, and verified the prior Hub fact prefix. The Hub reported the exact new commit, the Worker recorded a fresh heartbeat, and admission reopened.
+
+In an isolated SQLite snapshot with workers and channels disabled, the new Hub and then the prior Hub opened the same database. The retained fact prefix, integrity check and foreign-key check passed. The pinned candidate also passed scripted Hub routing, assigned-native lifecycle and deferred-follow-up verification. Live health and state checks covered the managed scheduler cutover. The private inventory holds its rollout and backup receipts.
+
 ## 2026-12-11 M6 Auto Loop package upgrade
 
 The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.
