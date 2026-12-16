@@ -150,12 +150,12 @@ test('rollback drains accepted refund rechecks and archives an unconfirmed deliv
     action: 'switch', title: '复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_fixture');
   resumed.recheckProjected(recheck.card); resumed.close();
   const delivery = transport.pending()[0]!;
-  assert.equal(transport.beginRefundDeliveryAttempt(delivery.id), false);
+  assert.equal(transport.beginRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, false);
   transport.close();
   await assert.rejects(rollbackHandoff(h.plan), /delivery or uncertainty has not drained/);
 
   const retry = new State(join(h.plan.pilotDirectory, 'transport'));
-  assert.equal(retry.beginRefundDeliveryAttempt(delivery.id), true);
+  assert.equal(retry.beginRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, true);
   retry.settleRefundDeliveryRefusal(delivery.id, 230110, true); retry.close();
   assert.equal((await rollbackHandoff(h.plan)).restored, true);
   const operation = JSON.parse(readFileSync(join(h.plan.bundleDirectory, 'handoff-operation.json'), 'utf8'));

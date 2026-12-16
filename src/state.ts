@@ -38,7 +38,7 @@ export interface Delivery {
 }
 
 // Keep automatic retries inside Feishu's one-hour message UUID window.
-const visualDeliveryWindowMs = 55 * 60_000;
+const feishuMessageDeliveryWindowMs = 55 * 60_000;
 
 type VisualReceiptFailure = 'target-unavailable' | 'content-rejected' | 'delivery-unconfirmed';
 
@@ -120,8 +120,8 @@ export class State {
       if (!taskColumns.some(column => column.name === 'routing_origin')) this.db.exec('ALTER TABLE tasks ADD COLUMN routing_origin TEXT');
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
-      if (!outboxColumns.some(column => column.name === 'refund_reply_unconfirmed')) {
-        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_unconfirmed INTEGER NOT NULL DEFAULT 0');
+      if (!outboxColumns.some(column => column.name === 'refund_attempt_started')) {
+        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
       }
       if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
         this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
@@ -317,7 +317,7 @@ export class State {
       this.db.prepare('INSERT INTO projected_control_notices VALUES (?,?,?)').run(origin, 'observed', id);
       this.db.prepare('INSERT INTO projected_deliveries VALUES (?,?,0)').run(id, request.execution);
       if (receipt.binding) this.visualReviews.register(id, request.message, this.redact(receipt.body), receipt.binding);
-      const deadline = Date.now() + visualDeliveryWindowMs;
+      const deadline = Date.now() + feishuMessageDeliveryWindowMs;
       this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_images,visual_expires) VALUES (?,?,?,?,?,1,?,?)')
         .run(id, request.message.chat, this.redact(receipt.body), request.message.id, request.execution, JSON.stringify(images), deadline);
       return { delivery: id, status: 'registered' };
@@ -349,7 +349,7 @@ export class State {
     this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_expires) VALUES (?,?,?,?,?,1,?)')
       .run(id, notice.chat, `已合并 · ${notice.repository} PR #${notice.pullRequest} · ${notice.mergeCommit.slice(0, 12)}
 接下来要部署或发版吗？`,
-        notice.message, source.execution, Date.now() + visualDeliveryWindowMs);
+        notice.message, source.execution, Date.now() + feishuMessageDeliveryWindowMs);
   }
 
   saveVisualImages(delivery: string, images: VisualImage[]): void {
@@ -708,10 +708,10 @@ export class State {
   }
 
   refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
-    if (!message.parentId) return;
+    if (!message.parentId || this.hasSeen({ tenant: message.tenant, id: message.parentId })) return;
     const row = this.db.prepare(`SELECT CASE WHEN o.id IS NULL THEN 'settled' ELSE 'pending' END AS status
       FROM matter_cards m LEFT JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
-      AND (m.refund_delivery_unconfirmed=1 OR (o.id IS NOT NULL AND (o.reply_to IS NULL OR o.refund_reply_unconfirmed=1)))
+      AND (m.refund_delivery_unconfirmed=1 OR o.refund_attempt_started>0)
       AND json_extract(m.payload,'$.source')='sls-refund' AND json_extract(m.payload,'$.tenant')=?
       AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=?
       ORDER BY o.id IS NULL LIMIT 1`).get(message.tenant, message.user, message.chat) as { status: 'pending' | 'settled' } | undefined;
@@ -785,13 +785,14 @@ export class State {
 
   pending(now = Date.now(), visual = false): Delivery[] {
     if (visual) this.expireVisualDeliveries(now);
+    else this.expireUnconfirmedRefundDeliveries(now);
     this.queueCardUpdates(Date.now());
     // A delayed status must never appear after its task has finished.
     this.db.prepare(`DELETE FROM outbox WHERE task IS NOT NULL AND task IN
       (SELECT id FROM tasks WHERE status NOT IN ('queued','running'))`).run();
     this.db.prepare(`DELETE FROM outbox WHERE prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?))`).run(Date.now());
     // Visual supplements wait for earlier ordinary messages. A refund
-    // recheck in backoff also yields to the next ordinary chat delivery.
+    // card in backoff also yields to the next ordinary chat delivery.
     const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo,
       refund_reply_standalone AS refundStandalone, mentions, response_task AS taskId, final, approval,
       update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard, matter_card AS matterCard,
@@ -801,7 +802,7 @@ export class State {
       AND NOT EXISTS (SELECT 1 FROM outbox AS previous WHERE previous.chat=current.chat AND previous.sequence<current.sequence
         AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=previous.id)
         AND ((previous.visual_images IS NULL AND previous.visual_expires IS NULL
-          AND (previous.next<=? OR previous.reply_to IS NULL OR json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'))
+          AND (previous.next<=? OR json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'))
           OR (? AND previous.next<=?)))
       ORDER BY sequence LIMIT 20`).all(now, Number(visual), now, Number(visual), now) as unknown as (Omit<Delivery, 'approval' | 'taskView' | 'visualImages'> & { approval: string | null; taskView: string | null; visualImages: string | null })[];
     return rows.map(row => ({ ...row, approval: row.approval ? parseApproval(JSON.parse(row.approval)) : undefined,
@@ -928,13 +929,18 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  beginRefundDeliveryAttempt(delivery: string): boolean {
-    const marked = this.db.prepare('UPDATE outbox SET refund_reply_unconfirmed=1 WHERE id=? AND refund_reply_unconfirmed=0').run(delivery);
-    return !marked.changes;
+  beginRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore: number } {
+    return this.transaction(() => {
+      const row = this.db.prepare('SELECT refund_attempt_started AS started FROM outbox WHERE id=?').get(delivery) as { started: number } | undefined;
+      if (!row) throw new Error('Refund card delivery is no longer queued');
+      const started = row.started || Date.now();
+      if (!row.started) this.db.prepare('UPDATE outbox SET refund_attempt_started=? WHERE id=?').run(started, delivery);
+      return { earlierUnconfirmed: Boolean(row.started), deliverBefore: started + feishuMessageDeliveryWindowMs };
+    });
   }
 
   switchRefundReplyToStandalone(delivery: string): void {
-    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_reply_unconfirmed=0 WHERE id=?').run(delivery);
+    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=0 WHERE id=?').run(delivery);
     if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
   }
 
@@ -947,10 +953,19 @@ export class State {
     });
   }
 
+  private expireUnconfirmedRefundDeliveries(now: number): void {
+    const cutoff = now - feishuMessageDeliveryWindowMs;
+    const expired = 'SELECT id FROM outbox WHERE refund_attempt_started>0 AND refund_attempt_started<=?';
+    this.transaction(() => {
+      this.db.prepare(`UPDATE matter_cards SET refund_delivery_unconfirmed=1 WHERE delivery IN (${expired}) AND message IS NULL`).run(cutoff);
+      this.db.prepare(`DELETE FROM outbox WHERE id IN (${expired})`).run(cutoff);
+    });
+  }
+
   retry(delivery: Delivery, refundReplyRejected = false): void {
     const attempts = delivery.attempts + 1;
     this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
-      refund_reply_unconfirmed=CASE WHEN ? THEN 0 ELSE refund_reply_unconfirmed END WHERE id=?`).run(
+      refund_attempt_started=CASE WHEN ? THEN 0 ELSE refund_attempt_started END WHERE id=?`).run(
       attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), Number(refundReplyRejected), delivery.id,
     );
   }

@@ -9,7 +9,7 @@ import { attachImages, contextText, mentionText, postRows } from './chat-images.
 import { MAX_CONTEXT_IMAGES, MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
 import { naturalControl } from './ux.js';
 import { RECEIVED_EMOJI, type ReactionPort } from './feedback.js';
-import { markdownPost, notificationPost, RefundRecheckRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
+import { markdownPost, notificationPost, RefundCardRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
 import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions, type FileAttachment } from './types.js';
 import { approvalCard, normalizeApprovalClick, type ApprovalPresentation, type ApprovalView, type ApprovalClick, type CardResult } from './approval.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
@@ -264,40 +264,45 @@ export class Feishu implements ContextPort, ReactionPort {
     let content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
     const msg_type = card ? 'interactive' : 'post';
     const { replyTo, deliverBefore } = options;
-    const refundRecheck = Boolean(replyTo && options.matterCard?.source === 'sls-refund');
+    const refundCard = options.matterCard?.source === 'sls-refund';
+    const refundRecheck = Boolean(replyTo && refundCard);
     const checkRefundRejection = (code?: number) => {
       // Explicit provider refusals prove that this attempt did not deliver a card.
-      if (refundRecheck && code !== undefined && rejectedRefundReplies.has(code)) {
-        throw new RefundRecheckRejected(code, rejectedRefundPayloads.has(code));
+      if (refundCard && code !== undefined && rejectedRefundReplies.has(code)) {
+        throw new RefundCardRejected(code, rejectedRefundPayloads.has(code));
       }
     };
     if (replyTo && !(refundRecheck && options.refundStandalone)) {
-      assertDeliveryWindow(deliverBefore);
-      const earlierReplyUnconfirmed = options.beginRefundDeliveryAttempt?.();
-      const response = await this.deliveryWindow.run(deliverBefore, () =>
+      const attempt = options.beginRefundDeliveryAttempt?.();
+      const deadline = attempt?.deliverBefore ?? deliverBefore;
+      assertDeliveryWindow(deadline);
+      const response = await this.deliveryWindow.run(deadline, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
         checkRefundRejection(code);
         if ([230011,230110].includes(code) || (options.visualImages && code === 230028)) return {code,data:undefined};
         throw error;
       });
-      if (response.code === 0) return response.data?.message_id;
+      if (response.code === 0) {
+        if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
+        return response.data?.message_id;
+      }
       checkRefundRejection(response.code);
       if (options.visualImages && response.code === 230028) throw new VisualReplyRejected('Feishu explicitly denied visual receipt content');
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
       if (response.code !== 230011 && response.code !== 230110) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
-        if (earlierReplyUnconfirmed) throw new RefundRecheckRejected(response.code, true);
+        if (attempt?.earlierUnconfirmed) throw new RefundCardRejected(response.code, true);
         options.persistRefundStandalone?.();
       }
     }
     if (refundRecheck && options.matterCard) {
       content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
     }
-    assertDeliveryWindow(deliverBefore);
-    options.beginRefundDeliveryAttempt?.();
-    const response = await this.deliveryWindow.run(deliverBefore, () =>
+    const deadline = options.beginRefundDeliveryAttempt?.().deliverBefore ?? deliverBefore;
+    assertDeliveryWindow(deadline);
+    const response = await this.deliveryWindow.run(deadline, () =>
       this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
       .catch(error => {
         checkRefundRejection(Number(record(record(record(error).response).data).code ?? record(error).code));
@@ -305,6 +310,7 @@ export class Feishu implements ContextPort, ReactionPort {
       });
     checkRefundRejection(response.code);
     if (response.code !== 0) throw new Error('Feishu rejected message delivery');
+    if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
     return response.data?.message_id;
   }
 

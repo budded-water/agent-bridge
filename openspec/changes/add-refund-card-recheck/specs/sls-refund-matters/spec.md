@@ -66,14 +66,20 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** unrelated quotes SHALL remain routable when the recheck is unsent or confirmed refused and no earlier delivery is uncertain
 
 #### Scenario: A payload is permanently refused
-- **WHEN** Feishu definitively rejects the refund recheck card payload
+- **WHEN** Feishu definitively rejects a refund notice or recheck card payload
 - **THEN** transport SHALL retain the refusal against the card identity and settle the queued delivery
 - **AND** any earlier uncertain attempt SHALL remain recorded as unconfirmed
+
+#### Scenario: The first unconfirmed send is outside the retry window
+- **WHEN** the route's first unconfirmed send is 55 minutes old
+- **THEN** transport SHALL settle the queue entry and retain its uncertainty without sending another copy
+- **AND** a response without a message ID SHALL leave the delivery unconfirmed
 
 #### Scenario: A reply target disappears after an unconfirmed attempt
 - **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
 - **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
 - **AND** an unknown quoted message that could be the unconfirmed result SHALL require an explicit matter reference and allow the owner to supply it in the same message
+- **AND** a recorded incoming message SHALL remain distinguishable from an unconfirmed outgoing card
 
 #### Scenario: Rollback would strand an accepted recheck
 - **WHEN** any accepted recheck has yet to reach transport

@@ -3038,6 +3038,7 @@ test('refund milestones retain one private matter across failed projection ackno
     h.sent.push({ chat, text, id, options });
     const message = 'delivered-' + id;
     if (options?.matterCard?.source === 'sls-refund') {
+      options.beginRefundDeliveryAttempt?.();
       interactedBeforeAcknowledgement = true;
       assert.equal(h.interactions.receive(h.actor('Could you explain?', { parentId: message })).status, 'matter-choice');
       assert.equal(h.interactions.receive(h.actor('/steer check recovery', { parentId: message })).status, 'rejected');
@@ -3479,6 +3480,36 @@ test('a restart before the first standalone request retains the route without in
   } finally { database.close(); }
 });
 
+test('refund replies and standalone messages stop retrying an unconfirmed send after the deduplication window', async t => {
+  for (const standalone of [false, true]) await t.test(standalone ? 'standalone' : 'reply', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const h = setup(t);
+    const state = h.interactions.transport.state;
+    const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+    t.after(() => sdk.close());
+    t.mock.method(console, 'error', () => {});
+    let replies = 0, sends = 0;
+    Object.assign(sdk, { client: { im: { v1: { message: {
+      reply: async () => { replies++; return { code: standalone ? 230011 : 0 }; },
+      create: async () => { sends++; return { code: 0 }; },
+    } } } } });
+    const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+    state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+      title: '商家退款 · 复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_notice');
+    await new Outbox(state, sdk).flush();
+    const quote = h.actor('引用未知结果', { parentId: 'om_unconfirmed' });
+    assert.equal(state.refundReferenceUncertainty(quote), 'pending');
+    await h.restart(true);
+    t.mock.timers.tick(3_600_000);
+    const reopened = h.interactions.transport.state;
+    await new Outbox(reopened, sdk).flush();
+    assert.equal(replies, 1);
+    assert.equal(sends, standalone ? 1 : 0);
+    assert.equal(reopened.refundReferenceUncertainty(quote), 'settled');
+    assert.equal(reopened.drainStatus().outbox, 0);
+  });
+});
+
 test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
   for (const code of [230001, 230002, 230017, 230020, 230028, 230099, 99991400, 99991401, 99991403, 230049, undefined]) await t.test(String(code ?? 'uncertain'), async t => {
     const h = setup(t);
@@ -3532,6 +3563,8 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       await outbox.flush();
       assert.equal(attempts, 2);
       assert.equal(state.refundReferenceUncertainty(quote), 'settled');
+      state.remember(h.actor('之前的确认', { id: 'om_known_inbound' }));
+      assert.equal(state.refundReferenceUncertainty(h.actor('引用已有消息', { parentId: 'om_known_inbound' })), undefined);
       assert.equal(sent.length, 1);
       assert.equal(state.drainStatus().outbox, 0);
       assert.equal(h.interactions.receive(quote).status, 'matter-choice');
@@ -3549,6 +3582,29 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       } finally { audit.close(); }
     }
   });
+});
+
+test('a refund alert refused for invalid content leaves later Feishu messages deliverable', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
+  t.after(() => sdk.close());
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  Object.assign(sdk, { client: { im: { v1: { message: { create: async ({ data }: { data: { msg_type: string } }) => {
+    calls.push(data.msg_type);
+    return data.msg_type === 'interactive' ? { code: 230099 } : { code: 0, data: { message_id: 'om_next' } };
+  } } } } } });
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  state.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor, action: 'switch',
+    title: '商家退款 · 告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  state.send(chat, '后续任务通知');
+  const outbox = new Outbox(state, sdk);
+  await outbox.flush();
+  await outbox.flush();
+  assert.deepEqual(calls, ['interactive', 'post']);
+  assert.equal(state.drainStatus().outbox, 0);
+  assert.equal(state.refundReferenceUncertainty(h.actor('引用另一个通知', { parentId: 'om_other' })), undefined);
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

@@ -2,7 +2,7 @@ import { redactMatterPresentation } from './matter-card.js';
 import type { ReviewPresentation } from './review-card.js';
 import type { DeliveryOptions } from './types.js';
 import { State, type Delivery } from './state.js';
-import { RefundRecheckRejected, ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
+import { RefundCardRejected, ReplyTargetUnavailable, VisualReplyRejected } from './reply.js';
 import type { ApprovalPresentation, ApprovalView } from './approval.js';
 import { escapeTaskMarkdown, redactTaskPresentation, type TaskPresentation } from './task-card.js';
 import type { VisualAttachment, VisualReviewView } from './visual-review.js';
@@ -81,13 +81,14 @@ export class Outbox {
         }
         const visualImages = delivery.visualImages ? await this.uploadVisualImages(delivery, delivery.visualImages) : undefined;
         if (delivery.visualImages && (!visualImages || this.visualReceiptExpired(delivery))) continue;
-        const refundRecheck = delivery.replyTo && delivery.matterCard?.source === 'sls-refund';
+        const refundCard = delivery.matterCard?.source === 'sls-refund';
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
-          ...(refundRecheck && {
+          ...(refundCard && {
             refundStandalone: Boolean(delivery.refundStandalone),
             beginRefundDeliveryAttempt: () => {
-              earlierRefundDeliveryUnconfirmed = this.state.beginRefundDeliveryAttempt(delivery.id);
-              return earlierRefundDeliveryUnconfirmed;
+              const attempt = this.state.beginRefundDeliveryAttempt(delivery.id);
+              earlierRefundDeliveryUnconfirmed = attempt.earlierUnconfirmed;
+              return attempt;
             },
             persistRefundStandalone: () => this.state.switchRefundReplyToStandalone(delivery.id),
           }),
@@ -109,14 +110,14 @@ export class Outbox {
           this.state.visualReceiptFailed(delivery.id, 'delivery-unconfirmed');
           continue;
         }
-        if (error instanceof RefundRecheckRejected && error.permanent) {
+        if (error instanceof RefundCardRejected && error.permanent) {
           this.state.settleRefundDeliveryRefusal(delivery.id, error.providerCode, earlierRefundDeliveryUnconfirmed);
           console.error(earlierRefundDeliveryUnconfirmed
-            ? 'Feishu refused further refund recheck delivery; earlier delivery remains unconfirmed'
-            : 'Feishu refused the refund recheck payload; failure recorded');
+            ? 'Feishu refused further refund card delivery; earlier delivery remains unconfirmed'
+            : 'Feishu refused the refund card payload; failure recorded');
           continue;
         }
-        this.state.retry(delivery, error instanceof RefundRecheckRejected && !earlierRefundDeliveryUnconfirmed);
+        this.state.retry(delivery, error instanceof RefundCardRejected && !earlierRefundDeliveryUnconfirmed);
         console.error('Message delivery failed; stored result will be retried');
       }
     }
