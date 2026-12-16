@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Present a useful incident summary and retain evidence
-New owner-private refund notice cards SHALL show the incident state, verified aggregate evidence, and its sample time or range when available. The notice SHALL separately label the observation query start, and the recheck summary SHALL label its completion time. The card SHALL make the detailed historical evidence available within the same message.
+New owner-private refund notice cards SHALL show the incident state, verified aggregate evidence, and its sample time or range when available. The notice SHALL separately label the observation cycle start, and the recheck summary SHALL label its completion time. The card SHALL make the detailed historical evidence available within the same message.
 
 #### Scenario: A refund notice contains incomplete evidence
 - **WHEN** a notice has missing or insufficient evidence
@@ -32,6 +32,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **WHEN** an authenticated callback identifies the enrolled owner, the confirmed card message and its incident choice
 - **THEN** the observer SHALL retain one reservation about five minutes later
 - **AND** subsequent presses of that card SHALL reuse the original reservation
+- **AND** a subsequent press SHALL acknowledge the existing reservation without promising a delivery outcome
 
 #### Scenario: A callback has incorrect or unavailable authority
 - **WHEN** a callback targets the wrong owner, chat or card identity, or the observer is paused

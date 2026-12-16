@@ -3166,7 +3166,7 @@ test('a healthy refund observation keeps old faults and the actual assessed batc
   const delivery = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
   assert.ok(delivery);
   assert.match(delivery.options!.matterCard!.refund!.summary, /微信支付待处理 1 · 支付宝待处理 0/);
-  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n读取发起时间 1970-01-01T00:02:41Z/);
+  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n本轮观测开始 1970-01-01T00:02:41Z/);
   assert.match(delivery.text, /已观测到以下异常。\n.*00:02:32Z · 微信支付 · 待处理 1.*最久 961 秒/);
   assert.match(delivery.text, /00:02:37Z · 微信支付 · 待处理 1.*缺渠道身份 1/);
   assert.match(delivery.text, /监控判定使用的样本。\n.*00:02:35Z · 微信支付 · 待处理 0 ·/);

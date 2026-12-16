@@ -226,7 +226,7 @@ export class Feishu implements ContextPort, ReactionPort {
             } catch { console.error('Card decision could not be confirmed'); }
             if (matter?.recheck) return { toast: { type: result === 'rejected' ? 'warning' : 'info', content:
               result === 'accepted' ? '已预约约 ' + refundRecheckMinutes + ' 分钟后复查。'
-                : result === 'duplicate' ? '这张卡片已预约过复查，结果会回到原事项。' : '当前无法预约，请核对卡片或稍后再试。' } };
+                : result === 'duplicate' ? '这张卡片已预约过复查。' : '当前无法预约，请核对卡片或稍后再试。' } };
             return { toast: { type: result === 'rejected' ? 'warning' : 'info', content: result === 'rejected'
               ? '请求可能已处理、过期或尚未核实，请查看任务状态。' : visual ?
                 (result === 'duplicate' ? '此决定已记录，请查看卡片状态。' : '已记录本次决定，请查看卡片进度。')
