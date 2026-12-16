@@ -159,7 +159,7 @@ export class Feishu implements ContextPort, ReactionPort {
     const httpInstance: SdkHttpInstance = Object.create(sdkHttp);
     httpInstance.request = request => {
       const tracking = this.deliveryWindow.getStore();
-      if (tracking?.deadline === undefined) return sdkHttp.request(request);
+      if (!tracking || (tracking.deadline === undefined && !tracking.recordRefundDispatch)) return sdkHttp.request(request);
       // The SDK awaits tenant authentication before dispatch. Redirects would
       // allow the HTTP client to issue a second POST after this check.
       assertDeliveryWindow(tracking.deadline);

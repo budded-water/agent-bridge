@@ -77,10 +77,15 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** any earlier uncertain attempt SHALL remain recorded as unconfirmed
 
 #### Scenario: The delivery retry window expires
-- **WHEN** the card's first send attempt is 55 minutes old
+- **WHEN** the card's first message POST dispatch is 55 minutes old
 - **THEN** transport SHALL record the expiry and settle the queue entry without sending another copy
 - **AND** confirmed refusals SHALL remain distinguishable from an earlier attempt with an uncertain outcome
 - **AND** a response without a message ID SHALL leave the delivery unconfirmed
+
+#### Scenario: A newer reread contradicts a prior recheck batch
+- **WHEN** a recheck for the same incident returns different observations for a batch already seen in a prior recheck
+- **THEN** the new recheck SHALL exclude that batch when assessing its samples
+- **AND** the prior snapshot and automatic incident state SHALL remain independent of the new assessment
 
 #### Scenario: The previous gateway still owns queued refund deliveries
 - **WHEN** a previous gateway queued a refund card without recording a send window

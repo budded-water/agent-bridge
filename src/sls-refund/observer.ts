@@ -278,6 +278,10 @@ export class RefundObserver {
         if (!columns.some(column => column.name === 'evidence_through')) {
           this.db.exec('ALTER TABLE observations ADD COLUMN evidence_through INTEGER');
         }
+        const recheckColumns = this.db.prepare('PRAGMA table_info(refund_rechecks)').all() as { name: string }[];
+        if (!recheckColumns.some(column => column.name === 'source_evidence')) {
+          this.db.exec('ALTER TABLE refund_rechecks ADD COLUMN source_evidence TEXT');
+        }
         const sourceColumns = this.db.prepare('PRAGMA table_info(source)').all() as { name: string }[];
         if (sourceColumns.some(column => column.name === 'idle_floor')) {
           // The deployed candidate used a column the previous observer cannot open.
@@ -613,21 +617,26 @@ export class RefundObserver {
   }
 
   recordRecheck(recheck: RefundRecheck, observed: number, from: number, through: number, source: Evidence, completed = observed): void {
-    const history = evidenceHistory([...this.observationRows(recheck.incident), { evidence: source, observed, evidenceThrough: through }]);
-    const evidence = qualifyEvidence(source, history);
-    const assessment = assess(evidence, observed, from, through);
-    const samples = assessment.state === 'unavailable'
-      ? availableEvidence(source, evidence, history, observed, from, through)
-      : { backlog: evidence.backlog, recovery: evidence.recovery };
-    const result: RefundSnapshot = {
-      ...assessment, ...samples, observed, from, through, completed,
-    };
-    this.db.prepare('UPDATE refund_rechecks SET result=? WHERE source_card=? AND result IS NULL')
-      .run(JSON.stringify(result), recheck.source_card);
+    this.transaction(() => {
+      const previous = (this.db.prepare('SELECT result,source_evidence FROM refund_rechecks WHERE incident=? AND source_evidence IS NOT NULL')
+        .all(recheck.incident) as { result: string; source_evidence: string }[]).map(row => {
+        const snapshot = JSON.parse(row.result) as RefundSnapshot;
+        return { evidence: JSON.parse(row.source_evidence) as Evidence, observed: snapshot.observed, evidenceThrough: snapshot.through };
+      });
+      const history = evidenceHistory([...this.observationRows(recheck.incident), ...previous, { evidence: source, observed, evidenceThrough: through }]);
+      const evidence = qualifyEvidence(source, history);
+      const assessment = assess(evidence, observed, from, through);
+      const samples = assessment.state === 'unavailable'
+        ? availableEvidence(source, evidence, history, observed, from, through)
+        : { backlog: evidence.backlog, recovery: evidence.recovery };
+      const result: RefundSnapshot = { ...assessment, ...samples, observed, from, through, completed };
+      this.db.prepare('UPDATE refund_rechecks SET result=?,source_evidence=? WHERE source_card=? AND result IS NULL')
+        .run(JSON.stringify(result), JSON.stringify(source), recheck.source_card);
+    });
   }
 
   pendingRechecks() {
-    return (this.db.prepare(`SELECT r.*, i.opened FROM refund_rechecks r JOIN incidents i ON i.id=r.incident
+    return (this.db.prepare(`SELECT r.source_card,r.incident,r.message,r.card,r.due,r.result,i.opened FROM refund_rechecks r JOIN incidents i ON i.id=r.incident
       WHERE r.result IS NOT NULL AND r.projected=0 ORDER BY r.due,r.source_card LIMIT 10`)
       .all() as (RefundRecheck & { result: string; opened: number })[]).map(row => ({ ...row, result: JSON.parse(row.result) as RefundSnapshot }));
   }

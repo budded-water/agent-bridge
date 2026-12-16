@@ -29,6 +29,31 @@ function samples(at: number, oldestSeconds = 0, missing = 0): Evidence {
     recovery, recoveryRun, recoveryBatches: { [recoveryRun]: recovery },
   };
 }
+
+test('a newer owner recheck excludes batches that contradict a prior recheck after restart', t => {
+  const h = setup(t);
+  let observer = h.open();
+  t.after(() => observer.close());
+  observer.acceptWindow(100, 160, [{ id: 'fire', at: 150, status: 'firing' }], 161);
+  const source = observer.pendingNotices()[0]!;
+  const automatic = observer.report();
+  const database = new DatabaseSync(join(h.directory, 'refund-observer.db'));
+  try {
+    database.prepare('INSERT INTO incident_notices(incident,state,card,projected) VALUES (?,?,?,1)')
+      .run(source.incident, 'needs-attention', 'previous-attention-notice');
+  } finally { database.close(); }
+  assert.equal(observer.scheduleRecheck(source.card, source.incident, 'om_first', 461), 'accepted');
+  assert.equal(observer.scheduleRecheck('previous-attention-notice', source.incident, 'om_second', 481), 'accepted');
+  const first = observer.nextRecheck(461)!;
+  observer.recordRecheck(first, 461, 161, 401, samples(399, 1200));
+  assert.equal(observer.pendingRechecks()[0]!.result.state, 'issue');
+  observer.recheckProjected(first.card);
+  observer.close();
+  observer = h.open();
+  observer.recordRecheck(observer.nextRecheck(481)!, 481, 181, 421, samples(399));
+  assert.equal(observer.pendingRechecks()[0]!.result.state, 'unavailable');
+  assert.deepEqual(observer.report(), automatic);
+});
 function response<Row>(data: Row[], progress = 'Complete') {
   return { meta: { progress, isAccurate: true, count: data.length }, data };
 }

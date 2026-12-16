@@ -3553,7 +3553,7 @@ test('failed Feishu authentication before a recheck POST still allows a fallback
   assert.equal(replies, 0);
   assert.equal(state.refundReferenceUncertainty(h.actor('引用之前的消息', { parentId: 'om_other' })), undefined);
   authenticated = true;
-  t.mock.timers.tick(2000);
+  t.mock.timers.tick(3_600_000);
   await outbox.flush();
   assert.equal(replies, 1);
   assert.equal(sends, 1);
