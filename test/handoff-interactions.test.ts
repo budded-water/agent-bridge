@@ -3565,6 +3565,10 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       assert.equal(state.refundReferenceUncertainty(quote), 'settled');
       state.remember(h.actor('之前的确认', { id: 'om_known_inbound' }));
       assert.equal(state.refundReferenceUncertainty(h.actor('引用已有消息', { parentId: 'om_known_inbound' })), undefined);
+      state.send(chat, '选择事项', { matterCard: { id: randomUUID(), tenant, user, chat, action: 'switch',
+        title: '选择当前事项', text: '选择事项', choices: [{ id: anchor, label: '切到此事项' }] } });
+      state.delivered(state.pending()[0]!.id, 'om_matter_picker');
+      assert.equal(state.refundReferenceUncertainty(h.actor('引用事项列表', { parentId: 'om_matter_picker' })), undefined);
       assert.equal(sent.length, 1);
       assert.equal(state.drainStatus().outbox, 0);
       assert.equal(h.interactions.receive(quote).status, 'matter-choice');

@@ -39,6 +39,7 @@ export interface Delivery {
 
 // Keep automatic retries inside Feishu's one-hour message UUID window.
 const feishuMessageDeliveryWindowMs = 55 * 60_000;
+const refundAttemptNotStarted = -1;
 
 type VisualReceiptFailure = 'target-unavailable' | 'content-rejected' | 'delivery-unconfirmed';
 
@@ -120,15 +121,16 @@ export class State {
       if (!taskColumns.some(column => column.name === 'routing_origin')) this.db.exec('ALTER TABLE tasks ADD COLUMN routing_origin TEXT');
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
-      if (!outboxColumns.some(column => column.name === 'refund_attempt_started')) {
-        this.transaction(() => {
-          if (outboxColumns.some(column => column.name === 'matter_card') &&
-            this.db.prepare("SELECT 1 FROM outbox WHERE json_extract(matter_card,'$.source')='sls-refund' LIMIT 1").get()) {
-            throw new Error('Drain queued refund cards with the previous gateway before upgrading');
-          }
-          this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
-        });
-      }
+      const hasRefundAttemptWindow = outboxColumns.some(column => column.name === 'refund_attempt_started');
+      this.transaction(() => {
+        // A zero value identifies a card enqueued by a gateway without send-window tracking.
+        if (outboxColumns.some(column => column.name === 'matter_card') &&
+          this.db.prepare(`SELECT 1 FROM outbox WHERE json_extract(matter_card,'$.source')='sls-refund'
+            ${hasRefundAttemptWindow ? 'AND refund_attempt_started=0' : ''} LIMIT 1`).get()) {
+          throw new Error('Drain queued refund cards with the previous gateway before upgrading');
+        }
+        if (!hasRefundAttemptWindow) this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+      });
       if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
         this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
       }
@@ -633,8 +635,8 @@ export class State {
       if (p.chat !== chat) throw Error('Matter presentation target differs');
       const insert = () => {
         const id = randomUUID();
-        this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,matter_card) VALUES (?,?,?,?,?)')
-          .run(id, chat, p.text, options.replyTo ?? null, JSON.stringify(p));
+        this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,matter_card,refund_attempt_started) VALUES (?,?,?,?,?,?)')
+          .run(id, chat, p.text, options.replyTo ?? null, JSON.stringify(p), p.source === 'sls-refund' ? refundAttemptNotStarted : 0);
         this.db.prepare('INSERT INTO matter_cards(id,delivery,payload) VALUES (?,?,?)').run(p.id, id, JSON.stringify(p));
       };
       if (this.db.isTransaction) insert(); else this.transaction(insert);
@@ -714,7 +716,8 @@ export class State {
   }
 
   refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
-    if (!message.parentId || this.hasSeen({ tenant: message.tenant, id: message.parentId })) return;
+    if (!message.parentId || this.hasSeen({ tenant: message.tenant, id: message.parentId }) ||
+      this.confirmedMatter(message.parentId, message)) return;
     const row = this.db.prepare(`SELECT CASE WHEN o.id IS NULL THEN 'settled' ELSE 'pending' END AS status
       FROM matter_cards m LEFT JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
       AND (m.refund_delivery_unconfirmed=1 OR o.refund_attempt_started>0)
@@ -939,14 +942,16 @@ export class State {
     return this.transaction(() => {
       const row = this.db.prepare('SELECT refund_attempt_started AS started FROM outbox WHERE id=?').get(delivery) as { started: number } | undefined;
       if (!row) throw new Error('Refund card delivery is no longer queued');
-      const started = row.started || Date.now();
-      if (!row.started) this.db.prepare('UPDATE outbox SET refund_attempt_started=? WHERE id=?').run(started, delivery);
-      return { earlierUnconfirmed: Boolean(row.started), deliverBefore: started + feishuMessageDeliveryWindowMs };
+      const earlierUnconfirmed = row.started > 0;
+      const started = earlierUnconfirmed ? row.started : Date.now();
+      if (!earlierUnconfirmed) this.db.prepare('UPDATE outbox SET refund_attempt_started=? WHERE id=?').run(started, delivery);
+      return { earlierUnconfirmed, deliverBefore: started + feishuMessageDeliveryWindowMs };
     });
   }
 
   switchRefundReplyToStandalone(delivery: string): void {
-    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=0 WHERE id=?').run(delivery);
+    const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=? WHERE id=?')
+      .run(refundAttemptNotStarted, delivery);
     if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
   }
 
@@ -971,8 +976,8 @@ export class State {
   retry(delivery: Delivery, refundReplyRejected = false): void {
     const attempts = delivery.attempts + 1;
     this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
-      refund_attempt_started=CASE WHEN ? THEN 0 ELSE refund_attempt_started END WHERE id=?`).run(
-      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), Number(refundReplyRejected), delivery.id,
+      refund_attempt_started=CASE WHEN ? THEN ? ELSE refund_attempt_started END WHERE id=?`).run(
+      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), Number(refundReplyRejected), refundAttemptNotStarted, delivery.id,
     );
   }
 

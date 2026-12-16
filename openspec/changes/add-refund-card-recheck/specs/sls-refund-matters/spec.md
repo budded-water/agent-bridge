@@ -78,12 +78,13 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: The previous gateway still owns queued refund deliveries
 - **WHEN** a previous gateway queued a refund card without recording a send window
 - **THEN** the upgrade SHALL require the previous gateway to drain that delivery before it changes the refund retry schema
+- **AND** the same check SHALL apply when re-upgrading a state directory used by an older gateway
 
 #### Scenario: A reply target disappears after an unconfirmed attempt
 - **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
 - **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
 - **AND** an unknown quoted message that could be the unconfirmed result SHALL require an explicit matter reference and allow the owner to supply it in the same message
-- **AND** a recorded incoming message SHALL remain distinguishable from an unconfirmed outgoing card
+- **AND** recorded incoming messages and confirmed matter cards SHALL remain distinguishable from an unconfirmed outgoing card
 
 #### Scenario: Rollback would strand an accepted recheck
 - **WHEN** any accepted recheck has yet to reach transport

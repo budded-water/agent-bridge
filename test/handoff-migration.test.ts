@@ -145,7 +145,12 @@ test('a gateway upgrade requires the old refund delivery queue to drain before s
   } finally { legacy.close(); }
   const upgraded = new State(directory);
   assert.equal(upgraded.drainStatus().outbox, 0);
+  upgraded.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '回退后收到的告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
   upgraded.close();
+  const downgraded = new DatabaseSync(join(directory, 'bridge.db'));
+  try { downgraded.exec('UPDATE outbox SET refund_attempt_started=0'); } finally { downgraded.close(); }
+  assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
 });
 
 test('rollback drains accepted refund rechecks and archives an unconfirmed delivery when its target disappears', async t => {
