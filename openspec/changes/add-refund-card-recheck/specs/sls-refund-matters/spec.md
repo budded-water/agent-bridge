@@ -62,6 +62,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: Feishu has not accepted a recheck reply
 - **WHEN** the recheck delivery is waiting for retry after a provider error
 - **THEN** the retained recheck reply SHALL yield to subsequent ordinary messages
+- **AND** refund cards for the same incident SHALL preserve their delivery order
 - **AND** only a confirmed missing source permits switching to standalone delivery
 - **AND** unrelated quotes SHALL remain routable when the recheck is unsent or confirmed refused and no earlier delivery is uncertain
 

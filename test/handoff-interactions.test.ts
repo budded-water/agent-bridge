@@ -3543,9 +3543,6 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     await outbox.flush();
     assert.equal(attempts, 1);
     assert.equal(state.refundReferenceUncertainty(quote), code === undefined || code === 230049 ? 'pending' : undefined);
-    assert.deepEqual(sent, []);
-    await outbox.flush();
-    assert.equal(attempts, 1);
     assert.equal(sent.length, 1);
     assert.match(sent[0]!, /后续任务通知/);
     const permanentRefusal = [230001, 230028, 230099].includes(code ?? 0);
@@ -3573,6 +3570,11 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       assert.equal(state.drainStatus().outbox, 0);
       assert.equal(h.interactions.receive(quote).status, 'matter-choice');
       assert.equal(h.admission.store.requestForMessage(quote), undefined);
+      const active = await h.launch();
+      const steer = h.actor('/steer 核对当前证据');
+      assert.equal(h.interactions.receive(steer).status, 'control');
+      assert.equal(h.interactions.receive(h.actor('/steer 保留原范围', { parentId: steer.id })).status, 'control');
+      await h.native.stop(); await active.running;
       h.interactions.receive(h.actor('/matter-new 样本核对'));
       const addressed = h.interactions.receive(h.actor('样本核对：统计已有证据', { parentId }));
       assert.ok('request' in addressed && addressed.status === 'accepted');
@@ -3609,6 +3611,27 @@ test('a refund alert refused for invalid content leaves later Feishu messages de
   assert.deepEqual(calls, ['interactive', 'post']);
   assert.equal(state.drainStatus().outbox, 0);
   assert.equal(state.refundReferenceUncertainty(h.actor('引用另一个通知', { parentId: 'om_other' })), undefined);
+});
+
+test('a refund milestone in backoff delays later cards for the same incident while ordinary messages proceed', async t => {
+  const h = setup(t);
+  const state = h.interactions.transport.state;
+  const anchor = randomUUID(), { tenant, operator: user, chat } = h.admission.scope;
+  const card = { tenant, user, chat, source: 'sls-refund' as const, anchor, action: 'switch' as const,
+    title: '商家退款', choices: [{ id: anchor, label: '切到此事项' }] };
+  state.enqueueRefundMatter({ ...card, id: randomUUID(), text: '持续观测中' });
+  state.retry(state.pending()[0]!);
+  state.enqueueRefundMatter({ ...card, id: randomUUID(), text: '观测确认恢复' });
+  state.send(chat, '后续任务通知');
+  const [ordinary] = state.pending();
+  assert.equal(ordinary?.body, '后续任务通知');
+  assert.equal(state.pending().length, 1);
+  state.delivered(ordinary!.id, 'om_ordinary');
+  const [opening] = state.pending(Date.now() + 60_000);
+  assert.equal(opening?.body, '持续观测中');
+  assert.equal(state.pending(Date.now() + 60_000).length, 1);
+  state.delivered(opening!.id, 'om_opening');
+  assert.equal(state.pending()[0]?.body, '观测确认恢复');
 });
 
 test('managed refund observation retries a failed read and defers notifications through maintenance and shutdown', async t => {

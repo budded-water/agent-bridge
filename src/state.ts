@@ -800,8 +800,7 @@ export class State {
     this.db.prepare(`DELETE FROM outbox WHERE task IS NOT NULL AND task IN
       (SELECT id FROM tasks WHERE status NOT IN ('queued','running'))`).run();
     this.db.prepare(`DELETE FROM outbox WHERE prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?))`).run(Date.now());
-    // Visual supplements wait for earlier ordinary messages. A refund
-    // card in backoff also yields to the next ordinary chat delivery.
+    // Refund cards preserve incident order while ordinary chat delivery can proceed.
     const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo,
       refund_reply_standalone AS refundStandalone, mentions, response_task AS taskId, final, approval,
       update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard, matter_card AS matterCard,
@@ -811,9 +810,11 @@ export class State {
       AND NOT EXISTS (SELECT 1 FROM outbox AS previous WHERE previous.chat=current.chat AND previous.sequence<current.sequence
         AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=previous.id)
         AND ((previous.visual_images IS NULL AND previous.visual_expires IS NULL
-          AND (previous.next<=? OR json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'))
+          AND (json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'
+            OR (json_extract(current.matter_card,'$.source')='sls-refund'
+              AND json_extract(previous.matter_card,'$.anchor')=json_extract(current.matter_card,'$.anchor'))))
           OR (? AND previous.next<=?)))
-      ORDER BY sequence LIMIT 20`).all(now, Number(visual), now, Number(visual), now) as unknown as (Omit<Delivery, 'approval' | 'taskView' | 'visualImages'> & { approval: string | null; taskView: string | null; visualImages: string | null })[];
+      ORDER BY sequence LIMIT 20`).all(now, Number(visual), Number(visual), now) as unknown as (Omit<Delivery, 'approval' | 'taskView' | 'visualImages'> & { approval: string | null; taskView: string | null; visualImages: string | null })[];
     return rows.map(row => ({ ...row, approval: row.approval ? parseApproval(JSON.parse(row.approval)) : undefined,
       reviewCard: row.reviewCard ? parseReviewPresentation(JSON.parse(row.reviewCard as unknown as string)) : undefined, taskView: row.taskView ? parseTaskPresentation(JSON.parse(row.taskView)) : undefined,
       matterCard: row.matterCard ? parseMatterPresentation(JSON.parse(row.matterCard as unknown as string)) : undefined,

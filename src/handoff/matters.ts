@@ -397,13 +397,22 @@ export class OwnerMatters {
     return this.owner(message) && newTopic.test(message.text.trim()) && !this.address(message);
   }
 
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    const uncertainty = this.state.refundReferenceUncertainty(message);
+    if (!uncertainty || !message.parentId) return;
+    const parent = { ...message, id: message.parentId };
+    const store = this.admission.store;
+    if (store.requestForMessage(parent) || store.control(parent) || store.retained(parent)) return;
+    return uncertainty;
+  }
+
   overridesNaturalSteer(message: IncomingMessage): boolean {
     if (!this.owner(message)) return false;
     const scope = this.scope(message), store = this.admission.store.matters;
     if (this.state.matterReference(message) || this.address(message) ||
       pullRequests(message.text).some(ref => store.bound(scope, ref))) return true;
     if (message.parentId) return !this.state.referencedTask(message.parentId, scope.owner) &&
-      (this.hasNamedMatters(message) || !!this.state.refundReferenceUncertainty(message));
+      (this.hasNamedMatters(message) || !!this.refundReferenceUncertainty(message));
     const focus = store.focus(scope);
     return Boolean(focus && focus !== DEFAULT_MATTER && /^只(?:看|统计|查询|分析|读取)/.test(message.text.trim()) &&
       !this.admission.store.unsettled().some(execution => execution.status === 'active'));
@@ -458,7 +467,7 @@ export class OwnerMatters {
     if (!address && this.admission.projectAddress(message.text)?.outsidePilot) return submit();
     const reference = this.state.matterReference(message);
     const targets = this.explicitTargets(message, reference?.anchor, address?.matter);
-    const refundReferenceUncertainty = !targets.length && this.state.refundReferenceUncertainty(message);
+    const refundReferenceUncertainty = !targets.length && this.refundReferenceUncertainty(message);
     if (refundReferenceUncertainty) {
       return this.requireResend(message, refundReferenceUncertainty === 'pending'
         ? '还有告警卡片在确认投递。请稍后重发，或用「事项名：需求」直接指定。'
