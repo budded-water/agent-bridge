@@ -25,6 +25,7 @@ import type { VisualWorkflows } from '../src/handoff/visual-review-workflow.js';
 import { fingerprint } from '../src/handoff/verification-profile.js';
 import { acquireRoot, fenceFile, manageRuntime, openRuntimeControl, writePrivate } from '../src/handoff/ownership.js';
 import { matterCard, normalizeMatterClick, NEW_MATTER_CHOICE } from '../src/matter-card.js';
+import type { MatterIntent, MatterIntentClassifier, MatterIntentInput } from '../src/handoff/matter-intent.js';
 import type { ApprovalClick, ApprovalView, ApprovalPresentation } from '../src/approval.js';
 
 import { ManagedRefundObserver, projectRefundNotices } from '../src/handoff/refund-monitor.js';
@@ -38,7 +39,7 @@ class ManagedFake extends FakeCodex implements ManagedCodex {
 }
 
 function setup(t: TestContext, publish: () => Promise<void> = async () => {}, context?: ContextPort, extraProjects: string[] = [],
-  workflows: VisualWorkflows = {}, deferredFollowups = false) {
+  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'handoff-interactions-')));
   const project = join(root, 'project'); mkdirSync(project);
   const projects = { pilot: project, ...Object.fromEntries(extraProjects.map(name => {
@@ -68,7 +69,7 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
   let add = async (message: string) => { const id = 'reaction-' + message; reactions.set(message, id); return id; };
   const port = { addReaction: (message: string) => add(message),
     findReaction: async (message: string) => reactions.get(message), removeReaction: (message: string) => remove(message) };
-  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups);
+  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter);
   const actor = (text: string, overrides = {}) => ({ tenant: scope.tenant, user: scope.operator, chat: scope.chat, id: randomUUID(), text, chatType: 'p2p' as const, ...overrides });
   const launch = async () => {
     const message = actor('Inspect this assigned task');
@@ -90,7 +91,7 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
       admission = new PilotAdmission(config.stateDirectory, scope);
       native = new NativeExecutions(admission, config, () => codex, undefined, { deferredFollowups: enableFollowups });
     }
-    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups);
+    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter);
     await interactions.recover();
     return interactions;
   };
@@ -2019,6 +2020,154 @@ test('an additive subject offers the current topic or a fresh start with the sam
     event: randomUUID(), choice: request.conversation }), 'accepted');
   assert.equal(h.admission.store.requestForMessage(other)?.conversation, request.conversation);
   assert.equal(h.admission.store.matters.focus(scope), latest);
+});
+
+function setupMatterIntent(t: TestContext, classify: MatterIntentClassifier) {
+  const h = setup(t, undefined, undefined, [], {}, false, classify);
+  const seed = h.actor('换个话题，商家退款复查');
+  const routed = h.interactions.receive(seed);
+  assert.ok('request' in routed && routed.request);
+  const scope = { owner: ownerKey(seed), project: h.admission.project };
+  return { h, seed, current: routed.request.conversation, scope };
+}
+
+test('semantic routing holds the message, continues a matching request and opens an independent matter once', async t => {
+  const classified: MatterIntentInput[] = [];
+  let decide!: (intent: MatterIntent) => void;
+  const { h, current, scope } = setupMatterIntent(t, (input, signal) => {
+    classified.push(input);
+    return new Promise(resolve => {
+      decide = resolve;
+      signal.addEventListener('abort', () => resolve('ask'), { once: true });
+    });
+  });
+  const related = h.actor('退款结果为什么晚了？');
+  assert.equal(h.interactions.receive(related).status, 'matter-routing');
+  assert.equal(h.interactions.receive(related).status, 'duplicate');
+  const concurrent = h.actor('给首页做个对照分析');
+  assert.equal(h.interactions.receive(concurrent).status, 'matter-choice');
+  await drain(h);
+  assert.equal(classified.length, 1);
+  assert.equal(classified[0]?.current.title, '商家退款复查');
+  assert.equal(h.admission.store.requestForMessage(related), undefined);
+  assert.equal(h.admission.store.requestForMessage(concurrent), undefined);
+  assert.ok(h.sent.some(row => row.options?.replyTo === concurrent.id && row.options.matterCard));
+  assert.ok(!h.sent.some(row => row.options?.replyTo === related.id));
+  decide('continue');
+  await until(() => Boolean(h.admission.store.requestForMessage(related)));
+  assert.equal(h.admission.store.requestForMessage(related)?.conversation, current);
+
+  const unrelated = h.actor('帮我看看小程序首页加载为什么慢');
+  assert.equal(h.interactions.receive(unrelated).status, 'matter-routing');
+  await until(() => classified.length === 2);
+  decide('new');
+  await until(() => Boolean(h.admission.store.requestForMessage(unrelated)));
+  const request = h.admission.store.requestForMessage(unrelated)!;
+  assert.equal(request.input, unrelated.text);
+  assert.notEqual(request.conversation, current);
+  assert.equal(h.admission.store.matters.focus(scope), request.conversation);
+  await h.restart(true);
+  assert.equal(h.interactions.receive(unrelated).status, 'duplicate');
+  await drain(h);
+  assert.equal(classified.length, 2);
+  assert.equal(h.admission.store.requests().length, 3);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('已新建')).length, 1);
+});
+
+test('an inconclusive semantic decision is held until an authenticated Feishu selection', async t => {
+  let calls = 0;
+  const { h, current } = setupMatterIntent(t, async () => { calls++; return 'ask'; });
+  const message = h.actor('顺便看看首页');
+  assert.equal(h.interactions.receive(message).status, 'matter-routing');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(message), undefined);
+  const sent = h.sent.find(row => row.options?.replyTo === message.id);
+  const card = sent?.options?.matterCard;
+  assert.ok(sent && card);
+  assert.deepEqual(card.choices.map(choice => choice.id), [current, NEW_MATTER_CHOICE]);
+  const click = { id: card.id, event: randomUUID(), chat: card.chat, tenant: card.tenant, user: card.user,
+    message: 'delivered-' + sent.id, choice: NEW_MATTER_CHOICE };
+  assert.equal(h.interactions.matterAction({ ...click, user: 'ou_admin' }), 'rejected');
+  assert.equal(h.interactions.matterAction(click), 'accepted');
+  const request = h.admission.store.requestForMessage(message)!;
+  assert.notEqual(request.conversation, current);
+  assert.equal(request.input, message.text);
+  await h.restart(true);
+  assert.equal(h.interactions.matterAction({ ...click, event: randomUUID() }), 'rejected');
+  assert.equal(h.interactions.receive(message).status, 'duplicate');
+  assert.equal(h.admission.store.requests().length, 2);
+  assert.equal(calls, 1);
+});
+
+test('unresolved semantic routing recovers a held choice without inference or native admission replay', async t => {
+  let signal: AbortSignal | undefined;
+  let calls = 0;
+  const { h } = setupMatterIntent(t, (_input, job) => {
+    calls++;
+    signal = job;
+    return new Promise(resolve => job.addEventListener('abort', () => resolve('new'), { once: true }));
+  });
+  const message = h.actor('画一下小程序首页原型');
+  assert.equal(h.interactions.receive(message).status, 'matter-routing');
+  await until(() => calls === 1);
+  const held = h.admission.store.matters.held(message, h.admission.project)!;
+  await h.restart(true);
+  assert.ok(signal?.aborted);
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(message), undefined);
+  assert.equal(h.interactions.receive(message).status, 'matter-choice');
+  await drain(h);
+  const cards = h.sent.filter(row => row.options?.replyTo === message.id);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.options?.matterCard?.id, held.id);
+  assert.equal(calls, 1);
+});
+
+test('semantic routing defers when selection, ordinary history or admission changes during inference', async t => {
+  for (const change of ['selection', 'history', 'maintenance'] as const) {
+    await t.test(change, async child => {
+      let decide: ((intent: MatterIntent) => void) | undefined;
+      const { h, current, scope } = setupMatterIntent(child, (_input, signal) => new Promise(resolve => {
+        decide = resolve;
+        signal.addEventListener('abort', () => resolve('ask'), { once: true });
+      }));
+      const pending = h.actor('帮我分析首页加载过程');
+      assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+      await until(() => Boolean(decide));
+      if (change === 'selection') {
+        h.interactions.receive(h.actor('/matter-new 上线'));
+        assert.ok(h.admission.store.matters.select(scope, current));
+      } else if (change === 'history') {
+        assert.equal(h.interactions.receive(h.actor('商家退款复查：检查另一个订单')).status, 'accepted');
+      } else {
+        h.admission.store.maintenance.quiesce();
+        h.admission.store.maintenance.resume();
+      }
+      decide!('new');
+      await drain(h);
+      assert.equal(h.admission.store.requestForMessage(pending), undefined);
+      assert.equal(h.admission.store.matters.focus(scope), current);
+      assert.ok(h.sent.some(row => row.options?.replyTo === pending.id && row.options.matterCard));
+    });
+  }
+});
+
+test('a failed classifier offers a choice while explicit routing, original quotes and controls skip it', async t => {
+  let calls = 0;
+  const { h, seed, current } = setupMatterIntent(t, async () => { calls++; throw Error('Classifier unavailable'); });
+  assert.equal(h.interactions.receive(h.actor('/status')).status === 'matter-routing', false);
+  assert.equal(h.interactions.receive(h.actor('补充一下，关注退款时间', { parentId: seed.id })).status, 'task-reply');
+  const explicit = h.actor('商家退款复查：核对订单');
+  assert.equal(h.interactions.receive(explicit).status, 'accepted');
+  assert.equal(h.admission.store.requestForMessage(explicit)?.conversation, current);
+  assert.equal(calls, 0);
+
+  const pending = h.actor('检查下小程序首页劣化');
+  assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(pending), undefined);
+  assert.ok(h.sent.some(row => row.options?.replyTo === pending.id && row.options.matterCard));
+  assert.equal(calls, 1);
 });
 
 test('the first vague follow-up after a switch waits for the prior or current matter', async t => {

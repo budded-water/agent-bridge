@@ -17,6 +17,8 @@ export type HeldMatter = { id: string; message: IncomingMessage; choices: string
 const origin = (message: IncomingMessage) => JSON.stringify([message.tenant, message.id]);
 
 export class MatterStore {
+  private selections = 0;
+
   constructor(private db: DatabaseSync, private transaction: <T>(work: () => T) => T) {
     // SQLite cannot drop the legacy UNIQUE constraint in place. Keep all IDs
     // and the names used by request foreign keys while replacing the table.
@@ -117,6 +119,8 @@ export class MatterStore {
       .get(scope.owner, scope.project) as { choice: string } | undefined)?.choice;
   }
 
+  get selectionCount(): number { return this.selections; }
+
   alternateFocusForFollowup(scope: Scope): string | undefined {
     const focus = this.db.prepare('SELECT choice,previous_choice,switch_after FROM matter_focus WHERE owner=? AND project=?')
       .get(scope.owner, scope.project) as { choice: string; previous_choice: string | null; switch_after: number } | undefined;
@@ -125,15 +129,22 @@ export class MatterStore {
     // A fresh switch can still refer to work that predates the switch.
     // Reconfirming the same matter (or choosing on a route card) clears that fallback.
     const after = focus.previous_choice === null ? focus.switch_after : 0;
-    const latest = this.db.prepare(`SELECT CASE WHEN c.title IS NULL THEN ? ELSE c.id END AS choice
+    const latest = this.latestOrdinary(scope, after);
+    if (latest?.choice !== focus.choice) return latest?.choice;
+  }
+
+  latestOrdinary(scope: Scope, after: number, matter?: string) {
+    return this.db.prepare(`SELECT CASE WHEN c.title IS NULL THEN ? ELSE c.id END AS choice, c.title,
+      r.id AS request, substr(r.input,1,160) AS excerpt
       FROM requests r JOIN submissions s ON s.request=r.id JOIN conversations c ON c.id=r.conversation
       WHERE c.owner=? AND c.project=? AND r.rowid>? AND json_extract(r.message,'$.chatType')='p2p'
+      AND (? IS NULL OR c.id=?)
       AND NOT EXISTS (SELECT 1 FROM verifications WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM repair_goals WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM permission_retries WHERE execution=r.execution)
       AND NOT EXISTS (SELECT 1 FROM browser_retries WHERE execution=r.execution)
-      ORDER BY r.rowid DESC LIMIT 1`).get(DEFAULT_MATTER, scope.owner, scope.project, after) as { choice: string } | undefined;
-    if (latest?.choice !== focus.choice) return latest?.choice;
+      ORDER BY r.rowid DESC LIMIT 1`).get(DEFAULT_MATTER, scope.owner, scope.project, after, matter ?? null, matter ?? null) as
+      { choice: string; title: string | null; request: string; excerpt: string } | undefined;
   }
 
   private setFocus(scope: Scope, choice: string, clarified = false): void {
@@ -144,6 +155,7 @@ export class MatterStore {
       ON CONFLICT(owner,project) DO UPDATE SET choice=excluded.choice,
         previous_choice=excluded.previous_choice,switch_after=excluded.switch_after`)
       .run(scope.owner, scope.project, choice, clarified || from === choice ? null : from);
+    this.selections++;
   }
 
   decide<T>(message: IncomingMessage, work: () => T): T {

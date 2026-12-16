@@ -5,6 +5,7 @@ import type { CardResult } from '../approval.js';
 import { NEW_MATTER_CHOICE, type MatterClick, type MatterPresentation } from '../matter-card.js';
 import { naturalControl } from '../ux.js';
 import type { Admission, PilotAdmission } from './gateway.js';
+import type { MatterIntentClassifier } from './matter-intent.js';
 import { DEFAULT_MATTER, DEFAULT_MATTER_TITLE, type HeldMatter, type Matter, type MatterNotice } from './matter-store.js';
 
 const PAGE_SIZE = 6;
@@ -246,7 +247,10 @@ function editMatterChoices(candidates: Matter[], text: string): Matter[] {
 }
 
 export class OwnerMatters {
-  constructor(private admission: PilotAdmission, private state: State) {}
+  private intent?: { hold: string; controller: AbortController; work: Promise<void> };
+
+  constructor(private admission: PilotAdmission, private state: State, private classifyIntent?: MatterIntentClassifier,
+    private assertOwner = () => {}) {}
 
   private owner(message: IncomingMessage): boolean {
     const s = this.admission.scope;
@@ -277,7 +281,9 @@ export class OwnerMatters {
       const focus = store.focus(s) ?? DEFAULT_MATTER;
       const choices = [...value.slice(0, PAGE_SIZE).map(m => ({ id: m.id, label: m.title })), defaultChoice]
         .map(c => c.id === focus ? { ...c, label: '当前 · ' + c.label } : c);
-      this.reply(message, '点击切换，之后发送的普通消息会沿用选中的事项。' +
+      const usage = this.classifyIntent ? '点击切换。普通消息会结合选中的事项判断，归属不明确时会请你选择。'
+        : '点击切换，之后发送的普通消息会沿用选中的事项。';
+      this.reply(message, usage +
         (page > 1 ? '\n上一页 /matters ' + (page - 1) : '') +
         (value.length > PAGE_SIZE ? '\n下一页 /matters ' + (page + 1) : ''),
       { id: randomUUID(), title: '选择当前事项', action: 'switch', choices });
@@ -316,7 +322,15 @@ export class OwnerMatters {
 
   sync(): void {
     for (const notice of this.admission.store.matters.unprojectedNotices()) this.projectNotice(notice);
-    for (const held of this.admission.store.matters.unprojected()) this.clarify(held);
+    for (const held of this.admission.store.matters.unprojected()) {
+      if (held.id !== this.intent?.hold) this.clarify(held);
+    }
+  }
+
+  async close(): Promise<void> {
+    const intent = this.intent;
+    intent?.controller.abort();
+    await intent?.work;
   }
 
   private clarify(held: HeldMatter): { status: 'matter-choice' | 'duplicate' } {
@@ -438,7 +452,49 @@ export class OwnerMatters {
       id => this.admission.receive(message, id, task), ref);
   }
 
-  route(message: IncomingMessage): Admission | { status: 'matter-choice' | 'duplicate' } {
+  private startIntent(message: IncomingMessage, selected: string, related?: Matter) {
+    const classify = this.classifyIntent;
+    if (!classify || selected === DEFAULT_MATTER || message.imageKeys?.length || message.attachment ||
+      naturalControl(message.text.trim()) || this.admission.projectAddress(message.text) || pullRequests(message.text).length) return;
+
+    const { matters, maintenance } = this.admission.store;
+    const scope = this.scope(message);
+    const current = matters.latestOrdinary(scope, 0, selected);
+    // Leave the first request after explicitly creating an empty matter in that matter.
+    if (!current?.title) return;
+    const last = matters.latestOrdinary(scope, 0);
+    const recent = last?.choice !== selected ? last : undefined;
+    const other = related && related.id !== selected && related.id !== recent?.choice ? related : undefined;
+    const choices = [...new Set([selected, ...[recent?.choice, other?.id].filter((id): id is string => Boolean(id)), NEW_MATTER_CHOICE])];
+    const held = matters.hold(scope, message, choices);
+    if (this.intent || message.text.length > 2_000) return this.clarify(held);
+
+    const controller = new AbortController();
+    const selection = matters.selectionCount;
+    const pauses = maintenance.pauseCount;
+    const summary = { request: message.text, current: { title: current.title, lastRequest: topicTitle(current.excerpt) },
+      recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: topicTitle(recent.excerpt) } : null,
+      other: other?.title ?? null };
+    // The saved hold is the recovery path if the gateway exits before committing a route.
+    const work = Promise.resolve().then(() => classify(summary, controller.signal)).then(decision => {
+      if (controller.signal.aborted || (decision !== 'new' && decision !== 'continue')) return;
+      const choice = decision === 'new' ? NEW_MATTER_CHOICE : selected;
+      matters.consume(scope, held.id, choice, original => {
+        this.assertOwner();
+        if (maintenance.paused || maintenance.pauseCount !== pauses || matters.selectionCount !== selection ||
+          matters.focus(scope) !== selected || matters.latestOrdinary(scope, 0)?.request !== last?.request) return;
+        const result = decision === 'new' ? this.startTopic(original, original.text) : this.submit(original, selected);
+        if (result.status === 'accepted') return 'admitted';
+        if (result.status === 'blocked' || result.status === 'rejected') return 'refused';
+      });
+    }).catch(() => {
+      // Keep the saved message available for a confirmed choice.
+    }).finally(() => { this.intent = undefined; });
+    this.intent = { hold: held.id, controller, work };
+    return { status: 'matter-routing' as const };
+  }
+
+  route(message: IncomingMessage): Admission | { status: 'matter-choice' | 'matter-routing' | 'duplicate' } {
     const submit = (selected?: string, input?: string) => this.submit(message, selected, input);
     if (!this.owner(message) || message.unsupported || message.text.length > 30_000 || !message.text.trim() ||
       message.text.trimStart().startsWith('/') ||
@@ -452,7 +508,7 @@ export class OwnerMatters {
       return { status: 'matter-choice' };
     }
     const held = store.held(message, scope.project);
-    if (held) return this.clarify(held);
+    if (held) return held.id === this.intent?.hold ? { status: 'duplicate' } : this.clarify(held);
     if (this.admission.store.maintenance.paused) return submit();
 
     const address = this.address(message);
@@ -525,15 +581,15 @@ export class OwnerMatters {
     if (selected && !message.parentId) {
       if (vagueFollowup.some(pattern => pattern.test(followup))) {
         const alternate = store.alternateFocusForFollowup(scope);
-        if (alternate) return this.clarify(store.hold(scope, message, [selected, alternate]));
+        return alternate ? this.clarify(store.hold(scope, message, [selected, alternate])) : submit(selected);
       }
       if (additive) {
         const choices = [...new Set([selected, ...related.map(m => m.id), NEW_MATTER_CHOICE])];
         return this.clarify(store.hold(scope, message, choices));
       }
+      return this.startIntent(message, selected, related[0]) ?? submit(selected);
     }
     // A quoted parent may be a visible card whose delivery is still unconfirmed.
-    if (selected && !message.parentId) return submit(selected);
     if (!candidates.length) return submit();
     return this.clarify(store.hold(scope, message, [...candidates.slice(0, PAGE_SIZE).map(m => m.id), DEFAULT_MATTER]));
   }
