@@ -3146,13 +3146,13 @@ test('a healthy refund observation keeps old faults and the actual assessed batc
   observer.acceptWindow(100, 160, [{ id: 'fire', at: 150, status: 'firing' }], 161);
   const row = (at: number, entry: Record<string, unknown>) => ({ __time__: String(at),
     content: JSON.stringify({ ...entry, scope: 'managed:local_product_order:native_case_refunds' }) });
-  const backlog = (at: number, run: string, channel: string, pending: number, oldestSeconds: number) =>
-    row(at, { event: 'merchant_refund_backlog', outcome: 'completed', run_id: run, channel, pending, queryable: pending,
-      missing_channel_identity: 0, oldest_age_seconds: oldestSeconds });
+  const backlog = (at: number, run: string, channel: string, pending: number, oldestSeconds: number, missing = 0) =>
+    row(at, { event: 'merchant_refund_backlog', outcome: 'completed', run_id: run, channel, pending, queryable: pending - missing,
+      missing_channel_identity: missing, oldest_age_seconds: oldestSeconds });
   const data = [
     backlog(152, 'older-fault', 'wechat_pay', 1, 961),
     backlog(155, 'assessment-batch', 'wechat_pay', 0, 0),
-    backlog(157, 'independently-verified', 'wechat_pay', 1, 2),
+    backlog(157, 'independently-verified', 'wechat_pay', 1, 2, 1),
     backlog(158, 'assessment-batch', 'alipay', 0, 0),
     row(159, { event: 'merchant_refund_recovery', run_id: 'recovery', outcome: 'completed', query_errors: 0, deferred: 0 }),
   ];
@@ -3164,10 +3164,13 @@ test('a healthy refund observation keeps old faults and the actual assessed batc
   const delivery = h.sent.find(row => row.options?.matterCard?.source === 'sls-refund');
   assert.ok(delivery);
   assert.match(delivery.options!.matterCard!.refund!.summary, /微信支付待处理 1 · 支付宝待处理 0/);
-  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n读取时间 1970-01-01T00:02:41Z/);
+  assert.match(delivery.options!.matterCard!.refund!.summary, /样本时间 1970-01-01T00:02:37Z 至 1970-01-01T00:02:39Z\n读取发起时间 1970-01-01T00:02:41Z/);
   assert.match(delivery.text, /已观测到以下异常。\n.*00:02:32Z · 微信支付 · 待处理 1.*最久 961 秒/);
-  assert.match(delivery.text, /本轮最新可用样本。\n.*00:02:37Z · 微信支付 · 待处理 1/);
+  assert.match(delivery.text, /00:02:37Z · 微信支付 · 待处理 1.*缺渠道身份 1/);
   assert.match(delivery.text, /监控判定使用的样本。\n.*00:02:35Z · 微信支付 · 待处理 0 ·/);
+  const quote = h.interactions.receive(h.actor('解释两条异常', { parentId: 'delivered-' + delivery.id }));
+  assert.ok('request' in quote);
+  assert.match(quote.request.input, /最久 961 秒[\s\S]*缺渠道身份 1/);
 });
 
 test('repeated refund firings retain a dated diagnostic in the existing owner-private matter', async t => {
@@ -3369,7 +3372,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   assert.match(result.options!.matterCard!.refund!.summary, /微信支付待处理 0/);
   const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
   assert.ok(result.options!.matterCard!.refund!.summary.includes(
-    '样本时间 ' + iso(due + 59) + '\n复查时间 ' + iso(due + 120)));
+    '样本时间 ' + iso(due + 59) + '\n复查完成时间 ' + iso(due + 240)));
   assert.match(result.options!.matterCard!.refund!.summary, /对应告警首发/);
   assert.match(result.text, /聚合样本未见监控异常/);
   assert.match(result.text, /日志取证截止/);

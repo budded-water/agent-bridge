@@ -83,7 +83,7 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
       }
       summary.push(...summaryFacts(available.backlog, available.recovery));
       if (faults && !available.backlog.length && !available.recovery) summary.push('已知故障及采样时间见证据。');
-      summary.push('读取时间 ' + timestamp(sample.observed));
+      summary.push('读取发起时间 ' + timestamp(sample.observed));
       const supplement = sample.backlogSupplement;
       if (supplement && sample.evidenceThrough !== null) {
         report.push('', `诊断补读 · ${channelLabels[supplement.channel]}`,
@@ -108,10 +108,10 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
 
 function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
   for (const { card, incident, message, opened, result } of observer.pendingRechecks()) {
-    const { backlog, recovery, state, reason, observed, through } = result;
+    const { backlog, recovery, state, reason, observed, through, completed } = result;
     const conclusion = state === 'healthy' ? '本次聚合样本未见监控异常。' : state === 'issue' ? '本次聚合样本仍有异常。'
       : reason === 'source-query-failed' ? '本次复查查询失败。' : '本次复查的有效样本不足。';
-    const timing = '复查时间 ' + timestamp(observed);
+    const timing = completed === undefined ? '复查发起时间 ' + timestamp(observed) : '复查完成时间 ' + timestamp(completed);
     const origin = '对应告警首发 ' + timestamp(opened);
     const scope = '仅展示最新聚合样本。事件状态沿用自动观测结论。';
     const summary = [conclusion, ...summaryFacts(backlog, recovery), timing, origin].join('\n');
@@ -184,7 +184,7 @@ export class ManagedRefundObserver {
       const through = now - logDelaySeconds;
       const evidence = await this.readRecheck(this.config, from, through);
       this.assertHeld();
-      this.observer.recordRecheck(due, now, from, through, evidence);
+      this.observer.recordRecheck(due, now, from, through, evidence, Math.floor(Date.now() / 1000));
       if (!this.canContinue()) return;
     }
     projectRefundRechecks(this.observer, this.admission, this.transport);
