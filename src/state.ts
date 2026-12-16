@@ -105,8 +105,12 @@ export class State {
       `);
       if (!(this.db.prepare('PRAGMA table_info(selections)').all() as { name: string }[]).some(column => column.name === 'revision')) this.db.exec('ALTER TABLE selections ADD COLUMN revision INTEGER DEFAULT 0');
       if (!(this.db.prepare('PRAGMA table_info(routing)').all() as { name: string }[]).some(column => column.name === 'source')) this.db.exec('ALTER TABLE routing ADD COLUMN source TEXT');
-      if (!(this.db.prepare('PRAGMA table_info(matter_cards)').all() as { name: string }[]).some(column => column.name === 'refund_delivery_error')) {
+      const matterCardColumns = this.db.prepare('PRAGMA table_info(matter_cards)').all() as { name: string }[];
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_error')) {
         this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_error INTEGER');
+      }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_unconfirmed')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_unconfirmed INTEGER NOT NULL DEFAULT 0');
       }
       const taskColumns = this.db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
       if (!taskColumns.some(column => column.name === 'source')) this.db.exec('ALTER TABLE tasks ADD COLUMN source TEXT');
@@ -932,10 +936,10 @@ export class State {
     if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
   }
 
-  rejectRefundDelivery(delivery: string, providerCode: number): void {
+  settleRefundDeliveryRefusal(delivery: string, providerCode: number, earlierUnconfirmed: boolean): void {
     this.transaction(() => {
-      const recorded = this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL')
-        .run(providerCode, delivery);
+      const recorded = this.db.prepare(`UPDATE matter_cards SET refund_delivery_error=?, refund_delivery_unconfirmed=?
+        WHERE delivery=? AND message IS NULL`).run(providerCode, Number(earlierUnconfirmed), delivery);
       if (!recorded.changes) throw new Error('Refund recheck card is no longer queued');
       this.db.prepare('DELETE FROM outbox WHERE id=?').run(delivery);
     });

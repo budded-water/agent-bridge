@@ -58,9 +58,14 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** only a confirmed missing source permits switching to standalone delivery
 - **AND** unrelated quotes SHALL remain routable when the recheck is unsent or confirmed refused and no earlier delivery is uncertain
 
-#### Scenario: A payload is permanently refused before any uncertain attempt
-- **WHEN** Feishu definitively rejects the refund recheck card payload and no earlier delivery attempt is uncertain
+#### Scenario: A payload is permanently refused
+- **WHEN** Feishu definitively rejects the refund recheck card payload
 - **THEN** transport SHALL retain the refusal against the card identity and settle the queued delivery
+- **AND** any earlier uncertain attempt SHALL remain recorded as unconfirmed
+
+#### Scenario: A reply target disappears after an unconfirmed attempt
+- **WHEN** Feishu explicitly reports that the original notice is unavailable after an earlier reply attempt with an uncertain outcome
+- **THEN** transport SHALL preserve the refusal and the earlier uncertainty against the result card and settle the queue entry without sending a standalone replacement
 
 #### Scenario: Rollback would strand an accepted recheck
 - **WHEN** any accepted recheck has yet to reach transport

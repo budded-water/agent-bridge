@@ -125,7 +125,7 @@ test('rollback treats empty additive tables as compatible with an older staged b
   assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
 });
 
-test('rollback requires accepted refund rechecks to reach transport before downgrading', async t => {
+test('rollback drains accepted refund rechecks and archives an unconfirmed delivery when its target disappears', async t => {
   const h = await fixture(t);
   await stageHandoff(h.plan);
   const observer = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
@@ -137,6 +137,31 @@ test('rollback requires accepted refund rechecks to reach transport before downg
   observer.close();
   await assert.rejects(rollbackHandoff(h.plan), /drain accepted refund rechecks/);
   assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
+
+  const resumed = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  const recheck = resumed.nextRecheck(421)!;
+  resumed.recordRecheck(recheck, 421, 240, 421, { backlog: [] });
+  const transport = new State(join(h.plan.pilotDirectory, 'transport'));
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: recheck.card, tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_fixture');
+  resumed.recheckProjected(recheck.card); resumed.close();
+  const delivery = transport.pending()[0]!;
+  assert.equal(transport.beginRefundReply(delivery.id), false);
+  transport.close();
+  await assert.rejects(rollbackHandoff(h.plan), /delivery or uncertainty has not drained/);
+
+  const retry = new State(join(h.plan.pilotDirectory, 'transport'));
+  assert.equal(retry.beginRefundReply(delivery.id), true);
+  retry.settleRefundDeliveryRefusal(delivery.id, 230110, true); retry.close();
+  assert.equal((await rollbackHandoff(h.plan)).restored, true);
+  const operation = JSON.parse(readFileSync(join(h.plan.bundleDirectory, 'handoff-operation.json'), 'utf8'));
+  const receipt = read(join(h.plan.bundleDirectory, operation.archive, 'transport.db'), db =>
+    db.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards WHERE id=?').get(recheck.card));
+  assert.deepEqual({ ...receipt }, { refund_delivery_error: 230110, refund_delivery_unconfirmed: 1, message: null });
 });
 
 test('rollback requires a committed attachment registration to be projected before downgrading', async t => {

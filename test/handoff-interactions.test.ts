@@ -3492,8 +3492,16 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
       providerCode = 230011;
       await outbox.flush();
       assert.equal(attempts, 2);
-      assert.equal(state.pendingRefundReference(quote), true);
+      assert.equal(state.pendingRefundReference(quote), false);
       assert.equal(sent.length, 1);
+      assert.equal(state.drainStatus().outbox, 0);
+      const audit = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'), { readOnly: true });
+      try {
+        const refusal = audit.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards').get();
+        assert.equal(refusal?.refund_delivery_error, 230011);
+        assert.equal(refusal?.refund_delivery_unconfirmed, 1);
+        assert.equal(refusal?.message, null);
+      } finally { audit.close(); }
     }
   });
 });

@@ -10,7 +10,7 @@ Before rollback, drain registered file acknowledgments and any attachment cleanu
 
 Managed [SLS refund observation](sls-refund-observer.md) adds an optional SQLite evidence directory to the pilot inventory. The closed-state rollback archive retains its database, along with the handoff and transport ledgers. Keep this evidence private.
 
-Drain accepted refund rechecks through the active pilot before quiescing for rollback. A terminal payload refusal is retained with the original card identity. An earlier delivery with an uncertain outcome still requires reconciliation.
+Drain accepted refund rechecks through the active pilot before quiescing for rollback. When Feishu permanently refuses a payload, or confirms that a reply target is gone after an unconfirmed attempt, the transport records the provider code and any earlier uncertainty against the result card and settles the queue entry. The archive retains that evidence. Earlier delivery remains unknown and the bridge sends no replacement for it.
 
 ## Prepare the private plan
 

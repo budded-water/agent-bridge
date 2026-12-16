@@ -284,10 +284,10 @@ export class Feishu implements ContextPort, ReactionPort {
       checkRefundRejection(response.code);
       if (options.visualImages && response.code === 230028) throw new VisualReplyRejected('Feishu explicitly denied visual receipt content');
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
-      if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
+      if (response.code !== 230011 && response.code !== 230110) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
-        if (options.earlierRefundReplyUnconfirmed) throw new Error('A prior refund recheck reply may have been delivered');
+        if (options.earlierRefundReplyUnconfirmed) throw new RefundRecheckRejected(response.code, true);
         options.persistRefundStandalone?.();
       }
     }
