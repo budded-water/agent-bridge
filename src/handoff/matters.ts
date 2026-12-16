@@ -93,6 +93,10 @@ function topicTitle(input: string, ref?: string): string {
     .slice(0, 42).replace(/[\uD800-\uDBFF]$/, '').trimEnd() || '新话题';
 }
 
+function intentExcerpt(input: string): string {
+  return input.normalize('NFC').replace(/https?:\/\/\S+/g, '链接').replace(/[\p{Cc}\s]+/gu, ' ').trim();
+}
+
 const words = new Intl.Segmenter('zh', { granularity: 'word' });
 const latinWordChar = /[\p{Script=Latin}\p{N}\p{M}_]/u.source;
 const startsLatinWord = new RegExp('^' + latinWordChar, 'u');
@@ -342,11 +346,16 @@ export class OwnerMatters {
   private clarify(held: HeldMatter): { status: 'matter-choice' | 'duplicate' } {
     if (held.chosen) return { status: 'duplicate' };
     const scope = this.scope(held.message);
+    const store = this.admission.store.matters;
+    if (this.classifyIntent && held.choices.includes(NEW_MATTER_CHOICE) && !this.state.hasSeen(held.message)) {
+      const current = store.focus(scope);
+      if (current) held = store.includeInNewTopicChoice(scope, held, current);
+    }
     const temporary = held.choices.includes(NEW_MATTER_CHOICE);
     const choices = held.choices.flatMap(id => {
       if (id === NEW_MATTER_CHOICE) return [newChoice];
       if (id === DEFAULT_MATTER) return [temporary ? { ...defaultChoice, label: '本条发给 · ' + defaultChoice.label } : defaultChoice];
-      const m = this.admission.store.matters.owned(scope, id);
+      const m = store.owned(scope, id);
       return m ? [{ id, label: temporary ? '本条发给 · ' + m.title : m.title }] : [];
     });
     const text = held.answerExecution
@@ -355,7 +364,7 @@ export class OwnerMatters {
     this.reply(held.message, text, {
       id: held.id, title: '这条任务属于哪件事？', action: 'route', choices,
     });
-    this.admission.store.matters.projected(held.id);
+    store.projected(held.id);
     return { status: 'matter-choice' };
   }
 
@@ -478,8 +487,8 @@ export class OwnerMatters {
     const controller = new AbortController();
     const selection = matters.selectionCount;
     const pauses = maintenance.pauseCount;
-    const summary = { request: message.text, current: { title: current.title, lastRequest: topicTitle(current.excerpt) },
-      recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: topicTitle(recent.excerpt) } : null,
+    const summary = { request: message.text, current: { title: current.title, lastRequest: intentExcerpt(current.excerpt) },
+      recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: intentExcerpt(recent.excerpt) } : null,
       other: other?.title ?? null };
     // The saved hold is the recovery path if the gateway exits before committing a route.
     const work = Promise.resolve().then(() => {

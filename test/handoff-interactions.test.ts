@@ -2128,10 +2128,10 @@ test('unresolved semantic routing recovers a held choice without inference or na
   assert.equal(calls, 1);
 });
 
-test('a choice includes the last other matter even after admitting work to the selected matter', async t => {
+test('the last other matter offers a choice and its excerpt preserves the work below a generic heading', async t => {
   const classified: MatterIntentInput[] = [];
   const h = setup(t, undefined, undefined, [], {}, false, async input => { classified.push(input); return 'ask'; });
-  const prior = h.actor('换个话题，首页性能排查');
+  const prior = h.actor('换个话题，请按下面要求处理\n测一遍首页首屏的资源加载时间');
   const current = h.actor('换个话题，商家退款复查');
   assert.equal(h.interactions.receive(prior).status, 'accepted');
   assert.equal(h.interactions.receive(current).status, 'accepted');
@@ -2139,11 +2139,53 @@ test('a choice includes the last other matter even after admitting work to the s
   assert.equal(h.interactions.receive(pending).status, 'matter-routing');
   await drain(h);
   const card = h.sent.find(row => row.options?.replyTo === pending.id)?.options?.matterCard;
-  assert.equal(classified[0]?.recent?.title, '首页性能排查');
+  assert.equal(classified[0]?.recent?.title, '请按下面要求处理');
+  assert.equal(classified[0]?.recent?.lastRequest, '请按下面要求处理 测一遍首页首屏的资源加载时间');
   assert.deepEqual(card?.choices.map(choice => choice.id), [
     h.admission.store.requestForMessage(current)!.conversation, h.admission.store.requestForMessage(prior)!.conversation, NEW_MATTER_CHOICE,
   ]);
   assert.equal(h.admission.store.requestForMessage(pending), undefined);
+});
+
+test('a stale semantic verdict offers the newly selected matter on the original message', async t => {
+  let decide: ((intent: MatterIntent) => void) | undefined;
+  const h = setup(t, undefined, undefined, [], {}, false, (_input, signal) => new Promise(resolve => {
+    decide = resolve;
+    signal.addEventListener('abort', () => resolve('ask'), { once: true });
+  }));
+  const create = h.actor('/matter-new 发版复查');
+  assert.equal(h.interactions.receive(create).status, 'matter-view');
+  const scope = { owner: ownerKey(create), project: h.admission.project };
+  const destination = h.admission.store.matters.focus(scope)!;
+  assert.equal(h.interactions.receive(h.actor('换个话题，商家退款复查')).status, 'accepted');
+  const pending = h.actor('请再检查一次上次的记录');
+  assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+  await until(() => Boolean(decide));
+  const held = h.admission.store.matters.held(pending, h.admission.project)!;
+  assert.ok(!held.choices.includes(destination));
+
+  const list = h.actor('/matters');
+  h.interactions.receive(list);
+  await drain(h);
+  const selector = h.sent.find(row => row.options?.replyTo === list.id)!;
+  const selectable = selector.options!.matterCard!;
+  assert.ok(selectable.choices.some(choice => choice.id === destination));
+  const switchFocus = { tenant: list.tenant, chat: list.chat, user: list.user, message: 'delivered-' + selector.id,
+    id: selectable.id, event: randomUUID(), choice: destination };
+  assert.equal(h.interactions.matterAction(switchFocus), 'accepted');
+  decide!('new');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(pending), undefined);
+  const fallback = h.sent.find(row => row.options?.replyTo === pending.id)!;
+  assert.equal(fallback.options!.matterCard!.id, held.id);
+  assert.ok(fallback.options!.matterCard!.choices.some(choice => choice.id === destination));
+
+  const consume = { ...switchFocus, message: 'delivered-' + fallback.id, id: held.id, event: randomUUID() };
+  assert.equal(h.interactions.matterAction(consume), 'accepted');
+  await h.restart(true);
+  assert.equal(h.interactions.matterAction({ ...consume, event: randomUUID() }), 'rejected');
+  assert.equal(h.admission.store.requestForMessage(pending)?.conversation, destination);
+  assert.equal(h.admission.store.requests().length, 2);
 });
 
 test('semantic routing defers when selection, ordinary history or admission changes during inference', async t => {

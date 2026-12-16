@@ -19,6 +19,7 @@ An opted-in P1 gateway SHALL classify eligible unquoted owner-private text befor
 
 - **WHEN** classification is ambiguous, busy, times out, fails validation, loses its process, or its selection, eligible admission history or maintenance epoch changes
 - **THEN** the original message SHALL remain available through a confirmed owner choice before task admission
+- **AND** if a new focus was selected before the choice was projected, the new focus SHALL be available on that choice
 - **AND** no model verdict SHALL itself admit a task following such a change
 
 #### Scenario: The same Feishu message is seen again

@@ -276,6 +276,15 @@ export class MatterStore {
     });
   }
 
+  includeInNewTopicChoice(scope: Scope, held: HeldMatter, choice: string): HeldMatter {
+    if (!held.choices.includes(NEW_MATTER_CHOICE) || held.choices.includes(choice) ||
+      (choice !== DEFAULT_MATTER && !this.owned(scope, choice))) return held;
+    const choices = [...held.choices.filter(id => id !== NEW_MATTER_CHOICE), choice, NEW_MATTER_CHOICE];
+    const result = this.db.prepare('UPDATE matter_inputs SET choices=? WHERE id=? AND owner=? AND project=? AND chosen IS NULL AND projected=0')
+      .run(JSON.stringify(choices), held.id, scope.owner, scope.project);
+    return result.changes ? { ...held, choices } : held;
+  }
+
   unprojected(): HeldMatter[] {
     const rows = this.db.prepare('SELECT id,message,choices,chosen,input,answer_execution AS answerExecution FROM matter_inputs WHERE projected=0 AND chosen IS NULL').all() as
       { id: string; message: string; choices: string; chosen: null; input: string | null; answerExecution: string | null }[];
