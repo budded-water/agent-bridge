@@ -39,7 +39,7 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 - **AND** retrying projection SHALL use the same result card identity
 
 #### Scenario: The result cannot reply to a recalled or deleted card
-- **WHEN** Feishu explicitly reports that the original notice is unavailable
+- **WHEN** Feishu explicitly reports that the original notice is unavailable and no earlier reply attempt has an uncertain outcome
 - **THEN** the result SHALL identify that condition and the source incident's first firing time in the original private chat
 - **AND** the result SHALL retain the source matter for future quotations
 
@@ -64,4 +64,5 @@ The enrolled owner SHALL be able to schedule a read-only aggregate snapshot from
 #### Scenario: A snapshot sees healthy aggregate evidence
 - **WHEN** the snapshot's aggregate evidence shows no monitored issue
 - **THEN** the result SHALL present that observation scoped to its sampling window
+- **AND** evidence details SHALL show both bounds of the queried log window
 - **AND** the result SHALL leave the incident recovery decision to automatic observation

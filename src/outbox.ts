@@ -85,6 +85,7 @@ export class Outbox {
           earlierRefundReplyUnconfirmed = this.state.beginRefundReply(delivery.id);
         }
         const message = await this.sender.send(delivery.chat, text, delivery.id, { replyTo: delivery.replyTo || undefined, visualImages,
+          ...(earlierRefundReplyUnconfirmed && { earlierRefundReplyUnconfirmed }),
           visualReview: visualImages ? this.state.visualReviews.view(delivery.id) : undefined,
           ...(delivery.visualExpires != null && { deliverBefore: delivery.visualExpires }),
           mentions: delivery.mentions ? JSON.parse(delivery.mentions) : undefined, approval: delivery.approval, taskView, reviewCard: delivery.reviewCard,

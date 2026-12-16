@@ -286,6 +286,7 @@ export class Feishu implements ContextPort, ReactionPort {
       if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
       if (options.matterCard?.source === 'sls-refund') {
+        if (options.earlierRefundReplyUnconfirmed) throw new Error('A prior refund recheck reply may have been delivered');
         content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
       }
     }

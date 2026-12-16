@@ -3375,7 +3375,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
     '样本时间 ' + iso(due + 59) + '\n复查完成时间 ' + iso(due + 240)));
   assert.match(result.options!.matterCard!.refund!.summary, /对应告警首发/);
   assert.match(result.text, /聚合样本未见监控异常/);
-  assert.match(result.text, /日志取证截止/);
+  assert.ok(result.text.includes('日志取证窗口 ' + iso(due - 180) + ' 至 ' + iso(due + 60)));
   assert.match(result.text, /事件状态沿用自动观测结论/);
   assert.doesNotMatch(result.text, /fixture-inspection|run_id/);
   const sdk = new Feishu({ appId: 'fixture', appSecret: 'fixture' });
@@ -3403,7 +3403,7 @@ test('a confirmed refund card schedules one read and delivers one same-matter re
   const reply = h.interactions.receive(h.actor('解释这次复查', { parentId: 'delivered-' + result.id }));
   assert.ok('request' in reply);
   assert.equal(reply.request.conversation, notice.anchor);
-  assert.match(reply.request.input, /日志取证截止/);
+  assert.match(reply.request.input, /日志取证窗口/);
 });
 
 test('a refund recheck reply in backoff leaves later Feishu messages deliverable', async t => {
@@ -3447,10 +3447,11 @@ test('a refund recheck reply in backoff leaves later Feishu messages deliverable
     if (code === undefined) {
       const database = new DatabaseSync(join(h.config.stateDirectory, 'transport/bridge.db'));
       try { database.prepare('UPDATE outbox SET next=0').run(); } finally { database.close(); }
-      providerCode = 230017;
+      providerCode = 230011;
       await outbox.flush();
       assert.equal(attempts, 2);
       assert.equal(state.pendingRefundReference(quote), true);
+      assert.equal(sent.length, 1);
     }
   });
 });

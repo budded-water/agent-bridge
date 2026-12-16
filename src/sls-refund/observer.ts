@@ -31,7 +31,7 @@ type Incident = { id: string; opened: number; last_firing: number; detected: num
 type Slot = 0 | 1 | 2;
 export type DueSample = { incident: string; slot: Slot; firing: number; dueAt: number; evidenceThrough: number };
 type RefundRecheck = { source_card: string; incident: string; message: string; card: string; due: number };
-type RefundSnapshot = Pick<Evidence, 'backlog' | 'recovery'> & Assessment & { observed: number; through: number; completed?: number };
+type RefundSnapshot = Pick<Evidence, 'backlog' | 'recovery'> & Assessment & { observed: number; from?: number; through: number; completed?: number };
 const followups = [0, 5 * 60, 15 * 60] as const;
 export const evidenceMaxAgeSeconds = 5 * 60;
 export const backlogSupplementSeconds = 15;
@@ -620,7 +620,7 @@ export class RefundObserver {
       ? availableEvidence(source, evidence, history, observed, from, through)
       : { backlog: evidence.backlog, recovery: evidence.recovery };
     const result: RefundSnapshot = {
-      ...assessment, ...samples, observed, through, completed,
+      ...assessment, ...samples, observed, from, through, completed,
     };
     this.db.prepare('UPDATE refund_rechecks SET result=? WHERE source_card=? AND result IS NULL')
       .run(JSON.stringify(result), recheck.source_card);

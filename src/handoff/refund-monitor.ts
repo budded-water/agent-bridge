@@ -108,14 +108,17 @@ export function projectRefundNotices(observer: RefundObserver, admission: PilotA
 
 function projectRefundRechecks(observer: RefundObserver, admission: PilotAdmission, transport: State): void {
   for (const { card, incident, message, opened, result } of observer.pendingRechecks()) {
-    const { backlog, recovery, state, reason, observed, through, completed } = result;
+    const { backlog, recovery, state, reason, observed, from, through, completed } = result;
     const conclusion = state === 'healthy' ? '本次聚合样本未见监控异常。' : state === 'issue' ? '本次聚合样本仍有异常。'
       : reason === 'source-query-failed' ? '本次复查查询失败。' : '本次复查的有效样本不足。';
     const timing = completed === undefined ? '复查发起时间 ' + timestamp(observed) : '复查完成时间 ' + timestamp(completed);
     const origin = '对应告警首发 ' + timestamp(opened);
     const scope = '仅展示最新聚合样本。事件状态沿用自动观测结论。';
     const summary = [conclusion, ...summaryFacts(backlog, recovery), timing, origin].join('\n');
-    const text = [conclusion, timing, origin, '日志取证截止 ' + timestamp(through), ...backlog.map(sampleLine),
+    const window = from !== undefined && from < through
+      ? '日志取证窗口 ' + timestamp(from) + ' 至 ' + timestamp(through)
+      : '日志取证截止 ' + timestamp(through);
+    const text = [conclusion, timing, origin, window, ...backlog.map(sampleLine),
       ...(recovery ? [jobSampleLine(recovery)] : []), scope].join('\n');
     projectRefundCard(admission, transport, incident, { id: card, title: '商家退款 · 复查结果', text, refund: { summary } }, message);
     observer.recheckProjected(card);
