@@ -179,7 +179,7 @@ export class PilotInteractions {
           Object.keys(this.profiles).length ? section('项目验证', ['- `/verify profile 任务内容` 新建验证任务',
             ...(Object.values(this.profiles).some(p => p.repair) ? ['- `/verify-repair profile 任务内容` 显式允许一轮修复'] : []),
             '- `/verification 任务编号` 查看历史观测', '- `/findings` 汇总待核对验证线索（只读）']) : undefined,
-          this.personalCodex.registry.size && isMaintenanceOwner(this.admission.scope, this.config, message)
+          this.personalCodex.registry.size && this.personalCodex.allows(message)
             ? section('本机 Codex 会话', ['- `/codex-sessions` · `/codex-session 别名` · `/codex-queue 别名 指令`']) : undefined,
           section('帮助', ['`/help` 查看本说明'])), { replyTo: message.id });
       return { status: 'help' as const };

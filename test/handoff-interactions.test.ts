@@ -4684,7 +4684,17 @@ test('owner Codex commands validate binding, report stored progress and queue on
   for (const wrong of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }, { unsupported: 'post' }]) {
     assert.equal(h.interactions.receive(h.actor('/codex-session login', wrong)).status, 'rejected');
   }
+  h.config.allowedTenant = 'another-configured-tenant';
+  assert.equal(h.interactions.receive(h.actor('/codex-queue login outside allowed tenant')).status, 'rejected');
+  h.config.allowedTenant = 'tenant';
   assert.equal(calls.length, 0);
+
+  h.admission.store.maintenance.quiesce();
+  const paused = h.actor('/codex-queue login wait for maintenance');
+  h.interactions.receive(paused);
+  await flushUntil(paused.id, /维护，未提交/u);
+  assert.equal(calls.length, 0);
+  h.admission.store.maintenance.resume();
 
   const query = h.actor('/codex-session login');
   h.interactions.receive(query);

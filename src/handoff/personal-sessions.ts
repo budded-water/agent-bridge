@@ -56,8 +56,14 @@ export class OwnerCodexSessions {
     this.registry = options?.registry ?? new Map();
   }
 
+  allows(message: IncomingMessage): boolean {
+    return (this.config.allowedTenant === null || this.config.allowedTenant === message.tenant) &&
+      isMaintenanceOwner(this.admission.scope, this.config, message);
+  }
+
   receive(message: IncomingMessage) {
-    if (!isMaintenanceOwner(this.admission.scope, this.config, message) || message.unsupported || message.imageKeys?.length || message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
+    if (!this.allows(message) || message.unsupported || message.imageKeys?.length ||
+        message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
     this.work = this.work.then(() => this.handle(message)).catch(() => {
       console.error('Personal Codex request could not retain its reply');
     });
