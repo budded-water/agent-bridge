@@ -132,3 +132,7 @@ The compatible converter refuses unprojected or undelivered withdrawal notices, 
 ## Owner-native permission compatibility
 
 Compatible conversion archives `permissions/bridge.db`, handoff retry bindings, transport review/card/query receipts and optional native review evidence. Current command/callback identities remain deduplicated in closed archives and converted seen records; the restored legacy role does not provide the new permission UI. Native user rule files are a separately inventoried external dependency: runtime rollback cannot undo or regenerate actual Codex policy. Preserve current files and report their relationship to archived audit state. Drain all review-card updates and tasks before conversion. See [the permission contract](native-permissions.md).
+
+## Personal Codex queue receipts
+
+Managed rollback requires zero unresolved personal Codex queue receipts alongside the existing delivery checks. If the gateway stopped before confirming a native queue request, start the compatible managed gateway to project the unknown-result notice and drain delivery before conversion. Retained Feishu identities continue to deduplicate after conversion. Codex owns its native queue outside the bridge databases.
