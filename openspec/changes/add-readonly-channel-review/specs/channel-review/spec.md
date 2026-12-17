@@ -8,6 +8,10 @@ The command SHALL report an operator-selected source for an elapsed window of up
 - **THEN** the command uses the application's group membership and reads each selected group's messages with bounded paging
 - **AND** it reports unavailable or incomplete reads without implying that the group was quiet
 
+#### Scenario: Review a single Feishu group
+- **WHEN** the operator supplies a specific chat ID
+- **THEN** the command reads its history only after confirming it is in the bot's group membership inventory
+
 #### Scenario: Review a browser transcript observation
 - **WHEN** the Codex session supplies visible transcript rows and the observation matches the requested URL
 - **THEN** the command emits only the visible observation with partial coverage and marks unknown times or snapshot-local references
@@ -25,6 +29,7 @@ An operator SHALL be able to select a Feishu group or the application's initial 
 - **WHEN** the operator-supplied cutoff is reached
 - **THEN** the watch stops reading and discards results completed after the cutoff
 - **AND** it reports the last emitted query upper bound so any unobserved tail remains visible
+- **AND** it retains a startup inventory issue when discovery was interrupted
 
 ### Requirement: Read-only operation
 The command SHALL NOT send to a channel, persist transcripts, admit tasks, or schedule future runs.

@@ -46,7 +46,7 @@ test('all enumerates only bot group memberships, isolates denied groups and uses
 test('a repeated cursor retains the observed messages and stops the source', async () => {
   let calls = 0;
   const result = await reviewFeishu({
-    chat: { list: async () => { assert.fail('single-group review must not enumerate'); } },
+    chat: { list: async () => page([{ chat_id: 'oc_first' }]) },
     message: { list: async () => { calls++; return page([message('existing', window.from)], 'repeated'); } },
   }, 'oc_first', window);
   assert.equal(calls, 2);
@@ -120,7 +120,7 @@ test('follow discards expired in-flight reads and does not issue their next page
   const controller = new AbortController();
   const events = [];
   for await (const event of followFeishu({
-    chat: { list: async () => { assert.fail('single chat must not enumerate'); } },
+    chat: { list: async () => page([{ chat_id: 'oc_first' }]) },
     message: { list: async () => {
       reads++;
       time = until;
@@ -133,4 +133,89 @@ test('follow discards expired in-flight reads and does not issue their next page
   })) events.push(event);
   assert.equal(reads, 1);
   assert.deepEqual(events.map(event => event.event), ['started', 'finished']);
+});
+
+test('follow mode retrieves later arrivals from a group that already filled its page budget', async () => {
+  const now = Date.parse(from);
+  let time = now;
+  const until = now + 20_000;
+  const rows = Array.from({ length: 500 }, (_, index) => message(`m${index}`, now));
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => page([{ chat_id: 'oc_first' }]) },
+    message: { list: async request => {
+      assert.equal(request?.params.sort_type, 'ByCreateTimeDesc');
+      const offset = Number(request?.params.page_token ?? 0);
+      const candidates = time > now + 10_000 ? [message('arrival', now + 10_000), ...rows] : rows;
+      return page(candidates.slice(offset, offset + 50), offset + 50 < candidates.length ? String(offset + 50) : undefined);
+    } },
+  }, 'all', { from: now, until }, new AbortController().signal, {
+    now: () => time,
+    sleep: async delay => { time += delay; },
+  })) events.push(event);
+  const observations = events.filter(event => event.event === 'observation');
+  assert.equal(observations[0]?.conversations[0]?.messages.length, 500);
+  assert.deepEqual(observations[1]?.conversations[0]?.messages.map(row => row.ref), ['arrival']);
+  assert.deepEqual(observations[1]?.conversations[0]?.issues, ['feishu_page_limit']);
+  assert.deepEqual(observations[2]?.conversations[0]?.messages, []);
+});
+
+test('malformed Feishu records are reported while keeping readable groups and messages', async () => {
+  const { inventoryIssue, conversations } = await reviewFeishu({
+    chat: { list: async () => ({ code: 0, data: {
+      ...page([{ chat_id: 'oc_first' }, { chat_id: 'oc_next' }]).data,
+      items: JSON.parse('[null,{"chat_id":"oc_first"},{"chat_id":"oc_next"},{"chat_id":"oc_bad"}]'),
+    } }) },
+    message: { list: async request => request?.params.container_id === 'oc_first'
+      ? { code: 0, data: { ...page([]).data, items: [JSON.parse('null'), message('valid', window.from)] } }
+      : request?.params.container_id === 'oc_next'
+        ? page([])
+        : JSON.parse('null') },
+  }, 'all', window);
+  assert.equal(inventoryIssue, 'feishu_invalid_row');
+  assert.deepEqual(conversations.map(group => [group.coverage, group.messages.map(row => row.ref)]),
+    [['partial', ['valid']], ['complete', []], ['unavailable', []]]);
+  assert.deepEqual(conversations[2]?.issues, ['feishu_invalid_response']);
+});
+
+test('an explicit target must be a bot-member group before history can be read', async () => {
+  const requests: string[] = [];
+  const api = {
+    chat: { list: async () => ({
+      code: 0, data: { has_more: false, items: [{ chat_id: 'oc_private', chat_mode: 'p2p' as const }, { chat_id: 'oc_first' }] },
+    }) },
+    message: { list: async (request?: { params: { container_id: string } }) => {
+      requests.push(request!.params.container_id);
+      return page([]);
+    } },
+  };
+  for (const target of ['oc_private', 'oc_foreign']) {
+    const result = await reviewFeishu(api, target, window);
+    assert.equal(result.inventoryIssue, 'feishu_target_not_bot_group');
+    assert.deepEqual(result.conversations, []);
+  }
+  const result = await reviewFeishu(api, 'oc_first', window);
+  assert.deepEqual(requests, ['oc_first']);
+  assert.equal(result.conversations[0]?.coverage, 'complete');
+});
+
+test('follow reports interrupted group discovery even when it cannot report startup', async () => {
+  const now = Date.parse(from);
+  let time = now;
+  const until = now + 10_000;
+  const controller = new AbortController();
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => {
+      time = until;
+      controller.abort();
+      throw new Error('aborted list request');
+    } },
+    message: { list: async () => { assert.fail('no history without confirmed membership'); } },
+  }, 'all', { from: now, until }, controller.signal, {
+    now: () => time,
+    sleep: async delay => { time += delay; },
+  })) events.push(event);
+  assert.deepEqual(events, [{ event: 'finished', until: new Date(until).toISOString(),
+    lastObservationTo: undefined, reason: 'inventory_unavailable', inventoryIssue: 'feishu_review_stopped' }]);
 });

@@ -9,3 +9,4 @@
 - [x] 1.7 Add foreground Feishu follow with a fixed group selection, in-memory deduplication, and an explicit cutoff.
 - [x] 1.8 Verify repeat polling, delayed records, partial coverage and cutoff cancellation in source tests.
 - [x] 1.9 Verify repeated live Feishu reads and exit at the requested cutoff.
+- [x] 1.10 Resolve independent review findings for explicit group membership, high-volume paging, malformed provider records, and cutoff-time inventory reporting.

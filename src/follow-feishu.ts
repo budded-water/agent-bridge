@@ -43,7 +43,8 @@ export async function* followFeishu(
     const to = clock.now();
     if (signal.aborted || to >= until) break;
     // Replay the elapsed window so delayed rows and transient failures can be picked up.
-    const conversations = await reviewFeishuGroups(api, groups, { from, to }, signal);
+    // A hot group must keep exposing new messages even if the elapsed window exceeds the page budget.
+    const conversations = await reviewFeishuGroups(api, groups, { from, to }, { signal, newestFirst: true });
     if (signal.aborted || clock.now() >= until) break;
 
     for (const conversation of conversations) {
@@ -63,6 +64,7 @@ export async function* followFeishu(
     try { await clock.sleep(until - clock.now(), signal); }
     catch (error) { if (!signal.aborted) throw error; }
   }
-  const reason = groups.length > 0 || signal.aborted ? 'window_ended' : issue ? 'inventory_unavailable' : 'no_groups';
-  yield { event: 'finished', until: new Date(until).toISOString(), lastObservationTo, reason } as const;
+  const reason = groups.length > 0 ? 'window_ended' : issue ? 'inventory_unavailable' : 'no_groups';
+  yield { event: 'finished', until: new Date(until).toISOString(), lastObservationTo, reason,
+    ...(issue && { inventoryIssue: issue }) } as const;
 }
