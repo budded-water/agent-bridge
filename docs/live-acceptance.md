@@ -4,11 +4,23 @@
 
 The standalone review candidate used the installed gateway's Feishu application identity to list three group memberships and request each group's history for 19:52–20:52 Asia/Shanghai. All three histories completed without API or coverage errors and returned no new messages in the window. Fixtures exercised positive text and error cases.
 
-In an existing signed-in Chrome support tab, Computer Use exposed two engineer messages in one visible transcript. The operator's Codex session mapped those observations to the CLI input and verified both message references and timestamps in the visible-only report. A later capture attempt returned a native window error while Chrome could not expose the selected window. Rebinding Chrome and selecting the same support tab succeeded. The repeat capture programmatically extracted the same two replies, including their multiline text and timestamps. Positive Feishu text in a live window remains open. The session did not send messages or start a background monitor.
+In an existing signed-in Chrome support tab, Computer Use exposed two engineer messages in one visible transcript. The operator's Codex session mapped those observations to the CLI input and verified both message references and timestamps in the visible-only report. A later capture attempt returned a native window error while Chrome could not expose the selected window. Rebinding Chrome and selecting the same support tab succeeded. The repeat capture programmatically extracted the same two replies, including their multiline text and timestamps. That browser session did not send messages or start a background monitor.
 
 The follow candidate used the same application identity in a live foreground watch ending at 21:35:50 Asia/Shanghai. It reported three complete observations across all three group memberships, then exited at the requested cutoff. Its last observation covered history up to 21:35:47, leaving the final three seconds visible as unobserved. The watch and a separate recent-hour recheck both returned zero new messages.
 
 A later ten-minute acceptance run ended at 22:02:11 Asia/Shanghai. It recorded 41 observations across the same three bot memberships with no reported group errors. An authorized test message sent from a signed-in human client in one selected group was reported once, even as later polls reread it. A separate message lookup confirmed the reported group and original message identity. The active Codex session prepared a draft reply for review. The final observation ended at 22:02:08, and the watch stopped at the requested cutoff. The draft did not enter the write path.
+
+## 2026-12-17 M6 Auto Loop package upgrade
+
+The managed Hub and Worker moved from v1.12.3 to [v1.13.1](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.13.1) at signed commit `f40385a4cddb3b30f77237658ab4c4b0035c43bf`. The existing Feishu gateway continued running. The cutover quiesced and drained admission, captured the closed scheduler state and service definition, and verified the prior Hub fact prefix. The Hub reported the exact new commit, the Worker recorded a fresh heartbeat, and admission reopened.
+
+In an isolated SQLite snapshot with workers and channels disabled, the new Hub and then the prior Hub opened the same database. The retained fact prefix, integrity check and foreign-key check passed. The pinned candidate also passed scripted Hub routing, assigned-native lifecycle and deferred-follow-up verification. Live health and state checks covered the managed scheduler cutover. The private M6 inventory records the rollout, scheduler revision, backup rehearsal, and scripted verification in `autoloop-v1.13.1-rollout.json`.
+
+## 2026-12-11 M6 owner-private deferred follow-up activation
+
+The coordinated M6 cutover activated Bridge revision `4e653c63376622f8e22105ba50c400fd9dd05651` for both the gateway and the Worker runner with Auto Loop v1.12.3. That Bridge revision includes the queue reconciliation change in [PR #77](https://github.com/budded-water/agent-bridge/pull/77). Admission was paused and drained before the old processes and control endpoint closed. The compatible pilot lease was acquired for a private closed backup. Revalidation matched all 1,381 payloads and checked integrity and foreign keys in 98 copied SQLite databases using the pinned Hub SQL function.
+
+The gateway connected to Feishu under its enrolled identity, the Worker renewed its heartbeat, and pilot admission reopened drained. The owner-private wakeup ran from the configured five-minute Auto Loop rule and completed before any booking existed. The deployment receipt is `owner-deferred-followup-rollout.json` in the private M6 inventory. Its separate closed-backup verification is recorded in `owner-deferred-followup-backup-validation.json`. The genuine owner-private Feishu booking and original-thread reply remain pending.
 
 ## 2026-12-11 M6 Auto Loop package upgrade
 

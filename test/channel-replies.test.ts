@@ -60,7 +60,7 @@ function fixture(t: TestContext, enabled = true) {
         messages.push({ chat, text, id });
         return id;
       } }, { addReaction: async () => 'reaction', findReaction: async () => undefined, removeReaction: async () => {} },
-      [secret], undefined, undefined, undefined, undefined, false, undefined, enabled ? port : undefined);
+      [secret], undefined, undefined, undefined, undefined, false, undefined, undefined, enabled ? port : undefined);
   }
   let gateway = open();
   const actor = (text: string, overrides: Partial<IncomingMessage> = {}): IncomingMessage =>

@@ -26,6 +26,7 @@ import { verificationApplicability, verificationText } from './verification-view
 import { verificationFindings } from './findings.js';
 import { OwnerDeliveries } from './deliveries.js';
 import { OwnerTasks } from './tasks.js';
+import { OwnerCodexSessions, type PersonalCodexOptions } from './personal-sessions.js';
 import type { TaskRefreshClick } from '../task-card.js';
 import { OwnerPermissions } from './permissions.js';
 import type { ReviewClick } from '../review-card.js';
@@ -38,6 +39,7 @@ export class PilotInteractions {
   private queue: OwnerQueue;
   private followups?: OwnerFollowups;
   private tasks: OwnerTasks;
+  private personalCodex: OwnerCodexSessions;
   private deliveries: OwnerDeliveries;
   private matters: OwnerMatters;
   private permissions: OwnerPermissions;
@@ -56,7 +58,8 @@ export class PilotInteractions {
   constructor(readonly admission: PilotAdmission, private config: Config, private source: Pick<SourceOutbox, 'flush' | 'diagnose'>,
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
     private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
-    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, channelReplyPort?: ChannelReplyPort) {
+    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions,
+    channelReplyPort?: ChannelReplyPort) {
     this.transport = new HandoffTransport(admission, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
@@ -64,6 +67,7 @@ export class PilotInteractions {
     this.deliveries = new OwnerDeliveries(admission, config, this.transport.state, native, profiles);
     this.matters = new OwnerMatters(admission, this.transport.state, classifyMatter, this.assertVisualOwner);
     this.tasks = new OwnerTasks(admission, config, native, this.transport.state, profiles);
+    this.personalCodex = new OwnerCodexSessions(admission, config, this.transport.state, personalCodex);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
     this.browserAccess = new OwnerBrowserAccess(admission, config, native, this.transport.state);
     if (channelReplyPort) {
@@ -94,6 +98,7 @@ export class PilotInteractions {
     if (/^\/browser-retry(?:\s|$)/.test(message.text.trim()) || browserAllowIntent(message.text)) return this.browserAccess.receive(message);
     if (/^\/(?:matters|matter-new|matter-bind)(?:\s|$)/.test(message.text.trim())) return this.matters.receive(message);
     if (/^\/delivery(?:-wait|-confirm)?(?:\s|$)/.test(message.text.trim())) return this.deliveries.receive(message);
+    if (this.personalCodex.registry.size && /^\/codex-(?:sessions?|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
     if (/^\/(?:tasks|task)(?:\s|$)/.test(message.text.trim())) return this.tasks.receive(message);
     if (/^\/(?:rules|reviews|review|review-retry)(?:\s|$)/.test(message.text.trim())) return this.permissions.receive(message);
     if (/^\/findings(?:\s|$)/.test(message.text.trim())) return this.findingsCommand(message);
@@ -182,6 +187,8 @@ export class PilotInteractions {
           Object.keys(this.profiles).length ? section('项目验证', ['- `/verify profile 任务内容` 新建验证任务',
             ...(Object.values(this.profiles).some(p => p.repair) ? ['- `/verify-repair profile 任务内容` 显式允许一轮修复'] : []),
             '- `/verification 任务编号` 查看历史观测', '- `/findings` 汇总待核对验证线索（只读）']) : undefined,
+          this.personalCodex.registry.size && this.personalCodex.allows(message)
+            ? section('本机 Codex 会话', ['- `/codex-sessions` · `/codex-session 别名` · `/codex-queue 别名 指令`']) : undefined,
           section('帮助', ['`/help` 查看本说明'])), { replyTo: message.id });
       return { status: 'help' as const };
     }
@@ -519,10 +526,12 @@ export class PilotInteractions {
     this.admission.store.finishTaskReplies();
     await this.transport.sync();
     for (const control of this.admission.store.controls()) this.transport.state.projectControlNotice(control);
+    this.personalCodex.sync();
     await this.transport.flush();
   }
 
   async recover(): Promise<void> {
+    this.personalCodex.sync();
     this.transport.state.visualReviews.recoverLaunches();
     this.channelReplies?.recover();
     await this.native.recover();
@@ -545,6 +554,7 @@ export class PilotInteractions {
   }
 
   close(): Promise<void> {
+    this.personalCodex.stop();
     return this.closing ??= (async () => {
       clearInterval(this.timer);
       await this.channelReplies?.close();
@@ -558,6 +568,7 @@ export class PilotInteractions {
       await this.viewWork;
       await this.deliveries.idle();
       await this.tasks.idle();
+      await this.personalCodex.idle();
       await this.permissions.idle();
       await this.browserAccess.idle();
       await this.recovery.idle();

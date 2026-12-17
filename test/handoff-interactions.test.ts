@@ -14,6 +14,7 @@ import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/g
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
+import { personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
@@ -39,7 +40,7 @@ class ManagedFake extends FakeCodex implements ManagedCodex {
 }
 
 function setup(t: TestContext, publish: () => Promise<void> = async () => {}, context?: ContextPort, extraProjects: string[] = [],
-  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier) {
+  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personal?: (directory: string) => PersonalCodexOptions) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'handoff-interactions-')));
   const project = join(root, 'project'); mkdirSync(project);
   const projects = { pilot: project, ...Object.fromEntries(extraProjects.map(name => {
@@ -69,7 +70,8 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
   let add = async (message: string) => { const id = 'reaction-' + message; reactions.set(message, id); return id; };
   const port = { addReaction: (message: string) => add(message),
     findReaction: async (message: string) => reactions.get(message), removeReaction: (message: string) => remove(message) };
-  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter);
+  const personalConfig = personal?.(project);
+  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter, personalConfig);
   const actor = (text: string, overrides = {}) => ({ tenant: scope.tenant, user: scope.operator, chat: scope.chat, id: randomUUID(), text, chatType: 'p2p' as const, ...overrides });
   const launch = async () => {
     const message = actor('Inspect this assigned task');
@@ -91,7 +93,7 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
       admission = new PilotAdmission(config.stateDirectory, scope);
       native = new NativeExecutions(admission, config, () => codex, undefined, { deferredFollowups: enableFollowups });
     }
-    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter);
+    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter, personalConfig);
     await interactions.recover();
     return interactions;
   };
@@ -4637,4 +4639,183 @@ test('a late owner denied at publication preserves the unknown execution and its
     assert.equal(h.codex.calls.length, 0);
     assert.throws(() => h.native.evidence(grant.permit.execution));
   } finally { other.close(); }
+});
+
+test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
+  const threadId = randomUUID(), submission = randomUUID();
+  let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
+  let delayAck: Promise<void> | undefined, closedClients = 0;
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
+    registry: personalSessions({
+      login: { threadId, directory },
+      stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
+    }),
+    assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
+    connect: () => ({
+      async start() {}, async close() { closedClients++; },
+      async request<T>(method: string, input: unknown): Promise<T> {
+        const params = input as Record<string, unknown>;
+        calls.push({ method, params });
+        assert.equal(params.threadId, threadId);
+        if (method === 'thread/read') {
+          assert.equal(params.includeTurns, false);
+          if (loseLeaseDuringRead) ownsGateway = false;
+          return { thread: { id: threadId, cwd: mismatched ? tmpdir() : directory,
+            updatedAt: 1797504301, status: { type: 'notLoaded' }, preview: 'private transcript' } } as T;
+        }
+        if (method === 'thread/turns/list') {
+          assert.equal(params.itemsView, 'notLoaded');
+          return { data: [{ status: 'completed' }] } as T;
+        }
+        assert.equal(method, 'thread/queue/add');
+        await delayAck;
+        if (loseAck) throw Error('Native acknowledged after transport loss');
+        return { queuedSubmission: { id: submission, clientUserMessageId: params.clientUserMessageId } } as T;
+      },
+    }),
+  }));
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  const flushUntil = async (message: string, text: RegExp) => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await h.interactions.flush();
+      if (h.sent.some(row => row.options?.replyTo === message && text.test(row.text))) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Expected reply not delivered');
+  };
+
+  for (const wrong of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }, { unsupported: 'post' }]) {
+    assert.equal(h.interactions.receive(h.actor('/codex-session login', wrong)).status, 'rejected');
+  }
+  h.config.allowedTenant = 'another-configured-tenant';
+  assert.equal(h.interactions.receive(h.actor('/codex-queue login outside allowed tenant')).status, 'rejected');
+  h.config.allowedTenant = 'tenant';
+  assert.equal(calls.length, 0);
+
+  h.admission.store.maintenance.quiesce();
+  const paused = h.actor('/codex-queue login wait for maintenance');
+  h.interactions.receive(paused);
+  await flushUntil(paused.id, /维护，未提交/u);
+  assert.equal(calls.length, 0);
+  h.admission.store.maintenance.resume();
+
+  const query = h.actor('/codex-session login');
+  h.interactions.receive(query);
+  await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束/u);
+  assert.ok(h.sent.every(row => !row.text.includes('private transcript') && !row.text.includes(threadId)));
+
+  const stale = h.actor('/codex-session stale');
+  h.interactions.receive(stale);
+  await flushUntil(stale.id, /无法核对/u);
+
+  const unknownAlias = h.actor('/codex-session unknown');
+  h.interactions.receive(unknownAlias);
+  await flushUntil(unknownAlias.id, /发送 \/codex-sessions/u);
+  assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
+
+  mismatched = true;
+  const wrongDirectory = h.actor('/codex-queue login this must not be sent');
+  h.interactions.receive(wrongDirectory);
+  await flushUntil(wrongDirectory.id, /没有提交指令/u);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  mismatched = false;
+  loseLeaseDuringRead = true;
+  const fenced = h.actor('/codex-queue login should not outlive the lease');
+  h.interactions.receive(fenced);
+  await until(() => !ownsGateway);
+  await drain(h);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === fenced.id));
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  ownsGateway = true;
+  loseLeaseDuringRead = false;
+
+  const first = h.actor('/codex-queue login 跑回归\n  保留缩进');
+  h.interactions.receive(first);
+  h.interactions.receive(first);
+  await flushUntil(first.id, /Codex 已确认入队/u);
+  assert.deepEqual(calls.find(call => call.method === 'thread/queue/add')?.params.input,
+    [{ type: 'text', text: '跑回归\n  保留缩进', text_elements: [] }]);
+  assert.ok(h.sent.some(row => row.text.includes(submission)));
+
+  loseAck = true;
+  const second = h.actor('/codex-queue login run a different check');
+  h.interactions.receive(second);
+  await flushUntil(second.id, /入队结果尚未确认/u);
+  // Persist exactly the state left if the gateway crashes before recording the native acknowledgement.
+  const interrupted = h.actor('/codex-queue login interrupted before writing the final notice');
+  assert.ok(h.interactions.transport.state.reservePersonalQueue(interrupted, 'login'));
+  ownsGateway = false;
+  await drain(h);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 1);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === interrupted.id && row.text.includes('入队结果尚未确认')));
+  ownsGateway = true;
+  await h.restart();
+  await flushUntil(interrupted.id, /入队结果尚未确认/u);
+  h.interactions.receive(first);
+  h.interactions.receive(second);
+  h.interactions.receive(interrupted);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 2);
+
+  loseAck = false;
+  let releaseNative!: () => void;
+  delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+  const recovered = h.actor('/codex-queue login run another check');
+  const state = h.interactions.transport.state;
+  const finish = state.finishPersonalQueue.bind(state);
+  let failedWrites = 0;
+  state.finishPersonalQueue = (...args) => {
+    if (++failedWrites <= 2) throw Error('temporary database write failure');
+    finish(...args);
+  };
+  h.interactions.receive(recovered);
+  await flushUntil(recovered.id, /等待 Codex 确认/u);
+  assert.equal(failedWrites, 0);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === recovered.id && row.text.includes('入队结果尚未确认')));
+  releaseNative();
+  await flushUntil(recovered.id, /入队结果尚未确认/u);
+  h.interactions.receive(recovered);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 3);
+  state.finishPersonalQueue = finish;
+
+  let expectedDispatches = 3;
+  for (const nativeRejection of [false, true]) {
+    loseAck = nativeRejection;
+    delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+    const late = h.actor('/codex-queue login verify late native acknowledgement');
+    h.interactions.receive(late);
+    expectedDispatches++;
+    await until(() => calls.filter(call => call.method === 'thread/queue/add').length === expectedDispatches);
+    await flushUntil(late.id, /等待 Codex 确认/u);
+
+    const beforeClose = closedClients;
+    ownsGateway = false;
+    releaseNative();
+    await until(() => closedClients === beforeClose + 1);
+    await drain(h);
+    const pending = h.interactions.transport.state.personalQueuePending(late.tenant, late.user, late.chat);
+    assert.deepEqual(pending.map(row => row.id), [late.id], 'A late native result must leave the receipt for the new owner');
+    assert.equal(h.sent.filter(row => row.options?.replyTo === late.id).length, 1);
+
+    ownsGateway = true;
+    await h.restart();
+    await flushUntil(late.id, /入队结果尚未确认/u);
+    h.interactions.receive(late);
+    await drain(h);
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
+  }
+  assert.equal(h.admission.store.requests().length, 0);
+});
+
+test('personal session registration requires exact unique threads and a local directory', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'personal-session-registry-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const session = { threadId: randomUUID(), directory: root };
+  assert.equal(personalSessions({ login: session }).get('login')?.directory, root);
+  assert.throws(() => personalSessions({ a: session, b: session }));
+  assert.throws(() => personalSessions({ a: { ...session, directory: '~/somewhere' } }));
+  assert.throws(() => personalSessions({ a: { ...session, threadId: 'a title' } }));
 });
