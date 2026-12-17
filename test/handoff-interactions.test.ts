@@ -1870,8 +1870,8 @@ test('topic headings retain their wording and ignore colons in time and file ref
     { input: 'Release checks: verify the candidate commit', title: 'Release checks' },
     { input: '10:30 批次复核：请整理所有异常。', title: '10 30 批次复核' },
     { input: 'src/layout.ts：20 核对: verify the heading', title: 'src/layout.ts 20 核对' },
-    { input: '检查：请核对今晚的出库记录。', title: '检查' },
-    { input: '研究: 请核对本地报告。', title: '研究' },
+    { input: '检查：请核对今晚的出库记录。', title: '请核对今晚的出库记录' },
+    { input: '研究: 请核对本地报告。', title: '请核对本地报告' },
     { input: 'Status https://example.com: verify alerts', title: 'Status 链接' },
     { input: '状态 https://example.com：核对通知', title: '状态 链接' },
   ];
@@ -1883,6 +1883,17 @@ test('topic headings retain their wording and ignore colons in time and file ref
     await drain(h);
     assert.ok(h.sent.some(row => row.options?.replyTo === original.id && row.text.includes('**新事项** · ' + title + '\n')), input);
   }
+});
+
+test('generic lead-ins keep separate matter subjects routable without a duplicate-title prompt', t => {
+  const h = setup(t);
+  const first = h.interactions.receive(h.actor('换个话题。请检查：退款批次'));
+  const second = h.interactions.receive(h.actor('换个话题。请检查：出库记录'));
+  assert.ok('request' in first && 'request' in second);
+  assert.notEqual(first.request.conversation, second.request.conversation);
+  const followup = h.interactions.receive(h.actor('检查出库记录'));
+  assert.ok('request' in followup, 'One matching subject should not require a choice between generic titles');
+  assert.equal(followup.request.conversation, second.request.conversation);
 });
 
 test('an explicit new topic admits its first request once and preserves the older quote and PR binding', async t => {

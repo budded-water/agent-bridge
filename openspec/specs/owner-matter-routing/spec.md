@@ -119,6 +119,7 @@ canonical project admission and execution rules.
 - **WHEN** the enrolled owner sends a recognized new-topic phrase with a nonempty ordinary request
 - **THEN** the gateway SHALL admit the remaining text into a new conversation and select that matter
 - **AND** an older quoted conversation or registered PR binding SHALL retain its identity and SHALL NOT supply its history to the new conversation
+- **AND** when a request starts with a recognized generic lead-in followed by a heading separator and a subject, the generated matter title SHALL use the subject
 
 #### Scenario: A direct request names an unbound PR
 
