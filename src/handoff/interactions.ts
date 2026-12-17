@@ -1,4 +1,5 @@
 import { OwnerMatters } from './matters.js';
+import type { MatterIntentClassifier } from './matter-intent.js';
 import type { MatterClick } from '../matter-card.js';
 import { OwnerBrowserAccess, browserAllowIntent } from './browser-access.js';
 import { attachmentUnavailable, readAttachment } from './attachments.js';
@@ -52,13 +53,14 @@ export class PilotInteractions {
 
   constructor(readonly admission: PilotAdmission, private config: Config, private source: Pick<SourceOutbox, 'flush' | 'diagnose'>,
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
-    private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {}, deferredFollowups = false) {
+    private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
+    deferredFollowups = false, classifyMatter?: MatterIntentClassifier) {
     this.transport = new HandoffTransport(admission, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
     if (deferredFollowups) this.followups = new OwnerFollowups(admission, config, native, this.transport.state);
     this.deliveries = new OwnerDeliveries(admission, config, this.transport.state, native, profiles);
-    this.matters = new OwnerMatters(admission, this.transport.state);
+    this.matters = new OwnerMatters(admission, this.transport.state, classifyMatter, this.assertVisualOwner);
     this.tasks = new OwnerTasks(admission, config, native, this.transport.state, profiles);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
     this.browserAccess = new OwnerBrowserAccess(admission, config, native, this.transport.state);
@@ -530,9 +532,14 @@ export class PilotInteractions {
     })();
   }
 
+  stopMatterRouting(): void {
+    this.matters.stopRouting();
+  }
+
   close(): Promise<void> {
     return this.closing ??= (async () => {
       clearInterval(this.timer);
+      await this.matters.close();
       await this.startup?.catch(() => {});
       await this.work;
       await this.publication;

@@ -82,6 +82,8 @@ Both runtime entries use the same ownership root. The ordinary entry requires th
 
 The prepared pilot entry uses the existing private HANDOFF_CONFIG format with `stateDirectory`, `bridgeConfig`, `hubUrl` and `scope`. Its `bridgeConfig` must name the active BRIDGE_CONFIG file. Configure HANDOFF_SOURCE_KEY and HANDOFF_RUNNER for the pinned Worker as described in the [P1 entry documentation](../openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/README.md). During an authorized activation, the pilot startup command is `npm start -- handoff`. It verifies the actual bot identity, reconciles native owners and connects the gateway under the shared root lock. The local maintenance `resume` command opens admission after the approved acceptance.
 
+An optional boolean `ownerMatterIntent` enables [semantic matter routing](owner-matters.md#普通消息的语义判断) for the enrolled owner. The gateway preserves the original choice ledger and uses the usual admission and Worker protocol. Drain pending routing-card projections and transport before rollback, as with other matter choices.
+
 ```bash
 npm run handoff -- resume /absolute/path/to/legacy-state
 ```

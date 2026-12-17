@@ -26,7 +26,10 @@ export function parseRoute(text: string, config: Pick<Config, 'projects'>): Rout
 // Routing is a separate, tool-disabled thread. Execution inherits local policies.
 export async function routingConfig(codex: CodexPort): Promise<Record<string, JsonValue>> {
   const response = record(await codex.request('config/read', { includeLayers: false }));
-  const config = record(response.config);
+  return toolDisabledConfig(record(response.config));
+}
+
+export function toolDisabledConfig(config: Record<string, unknown>): Record<string, JsonValue> {
   const disabled = (value: unknown): Record<string, JsonValue> => Object.fromEntries(Object.keys(record(value)).map(key => [key, { enabled: false }]));
   return { features: { shell_tool: false, unified_exec: false, apps: false, multi_agent: false, code_mode: false },
     web_search: 'disabled', mcp_servers: disabled(config.mcp_servers), plugins: disabled(config.plugins) };
