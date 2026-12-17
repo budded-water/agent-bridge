@@ -2,7 +2,7 @@
 
 ### Requirement: Report desktop message evidence for a bounded window
 
-The replay SHALL validate the exact selected conversation label and a requested whole-minute window of up to one hour. It SHALL report the bounds observed through the desktop UI and distinguish complete visible coverage from gaps in that evidence. The capture time SHALL refer to the read that supplied the newest visible rows.
+The replay SHALL validate the exact selected conversation label and a requested whole-minute window of up to one hour. It SHALL report the bounds observed through the desktop UI and distinguish complete visible coverage from gaps in that evidence. The capture time SHALL refer to the read that supplied the newest visible rows of one contiguous observation. Advancing the capture time requires a new contiguous observation of the window.
 
 #### Scenario: The newest visible activity predates the requested window
 
