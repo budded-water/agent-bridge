@@ -4888,7 +4888,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
 });
 
 test('owner Codex discovery limits title listing and direct progress to configured directories without granting queue access', async t => {
-  const first = randomUUID(), second = randomUUID(), outside = randomUUID(), child = randomUUID();
+  const first = randomUUID(), second = randomUUID(), outside = randomUUID(), child = randomUUID(), previewOnly = randomUUID();
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => {
     const row = { name: 'Review 打车需求', cwd: directory, source: 'vscode', ephemeral: false, parentThreadId: null,
@@ -4906,8 +4906,14 @@ test('owner Codex discovery limits title listing and direct progress to configur
           const params = input as Record<string, unknown>;
           calls.push({ method, params });
           if (method === 'thread/list') {
-            assert.deepEqual(params, { cwd: directory, searchTerm: '打车需求', archived: false, sortKey: 'updated_at',
-              sortDirection: 'desc', limit: 10, sourceKinds: ['cli', 'vscode', 'appServer'], useStateDbOnly: true });
+            if (params.searchTerm === '找不到') {
+              const index = params.cursor ? Number(String(params.cursor).split('-')[1]) : 0;
+              return { data: [{ ...row, id: previewOnly, name: 'Unrelated title', preview: '找不到' }], nextCursor: 'limit-'+(index+1) } as T;
+            }
+            assert.deepEqual(params, { cwd: directory, searchTerm: '打车需求', cursor: calls.length === 1 ? undefined : 'next',
+              archived: false, sortKey: 'updated_at', sortDirection: 'desc', limit: 25, sourceKinds: ['cli', 'vscode', 'appServer'],
+              useStateDbOnly: true });
+            if (!params.cursor) return { data: [{ ...row, id: previewOnly, name: 'Unrelated title', preview: '打车需求' }], nextCursor: 'next' } as T;
             return { data: threads } as T;
           }
           if (method === 'thread/read') {
@@ -4944,13 +4950,17 @@ test('owner Codex discovery limits title listing and direct progress to configur
   const list = await query('/codex-sessions ride 打车需求');
   assert.equal(list.match(/Review 打车需求/gu)?.length, 2);
   assert.ok(list.includes(first) && list.includes(second));
-  assert.doesNotMatch(list, /private transcript|outside project|child thread/u);
+  assert.doesNotMatch(list, /private transcript|outside project|child thread|Unrelated title/u);
+  assert.ok(!list.includes(previewOnly));
   assert.match(await query('/codex-session-id '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
   assert.match(await query('/codex-session '+first), /最近一轮 · 已结束/u);
   assert.match(await query('/codex-session-id '+outside), /无法核对/u);
   assert.match(await query('/codex-session-id '+child), /无法核对/u);
   assert.match(await query('/codex-queue '+second+' no grant'), /已登记/u);
-  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.match(await query('/codex-sessions ride 找不到'), /没有找到[\s\S]+仅检查了部分候选/u);
+  assert.deepEqual(calls.slice(-3).map(call => call.params.cursor), [undefined, 'limit-1', 'limit-2']);
+  assert.equal(calls.length, 11);
   assert.equal(h.codex.calls.length, 0);
   assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });

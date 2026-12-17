@@ -17,6 +17,8 @@ import { isMaintenanceOwner } from './owner-access.js';
 const aliasPattern = /^[a-z0-9][a-z0-9_-]{0,39}$/u;
 const discoverySources = ['cli', 'vscode', 'appServer'] as const;
 const discoveryLimit = 10;
+const searchPageSize = 25;
+const searchPageLimit = 3;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const updatedTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -161,24 +163,40 @@ export class OwnerCodexSessions {
 
   private async list(client: Client, project: string, directory: string, title: string | undefined): Promise<string> {
     verifyDirectory(directory);
-    const params = { cwd: directory, searchTerm: title, archived: false, sortKey: 'updated_at', sortDirection: 'desc',
-      limit: discoveryLimit, sourceKinds: [...discoverySources], useStateDbOnly: true } satisfies ThreadListParams;
-    const response = record(await client.request('thread/list', params));
-    if (!Array.isArray(response.data)) throw new Error('Invalid Codex thread list');
-    verifyDirectory(directory);
+    const term = title?.toLowerCase();
+    const pageSize = term ? searchPageSize : discoveryLimit;
     const seen = new Set<string>();
     const rows: string[] = [];
-    for (const raw of response.data.slice(0, discoveryLimit)) {
-      const thread = record(raw);
-      if (typeof thread.id !== 'string' || !uuid.test(thread.id) || thread.cwd !== directory || !discoveryThread(thread)) continue;
-      const id = thread.id.toLowerCase();
-      if (seen.has(id)) continue;
-      seen.add(id);
-      rows.push(`${listTitle(thread.name)} · ${savedTime(thread.updatedAt) ?? '保存时间未知'}\n${id}`);
+    let cursor: string | undefined;
+    for (let page = 0; page < (term ? searchPageLimit : 1); page++) {
+      if (!this.ownsGateway() || !this.admission.ownerPrivateChatConfirmed()) throw new Error('Codex discovery is unavailable');
+      const params = { cwd: directory, searchTerm: title, cursor, archived: false, sortKey: 'updated_at', sortDirection: 'desc',
+        limit: pageSize, sourceKinds: [...discoverySources], useStateDbOnly: true } satisfies ThreadListParams;
+      const response = record(await client.request('thread/list', params));
+      if (!Array.isArray(response.data)) throw new Error('Invalid Codex thread list');
+      for (const raw of response.data.slice(0, pageSize)) {
+        const thread = record(raw);
+        if (typeof thread.id !== 'string' || !uuid.test(thread.id) || thread.cwd !== directory || !discoveryThread(thread)) continue;
+        // The native search also matches conversation previews, which are outside the title filter.
+        if (term && (typeof thread.name !== 'string' || !thread.name.toLowerCase().includes(term))) continue;
+        const id = thread.id.toLowerCase();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        rows.push(`${listTitle(thread.name)} · ${savedTime(thread.updatedAt) ?? '保存时间未知'}\n${id}`);
+        if (rows.length === discoveryLimit) break;
+      }
+      const next = response.nextCursor;
+      if (typeof next !== 'string' || !next) { cursor = undefined; break; }
+      if (next === cursor || rows.length === discoveryLimit) break;
+      cursor = next;
     }
-    if (!rows.length) return `项目 ${project} 中没有找到符合条件的会话。`;
-    return [`项目 ${project} 的近期 Codex 会话（北京时间）`, fencedPreview(rows.join('\n\n')),
-      '复制完整 ID 后发送 /codex-session-id 完整ID 查看进度。'].join('\n\n');
+    verifyDirectory(directory);
+    const limited = term && cursor && rows.length < discoveryLimit ? '本次仅检查了部分候选。可尝试更具体的标题。' : undefined;
+    return [
+      rows.length ? `项目 ${project} 的近期 Codex 会话（北京时间）` : `项目 ${project} 中没有找到符合条件的会话。`,
+      ...(rows.length ? [fencedPreview(rows.join('\n\n')), '复制完整 ID 后发送 /codex-session-id 完整ID 查看进度。'] : []),
+      ...(limited ? [limited] : []),
+    ].join('\n\n');
   }
 
   private async progress(client: Client, label: string, thread: Record<string, unknown>, threadId: string): Promise<string> {

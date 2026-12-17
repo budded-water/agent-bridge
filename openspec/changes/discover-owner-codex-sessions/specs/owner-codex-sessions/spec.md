@@ -8,6 +8,7 @@ A managed gateway SHALL offer Codex session discovery only to the enrolled owner
 
 - **WHEN** the owner requests a configured project with or without a title filter
 - **THEN** the gateway uses a bounded native list request for that directory and excludes archived, ephemeral and child sessions from the list
+- **AND** any title filter is matched against the title before results count toward the display limit
 - **AND** it shows the available title, last update and exact thread ID without conversation contents
 
 #### Scenario: The owner requests a discovered thread by ID
