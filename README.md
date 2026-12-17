@@ -12,6 +12,8 @@ P1 会核对 Auto Loop 已结束但尚未取得执行授权的请求，并保留
 
 The managed M6 pilot now uses compact task detail cards with native-state headings and expandable request/history/evidence. Source checks and deployment are verified. The owner has confirmed visible disclosure chevrons and clear expand/collapse behavior, with same-card refresh and unchanged task/evidence facts verified from backend records; this bounded client acceptance is recorded in [live acceptance](docs/live-acceptance.md).
 
+本人私聊的事项回执标明已接单，并提示到原任务消息下查看最终结果。具备维护角色的本人可直接复制该任务的进度命令。[回执与结果](docs/usage.md#收到表情后意味着什么)
+
 ## 先选择你的使用方式
 
 | 使用方式 | 谁安装和配置 | 使用哪台电脑的环境 |
@@ -62,6 +64,7 @@ npm start
 | P1 事项会话 | 本人私聊可说「换个话题」并直接交办，明确的 PR 查询按对象分流，引用 Bot 答案可续接。启用语义判断后，直接发送的普通文字也可新开、续接或先确认归属。见 [飞书事项](docs/owner-matters.md)。 |
 | P1 引用回复 | 在登记的本人私聊回复自己发送的原任务。排队时合并输入，执行时补进当前轮，原任务收尾后在原会话排入追问。见 [引用回复](docs/usage.md#用飞书回复补充或追问p1-本人私聊)。 |
 | P1 逐任务进度 | 本人兼审批人可用 `/tasks` 看当前概览、`/tasks 1` 查完整记录、`/task 完整编号` 看详情并刷新；支持复制的纯文字富文本查询，见 [任务进度](docs/task-progress.md)；M6 本人私聊的概览、历史详情及同卡片刷新已验收 |
+| 本机 Codex 手动会话（可选） | 管理网关的本人私聊可在私有配置登记指定会话，查询已保存进度或向原会话排队。参考 [使用范围](docs/usage.md#本机-codex-会话)。真实桌面和飞书验收待完成。 |
 | P1 检查后恢复 | 已登记本人兼审批人可在私聊用 `/recover` 查看并确认检查；诊断版本补充进程、队列和 Hub 事实，范围见 [恢复边界](docs/usage.md#p2检查后恢复p1-网关) |
 | P1 排队管理 | 已登记本人兼审批人可用 `/queue` 查看未开始的请求，并用 `/withdraw 完整请求编号` 或引用原任务发送 `/withdraw`；已取得执行授权的任务不能撤回 |
 | P1 可选项目验证 | 私有配置登记 profile 后，本人可用 `/verify profile 任务` 显式选择 UI-eval 验证；原生任务、验证、review、发布分开，部署和验收见 [项目验证](docs/project-verification.md) |
@@ -137,7 +140,7 @@ M6 owner 私聊已真实验证英文 `/queue` 和按完整编号 `/withdraw`：�
 
 Codex 在创建和恢复会话时能看到已登记项目别名与当前选择；业务数据查询先核对选中项目的数据源和统计口径。不支持的交互由 bridge 拒绝，详细方法与原因留在 `/status` 和日志；聊天里只给最终答复，不显示工具参数。
 
-现有桌面会话同步、每位同事的飞书 OAuth 映射、自动任务重放和数据定期清理尚未实现。休眠期间消息不保证补收；结果投递跨飞书去重窗口可能重复。新部署需完成自己的真实验收。
+桌面会话全量同步、每位同事的飞书 OAuth 映射、自动任务重放和数据定期清理尚未实现。休眠期间消息不保证补收；结果投递跨飞书去重窗口可能重复。新部署需完成自己的真实验收。
 
 ## 开发与参考
 

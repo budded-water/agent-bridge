@@ -15,6 +15,8 @@ const seeds = [
   'v2/TurnStartParams', 'v2/TurnSteerParams', 'v2/TurnInterruptParams',
   'v2/CommandExecutionRequestApprovalResponse', 'v2/FileChangeRequestApprovalResponse',
   'v2/ToolRequestUserInputParams', 'v2/ToolRequestUserInputResponse',
+  'v2/ThreadReadParams', 'v2/ThreadTurnsListParams',
+  'v2/ThreadQueueAddParams', 'v2/ThreadQueueAddResponse',
   'v2/PermissionsRequestApprovalResponse',
   'v2/CommandExecutionRequestApprovalParams', 'v2/ItemGuardianApprovalReviewStartedNotification',
   'v2/ItemGuardianApprovalReviewCompletedNotification', 'v2/ThreadApproveGuardianDeniedActionParams',

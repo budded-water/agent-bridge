@@ -14,6 +14,7 @@ import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/g
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
+import { personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
@@ -39,7 +40,7 @@ class ManagedFake extends FakeCodex implements ManagedCodex {
 }
 
 function setup(t: TestContext, publish: () => Promise<void> = async () => {}, context?: ContextPort, extraProjects: string[] = [],
-  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier) {
+  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personal?: (directory: string) => PersonalCodexOptions) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'handoff-interactions-')));
   const project = join(root, 'project'); mkdirSync(project);
   const projects = { pilot: project, ...Object.fromEntries(extraProjects.map(name => {
@@ -69,7 +70,8 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
   let add = async (message: string) => { const id = 'reaction-' + message; reactions.set(message, id); return id; };
   const port = { addReaction: (message: string) => add(message),
     findReaction: async (message: string) => reactions.get(message), removeReaction: (message: string) => remove(message) };
-  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter);
+  const personalConfig = personal?.(project);
+  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter, personalConfig);
   const actor = (text: string, overrides = {}) => ({ tenant: scope.tenant, user: scope.operator, chat: scope.chat, id: randomUUID(), text, chatType: 'p2p' as const, ...overrides });
   const launch = async () => {
     const message = actor('Inspect this assigned task');
@@ -91,7 +93,7 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
       admission = new PilotAdmission(config.stateDirectory, scope);
       native = new NativeExecutions(admission, config, () => codex, undefined, { deferredFollowups: enableFollowups });
     }
-    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter);
+    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter, personalConfig);
     await interactions.recover();
     return interactions;
   };
@@ -1782,7 +1784,7 @@ test('switching matters starts separate native threads and quoting the older tas
   await drain(h);
   const answerA = h.sent.find(row => row.options?.replyTo === initial.id && row.text === 'Done')!;
   assert.ok(answerA);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === initial.id && row.text === '已收到 · 退款调查').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === initial.id && row.text.includes('**事项** · 退款调查')).length, 1);
 
   h.interactions.receive(h.actor('/matter-new Solura 发版'));
   const b = h.interactions.receive(h.actor('检查待发布版本'));
@@ -1809,8 +1811,9 @@ test('switching matters starts separate native threads and quoting the older tas
   assert.equal((await completeRequest(h, answerFollowup.id, 104)).threadId, threadA);
   assert.equal(h.interactions.receive(answerQuote).status, 'ignored');
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === answerQuote.id && row.text === '已续接 · 退款调查｜本轮已排队').length, 1);
-  const receipt = h.sent.find(row => row.options?.replyTo === initial.id && row.text === '已收到 · 退款调查')!;
+  assert.equal(h.sent.filter(row => row.options?.replyTo === answerQuote.id && row.text.includes('**续接事项** · 退款调查')).length, 1);
+  const receipt = h.sent.find(row => row.options?.replyTo === initial.id && row.text.includes('**事项** · 退款调查'))!;
+  assert.doesNotMatch(receipt.text, /\/task /, 'the task owner lacks the maintenance role in this fixture');
   assert.equal(h.interactions.transport.state.confirmedAnswer(h.actor('再看看', { parentId: 'delivered-' + receipt.id })), undefined);
   const plain = h.actor('继续刚才的处理');
   assert.equal(h.interactions.receive(plain).status, 'matter-choice');
@@ -1826,6 +1829,80 @@ test('switching matters starts separate native threads and quoting the older tas
   assert.ok('request' in next);
   assert.equal(next.request.conversation, b.request.conversation);
   assert.equal(h.codex.calls.filter(call => call.method === 'thread/start').length, 2);
+});
+
+test('a long titled request gets one complete receipt with progress and a separate final reply', async t => {
+  const h = setup(t);
+  h.config.approvalUsers = ['ou_owner'];
+  h.config.approvalChat = 'chat';
+  const instruction = 'Example Admin 侧栏顺序：请在 example/example-admin 把记录查询菜单移到成员管理之后。请给出验收结果。';
+  const original = h.actor('换个话题。' + instruction);
+  const accepted = h.interactions.receive(original);
+  assert.ok('request' in accepted);
+  assert.equal(accepted.request.input, instruction);
+  await drain(h);
+  const receipts = () => h.sent.filter(row => row.options?.replyTo === original.id && row.text.startsWith('### 已接单'));
+  assert.equal(receipts().length, 1);
+  assert.match(receipts()[0]!.text, /\*\*新事项\*\* · Example Admin 侧栏顺序\n/);
+  assert.match(receipts()[0]!.text, /执行结果会另发在同一条任务消息的回复里/);
+  assert.ok(receipts()[0]!.text.includes('/task ' + accepted.request.execution));
+  assert.equal(h.interactions.transport.state.confirmedAnswer(h.actor('查一下', { parentId: 'delivered-' + receipts()[0]!.id })), undefined);
+  const query = h.actor('/task ' + accepted.request.execution);
+  assert.equal(h.interactions.receive(query).status, 'task-view');
+  await drain(h);
+  assert.ok(h.sent.some(row => row.options?.replyTo === query.id && row.options.taskView?.execution === accepted.request.execution));
+  assert.equal(h.admission.store.requests().length, 1);
+  await completeRequest(h, accepted.request.id, 115);
+  await h.restart(true);
+  assert.equal(h.interactions.receive(original).status, 'duplicate');
+  await drain(h);
+  assert.equal(receipts().length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === original.id && row.text === 'Done').length, 1);
+});
+
+test('topic headings retain their wording and ignore colons in time and file references', async t => {
+  const h = setup(t);
+  const subjects = [
+    { input: '检查 10:30 的退款批次。请整理异常', title: '10 30 的退款批次' },
+    { input: '请比较 src/config.ts:120 和 src/config.ts:145', title: '请比较 src/config.ts 120 和 src/config.ts 145' },
+    { input: '检查 10：30 的出库批次', title: '10 30 的出库批次' },
+    { input: '请比较 src/layout.ts：20 和 src/layout.ts：45', title: '请比较 src/layout.ts 20 和 src/layout.ts 45' },
+    { input: 'Release checks: verify the candidate commit', title: 'Release checks' },
+    { input: '10:30 批次复核：请整理所有异常。', title: '10 30 批次复核' },
+    { input: 'src/layout.ts：20 核对: verify the heading', title: 'src/layout.ts 20 核对' },
+    { input: '检查：请核对今晚的出库记录。', title: '请核对今晚的出库记录' },
+    { input: '研究: 请核对本地报告。', title: '请核对本地报告' },
+    { input: 'Status https://example.com: verify alerts', title: 'Status 链接' },
+    { input: '状态 https://example.com：核对通知', title: '状态 链接' },
+  ];
+  for (const { input, title } of subjects) {
+    const original = h.actor('换个话题。' + input);
+    const accepted = h.interactions.receive(original);
+    assert.ok('request' in accepted);
+    assert.equal(accepted.request.input, input);
+    await drain(h);
+    assert.ok(h.sent.some(row => row.options?.replyTo === original.id && row.text.includes('**新事项** · ' + title + '\n')), input);
+  }
+});
+
+test('generic lead-ins keep separate matter subjects routable without a duplicate-title prompt', t => {
+  const h = setup(t);
+  for (const { firstSubject, secondSubject, followupText } of [
+    { firstSubject: '退款批次', secondSubject: '出库记录', followupText: '检查出库记录' },
+    { firstSubject: '检查报告', secondSubject: '研究报告', followupText: '研究报告：请更新' },
+  ]) {
+    const firstMessage = h.actor('换个话题。请检查：' + firstSubject);
+    const first = h.interactions.receive(firstMessage);
+    const second = h.interactions.receive(h.actor('换个话题。请检查：' + secondSubject));
+    assert.ok('request' in first && 'request' in second);
+    assert.notEqual(first.request.conversation, second.request.conversation);
+    const scope = { owner: ownerKey(firstMessage), project: h.admission.project };
+    assert.equal(h.admission.store.matters.named(scope, firstSubject)?.id, first.request.conversation);
+    assert.equal(h.admission.store.matters.named(scope, secondSubject)?.id, second.request.conversation);
+    const followup = h.interactions.receive(h.actor(followupText));
+    assert.ok('request' in followup, followupText + ' should match one subject');
+    assert.equal(followup.request.conversation, second.request.conversation, followupText);
+  }
 });
 
 test('an explicit new topic admits its first request once and preserves the older quote and PR binding', async t => {
@@ -1871,7 +1948,7 @@ test('an explicit new topic admits its first request once and preserves the olde
   }
   assert.equal(h.admission.store.matters.focus(scope), result.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === fresh.id && row.text.startsWith('已新建 · 小程序登录页')).length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === fresh.id && row.text.includes('**新事项** · 小程序登录页')).length, 1);
   const sameTitle = h.interactions.receive(h.actor(fresh.text));
   assert.ok('request' in sameTitle);
   assert.notEqual(sameTitle.request.conversation, result.request.conversation);
@@ -1974,8 +2051,8 @@ test('a direct read of one known-address PR only opens and binds the first reque
   assert.equal(h.admission.store.matters.bound(scope, 'org/solura-app/pull/43'), mergeStatus.request.conversation);
   assert.notEqual(mergeStatus.request.conversation, current);
   await drain(h);
-  assert.ok(h.sent.some(row => row.options?.replyTo === start.id && row.text === '已新建 · solura-app PR #42'));
-  assert.ok(h.sent.some(row => row.options?.replyTo === same.id && row.text === '已续接 · solura-app PR #42'));
+  assert.ok(h.sent.some(row => row.options?.replyTo === start.id && row.text.includes('**新事项** · solura-app PR #42')));
+  assert.ok(h.sent.some(row => row.options?.replyTo === same.id && row.text.includes('**续接事项** · solura-app PR #42')));
 });
 
 test('an additive subject offers the current topic or a fresh start with the same held input', async t => {
@@ -2008,7 +2085,7 @@ test('an additive subject offers the current topic or a fresh start with the sam
   assert.equal(h.interactions.receive(message).status, 'duplicate');
   assert.equal(h.admission.store.requests().length, 1);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === message.id && row.text.startsWith('已新建 ·')).length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === message.id && row.text.includes('**新事项** ·')).length, 1);
   const other = h.actor('搜索页也看看');
   assert.equal(h.interactions.receive(other).status, 'matter-choice');
   await drain(h);
@@ -2071,7 +2148,9 @@ test('semantic routing holds the message, continues a matching request and opens
   await drain(h);
   assert.equal(classified.length, 2);
   assert.equal(h.admission.store.requests().length, 3);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('已新建')).length, 1);
+  const receipts = h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('### 已接单'));
+  assert.equal(receipts.length, 1);
+  assert.match(receipts[0]!.text, /\*\*新事项\*\*/u);
 });
 
 test('an inconclusive semantic decision is held until an authenticated Feishu selection', async t => {
@@ -2299,12 +2378,12 @@ test('the first vague follow-up after a switch waits for the prior or current ma
   assert.ok('request' in keepGoing);
   assert.equal(keepGoing.request.conversation, a.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === vague.id && row.text === '已收到 · 退款调查').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === vague.id && row.text.includes('**事项** · 退款调查')).length, 1);
   assert.equal(h.interactions.matterAction({ ...click, id: defaultCard.id, event: randomUUID(),
     message: 'delivered-' + defaultMessage.id, choice: 'default' }), 'accepted');
   assert.equal(h.admission.store.requestForMessage(backToDefault)?.conversation, original.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === backToDefault.id && row.text === '已收到 · 默认对话').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === backToDefault.id && row.text.includes('**事项** · 默认对话')).length, 1);
   assert.equal(h.codex.calls.length, 0);
 });
 
@@ -2685,7 +2764,7 @@ test('an ordinary answer becomes a reply anchor only when its Feishu delivery is
     assert.equal(failedReaction, true);
     const notices = h.sent.filter(row => row.options?.replyTo === fresh.id);
     assert.equal(notices.length, 1);
-    assert.match(notices[0]!.text, /已续接 · 退款调查/);
+    assert.match(notices[0]!.text, /续接事项\*\* · 退款调查/);
   } finally { transport.close(); }
 });
 
@@ -4637,4 +4716,183 @@ test('a late owner denied at publication preserves the unknown execution and its
     assert.equal(h.codex.calls.length, 0);
     assert.throws(() => h.native.evidence(grant.permit.execution));
   } finally { other.close(); }
+});
+
+test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
+  const threadId = randomUUID(), submission = randomUUID();
+  let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
+  let delayAck: Promise<void> | undefined, closedClients = 0;
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
+    registry: personalSessions({
+      login: { threadId, directory },
+      stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
+    }),
+    assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
+    connect: () => ({
+      async start() {}, async close() { closedClients++; },
+      async request<T>(method: string, input: unknown): Promise<T> {
+        const params = input as Record<string, unknown>;
+        calls.push({ method, params });
+        assert.equal(params.threadId, threadId);
+        if (method === 'thread/read') {
+          assert.equal(params.includeTurns, false);
+          if (loseLeaseDuringRead) ownsGateway = false;
+          return { thread: { id: threadId, cwd: mismatched ? tmpdir() : directory,
+            updatedAt: 1797504301, status: { type: 'notLoaded' }, preview: 'private transcript' } } as T;
+        }
+        if (method === 'thread/turns/list') {
+          assert.equal(params.itemsView, 'notLoaded');
+          return { data: [{ status: 'completed' }] } as T;
+        }
+        assert.equal(method, 'thread/queue/add');
+        await delayAck;
+        if (loseAck) throw Error('Native acknowledged after transport loss');
+        return { queuedSubmission: { id: submission, clientUserMessageId: params.clientUserMessageId } } as T;
+      },
+    }),
+  }));
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  const flushUntil = async (message: string, text: RegExp) => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await h.interactions.flush();
+      if (h.sent.some(row => row.options?.replyTo === message && text.test(row.text))) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Expected reply not delivered');
+  };
+
+  for (const wrong of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }, { unsupported: 'post' }]) {
+    assert.equal(h.interactions.receive(h.actor('/codex-session login', wrong)).status, 'rejected');
+  }
+  h.config.allowedTenant = 'another-configured-tenant';
+  assert.equal(h.interactions.receive(h.actor('/codex-queue login outside allowed tenant')).status, 'rejected');
+  h.config.allowedTenant = 'tenant';
+  assert.equal(calls.length, 0);
+
+  h.admission.store.maintenance.quiesce();
+  const paused = h.actor('/codex-queue login wait for maintenance');
+  h.interactions.receive(paused);
+  await flushUntil(paused.id, /维护，未提交/u);
+  assert.equal(calls.length, 0);
+  h.admission.store.maintenance.resume();
+
+  const query = h.actor('/codex-session login');
+  h.interactions.receive(query);
+  await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束/u);
+  assert.ok(h.sent.every(row => !row.text.includes('private transcript') && !row.text.includes(threadId)));
+
+  const stale = h.actor('/codex-session stale');
+  h.interactions.receive(stale);
+  await flushUntil(stale.id, /无法核对/u);
+
+  const unknownAlias = h.actor('/codex-session unknown');
+  h.interactions.receive(unknownAlias);
+  await flushUntil(unknownAlias.id, /发送 \/codex-sessions/u);
+  assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
+
+  mismatched = true;
+  const wrongDirectory = h.actor('/codex-queue login this must not be sent');
+  h.interactions.receive(wrongDirectory);
+  await flushUntil(wrongDirectory.id, /没有提交指令/u);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  mismatched = false;
+  loseLeaseDuringRead = true;
+  const fenced = h.actor('/codex-queue login should not outlive the lease');
+  h.interactions.receive(fenced);
+  await until(() => !ownsGateway);
+  await drain(h);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === fenced.id));
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  ownsGateway = true;
+  loseLeaseDuringRead = false;
+
+  const first = h.actor('/codex-queue login 跑回归\n  保留缩进');
+  h.interactions.receive(first);
+  h.interactions.receive(first);
+  await flushUntil(first.id, /Codex 已确认入队/u);
+  assert.deepEqual(calls.find(call => call.method === 'thread/queue/add')?.params.input,
+    [{ type: 'text', text: '跑回归\n  保留缩进', text_elements: [] }]);
+  assert.ok(h.sent.some(row => row.text.includes(submission)));
+
+  loseAck = true;
+  const second = h.actor('/codex-queue login run a different check');
+  h.interactions.receive(second);
+  await flushUntil(second.id, /入队结果尚未确认/u);
+  // Persist exactly the state left if the gateway crashes before recording the native acknowledgement.
+  const interrupted = h.actor('/codex-queue login interrupted before writing the final notice');
+  assert.ok(h.interactions.transport.state.reservePersonalQueue(interrupted, 'login'));
+  ownsGateway = false;
+  await drain(h);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 1);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === interrupted.id && row.text.includes('入队结果尚未确认')));
+  ownsGateway = true;
+  await h.restart();
+  await flushUntil(interrupted.id, /入队结果尚未确认/u);
+  h.interactions.receive(first);
+  h.interactions.receive(second);
+  h.interactions.receive(interrupted);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 2);
+
+  loseAck = false;
+  let releaseNative!: () => void;
+  delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+  const recovered = h.actor('/codex-queue login run another check');
+  const state = h.interactions.transport.state;
+  const finish = state.finishPersonalQueue.bind(state);
+  let failedWrites = 0;
+  state.finishPersonalQueue = (...args) => {
+    if (++failedWrites <= 2) throw Error('temporary database write failure');
+    finish(...args);
+  };
+  h.interactions.receive(recovered);
+  await flushUntil(recovered.id, /等待 Codex 确认/u);
+  assert.equal(failedWrites, 0);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === recovered.id && row.text.includes('入队结果尚未确认')));
+  releaseNative();
+  await flushUntil(recovered.id, /入队结果尚未确认/u);
+  h.interactions.receive(recovered);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 3);
+  state.finishPersonalQueue = finish;
+
+  let expectedDispatches = 3;
+  for (const nativeRejection of [false, true]) {
+    loseAck = nativeRejection;
+    delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+    const late = h.actor('/codex-queue login verify late native acknowledgement');
+    h.interactions.receive(late);
+    expectedDispatches++;
+    await until(() => calls.filter(call => call.method === 'thread/queue/add').length === expectedDispatches);
+    await flushUntil(late.id, /等待 Codex 确认/u);
+
+    const beforeClose = closedClients;
+    ownsGateway = false;
+    releaseNative();
+    await until(() => closedClients === beforeClose + 1);
+    await drain(h);
+    const pending = h.interactions.transport.state.personalQueuePending(late.tenant, late.user, late.chat);
+    assert.deepEqual(pending.map(row => row.id), [late.id], 'A late native result must leave the receipt for the new owner');
+    assert.equal(h.sent.filter(row => row.options?.replyTo === late.id).length, 1);
+
+    ownsGateway = true;
+    await h.restart();
+    await flushUntil(late.id, /入队结果尚未确认/u);
+    h.interactions.receive(late);
+    await drain(h);
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
+  }
+  assert.equal(h.admission.store.requests().length, 0);
+});
+
+test('personal session registration requires exact unique threads and a local directory', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'personal-session-registry-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const session = { threadId: randomUUID(), directory: root };
+  assert.equal(personalSessions({ login: session }).get('login')?.directory, root);
+  assert.throws(() => personalSessions({ a: session, b: session }));
+  assert.throws(() => personalSessions({ a: { ...session, directory: '~/somewhere' } }));
+  assert.throws(() => personalSessions({ a: { ...session, threadId: 'a title' } }));
 });

@@ -4,6 +4,10 @@ This MVP is implemented and covered by simulated behavior tests. Application set
 
 User-facing onboarding: [installation](installation.md), [configuration](configuration.md), [usage](usage.md), [tools and identities](integrations.md), and [troubleshooting](troubleshooting.md).
 
+## Owner-created local sessions
+
+The managed handoff gateway's optional `personalCodexSessions` registry binds an enrolled private owner and local alias to a native thread UUID and canonical directory. An isolated app-server client reads stored metadata and one turn header. Native queue submission uses the actual Feishu message as its durable transport identity and keeps uncertain writes from replaying. Native Codex owns queue consumption. This route makes no Autoloop request or execution grant.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.
@@ -42,6 +46,8 @@ Refund cards place the incident summary above the retained evidence. An authenti
 P1 transport synchronization uses a read-only join over admission and transport facts before loading request payloads. Missing projections, changed status, pending notices, unprojected execution evidence and outstanding reference cleanup remain candidates after a restart. Source publication prepares missing group references and direct owner-private attachments for unstarted submissions. These reads retain the existing reconciliation, delivery and authorization paths. See [local metrics](operation.md#metrics-after-live-setup) for aggregate observation of the same runtime.
 
 OwnerTasks supplies P1 `/tasks [page]` and exact `/task` detail using owner/resource-scoped admission records. A separate authenticated read-only progress operation reads Bridge's in-memory activity without pending-message cleanup or native/admission writes; terminal timing uses evidence-qualified read-only journals, with legacy gaps preserved. Transport-only snapshot cards retain opaque selectors and confirmed platform IDs. Ordered durable refresh patches and query/callback receipt transactions never admit work. Detail reply associations retain exact-task controls; native approval policy remains independent. See [task progress](task-progress.md) and its [bounded change](../openspec/changes/archive/2026-11-16-add-owner-task-progress/design.md) for authority, compatibility and acceptance limits.
+
+Owner-private matter receipts clearly identify acceptance and the admitted matter, point to the separate result under the original task, and include the exact read-only progress command when the actor is authorized. New automatic titles prefer a short explicit heading. The receipt uses the existing durable projection.
 
 The default view separates current counts/items and a short historical preview; explicit page numbers expose complete records. A narrow private rich-post query parser accepts only supported text queries, addressing actual copied-command delivery.
 

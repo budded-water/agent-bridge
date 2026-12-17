@@ -1,3 +1,4 @@
+import { taskReceipt } from './presentation.js';
 import { parseMatterPresentation, redactMatterPresentation, type MatterClick, type MatterPresentation } from './matter-card.js';
 import { readBrowserAccessBlocks, type BrowserAccessBlock } from './browser-access.js';
 import { parseReviewPresentation, type ReviewPresentation, type ReviewClick } from './review-card.js';
@@ -63,6 +64,10 @@ export class State {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS migration_reconciliations (task TEXT PRIMARY KEY, reference TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS seen (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE IF NOT EXISTS pending_personal_queue (
+          tenant TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL,
+          PRIMARY KEY (tenant,id)
+        );
         CREATE TABLE IF NOT EXISTS sessions (
           id TEXT PRIMARY KEY, owner TEXT, tenant TEXT, user TEXT, chat TEXT,
           project TEXT, directory TEXT, thread TEXT
@@ -169,6 +174,7 @@ export class State {
       outbox: count('SELECT COUNT(*) AS n FROM outbox WHERE NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=outbox.id)') + this.cardChanges(Date.now()).length + this.visualReviews.outstanding(),
       reactions: count('SELECT COUNT(*) AS n FROM feedback'),
       clarifications: count('SELECT COUNT(*) AS n FROM routing WHERE pending IS NOT NULL'),
+      personalQueue: count('SELECT COUNT(*) AS n FROM pending_personal_queue'),
     };
   }
 
@@ -190,7 +196,7 @@ export class State {
   }
 
   projectAssignedTask(request: RequestRecord, project: string, directory: string, status: string,
-    receipt?: { matter: string; followup: boolean; routing: 'opened' | 'continued' | 'accepted' }): void {
+    receipt?: { matter: string; followup: boolean; routing: 'opened' | 'continued' | 'accepted'; showProgress: boolean }): void {
     this.transaction(() => {
       this.db.prepare('INSERT OR IGNORE INTO sessions(id,owner,tenant,user,chat,project,directory) VALUES (?,?,?,?,?,?,?)')
         .run(request.conversation, ownerKey(request.message), request.message.tenant, request.message.user, request.message.chat, project, directory);
@@ -206,8 +212,8 @@ export class State {
           this.db.prepare('INSERT INTO feedback(task,message,fallback) VALUES (?,?,?)')
             .run(request.execution, this.replyTarget(request.execution)!, receipt ? 1 : 0);
           if (receipt && !receipt.followup) {
-            const label = { opened: '已新建', continued: '已续接', accepted: '已收到' }[receipt.routing];
-            this.send(request.message.chat, label + ' · ' + receipt.matter, { replyTo: request.message.id });
+            this.send(request.message.chat, taskReceipt(receipt.routing, this.redact(receipt.matter),
+              receipt.showProgress ? request.execution : undefined), { replyTo: request.message.id });
           }
         }
       }
@@ -438,6 +444,28 @@ export class State {
   }
   seen(message: Pick<IncomingMessage, 'tenant' | 'id'>): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM seen WHERE tenant=? AND id=?').get(message.tenant, message.id));
+  }
+
+  reservePersonalQueue(message: IncomingMessage, alias: string): boolean {
+    return this.transaction(() => {
+      if (!this.remember(message)) return false;
+      this.db.prepare('INSERT INTO pending_personal_queue VALUES (?,?,?,?,?)').run(message.tenant, message.id, message.user, message.chat, alias);
+      this.send(message.chat, `Codex 会话 · ${alias}\nZhe 已收到排队请求，等待 Codex 确认。`, { replyTo: message.id });
+      return true;
+    });
+  }
+
+  personalQueuePending(tenant: string, user: string, chat: string): { id: string; alias: string }[] {
+    return this.db.prepare('SELECT id, alias FROM pending_personal_queue WHERE tenant=? AND user=? AND chat=? ORDER BY rowid')
+      .all(tenant, user, chat) as { id: string; alias: string }[];
+  }
+
+  finishPersonalQueue(message: Pick<IncomingMessage, 'tenant' | 'id' | 'user' | 'chat'>, text: string): void {
+    this.transaction(() => {
+      const removed = this.db.prepare('DELETE FROM pending_personal_queue WHERE tenant=? AND id=? AND user=? AND chat=?')
+        .run(message.tenant, message.id, message.user, message.chat);
+      if (removed.changes) this.send(message.chat, text, { replyTo: message.id });
+    });
   }
 
   selected(message: IncomingMessage): Session | undefined {

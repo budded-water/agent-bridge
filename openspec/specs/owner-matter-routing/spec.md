@@ -31,6 +31,8 @@ The managed gateway SHALL allow the enrolled private owner to create and select 
 
 - **WHEN** an ordinary request is accepted in a chat with named matters
 - **THEN** the gateway SHALL include the actual admitted matter or default conversation in a single receipt, independent of the current selection
+- **AND** the receipt SHALL identify acceptance and indicate where the separate result will appear
+- **AND** if the actor is authorized to view task progress, the receipt SHALL include the command for that exact execution
 
 ### Requirement: Ambiguous tasks require explicit selection
 
@@ -117,6 +119,7 @@ canonical project admission and execution rules.
 - **WHEN** the enrolled owner sends a recognized new-topic phrase with a nonempty ordinary request
 - **THEN** the gateway SHALL admit the remaining text into a new conversation and select that matter
 - **AND** an older quoted conversation or registered PR binding SHALL retain its identity and SHALL NOT supply its history to the new conversation
+- **AND** when a request starts with a recognized generic lead-in followed by a heading separator and a subject, the generated matter title SHALL use the subject
 
 #### Scenario: A direct request names an unbound PR
 
