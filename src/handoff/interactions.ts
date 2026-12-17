@@ -57,7 +57,7 @@ export class PilotInteractions {
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
     private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
     deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions) {
-    this.transport = new HandoffTransport(admission, native, sender, reactions, secrets);
+    this.transport = new HandoffTransport(admission, config, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
     if (deferredFollowups) this.followups = new OwnerFollowups(admission, config, native, this.transport.state);

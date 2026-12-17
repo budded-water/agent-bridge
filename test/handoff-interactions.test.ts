@@ -1784,7 +1784,7 @@ test('switching matters starts separate native threads and quoting the older tas
   await drain(h);
   const answerA = h.sent.find(row => row.options?.replyTo === initial.id && row.text === 'Done')!;
   assert.ok(answerA);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === initial.id && row.text === '已收到 · 退款调查').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === initial.id && row.text.includes('**事项** · 退款调查')).length, 1);
 
   h.interactions.receive(h.actor('/matter-new Solura 发版'));
   const b = h.interactions.receive(h.actor('检查待发布版本'));
@@ -1811,8 +1811,9 @@ test('switching matters starts separate native threads and quoting the older tas
   assert.equal((await completeRequest(h, answerFollowup.id, 104)).threadId, threadA);
   assert.equal(h.interactions.receive(answerQuote).status, 'ignored');
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === answerQuote.id && row.text === '已续接 · 退款调查｜本轮已排队').length, 1);
-  const receipt = h.sent.find(row => row.options?.replyTo === initial.id && row.text === '已收到 · 退款调查')!;
+  assert.equal(h.sent.filter(row => row.options?.replyTo === answerQuote.id && row.text.includes('**续接事项** · 退款调查')).length, 1);
+  const receipt = h.sent.find(row => row.options?.replyTo === initial.id && row.text.includes('**事项** · 退款调查'))!;
+  assert.doesNotMatch(receipt.text, /\/task /, 'the task owner lacks the maintenance role in this fixture');
   assert.equal(h.interactions.transport.state.confirmedAnswer(h.actor('再看看', { parentId: 'delivered-' + receipt.id })), undefined);
   const plain = h.actor('继续刚才的处理');
   assert.equal(h.interactions.receive(plain).status, 'matter-choice');
@@ -1828,6 +1829,80 @@ test('switching matters starts separate native threads and quoting the older tas
   assert.ok('request' in next);
   assert.equal(next.request.conversation, b.request.conversation);
   assert.equal(h.codex.calls.filter(call => call.method === 'thread/start').length, 2);
+});
+
+test('a long titled request gets one complete receipt with progress and a separate final reply', async t => {
+  const h = setup(t);
+  h.config.approvalUsers = ['ou_owner'];
+  h.config.approvalChat = 'chat';
+  const instruction = 'Example Admin 侧栏顺序：请在 example/example-admin 把记录查询菜单移到成员管理之后。请给出验收结果。';
+  const original = h.actor('换个话题。' + instruction);
+  const accepted = h.interactions.receive(original);
+  assert.ok('request' in accepted);
+  assert.equal(accepted.request.input, instruction);
+  await drain(h);
+  const receipts = () => h.sent.filter(row => row.options?.replyTo === original.id && row.text.startsWith('### 已接单'));
+  assert.equal(receipts().length, 1);
+  assert.match(receipts()[0]!.text, /\*\*新事项\*\* · Example Admin 侧栏顺序\n/);
+  assert.match(receipts()[0]!.text, /执行结果会另发在同一条任务消息的回复里/);
+  assert.ok(receipts()[0]!.text.includes('/task ' + accepted.request.execution));
+  assert.equal(h.interactions.transport.state.confirmedAnswer(h.actor('查一下', { parentId: 'delivered-' + receipts()[0]!.id })), undefined);
+  const query = h.actor('/task ' + accepted.request.execution);
+  assert.equal(h.interactions.receive(query).status, 'task-view');
+  await drain(h);
+  assert.ok(h.sent.some(row => row.options?.replyTo === query.id && row.options.taskView?.execution === accepted.request.execution));
+  assert.equal(h.admission.store.requests().length, 1);
+  await completeRequest(h, accepted.request.id, 115);
+  await h.restart(true);
+  assert.equal(h.interactions.receive(original).status, 'duplicate');
+  await drain(h);
+  assert.equal(receipts().length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === original.id && row.text === 'Done').length, 1);
+});
+
+test('topic headings retain their wording and ignore colons in time and file references', async t => {
+  const h = setup(t);
+  const subjects = [
+    { input: '检查 10:30 的退款批次。请整理异常', title: '10 30 的退款批次' },
+    { input: '请比较 src/config.ts:120 和 src/config.ts:145', title: '请比较 src/config.ts 120 和 src/config.ts 145' },
+    { input: '检查 10：30 的出库批次', title: '10 30 的出库批次' },
+    { input: '请比较 src/layout.ts：20 和 src/layout.ts：45', title: '请比较 src/layout.ts 20 和 src/layout.ts 45' },
+    { input: 'Release checks: verify the candidate commit', title: 'Release checks' },
+    { input: '10:30 批次复核：请整理所有异常。', title: '10 30 批次复核' },
+    { input: 'src/layout.ts：20 核对: verify the heading', title: 'src/layout.ts 20 核对' },
+    { input: '检查：请核对今晚的出库记录。', title: '请核对今晚的出库记录' },
+    { input: '研究: 请核对本地报告。', title: '请核对本地报告' },
+    { input: 'Status https://example.com: verify alerts', title: 'Status 链接' },
+    { input: '状态 https://example.com：核对通知', title: '状态 链接' },
+  ];
+  for (const { input, title } of subjects) {
+    const original = h.actor('换个话题。' + input);
+    const accepted = h.interactions.receive(original);
+    assert.ok('request' in accepted);
+    assert.equal(accepted.request.input, input);
+    await drain(h);
+    assert.ok(h.sent.some(row => row.options?.replyTo === original.id && row.text.includes('**新事项** · ' + title + '\n')), input);
+  }
+});
+
+test('generic lead-ins keep separate matter subjects routable without a duplicate-title prompt', t => {
+  const h = setup(t);
+  for (const { firstSubject, secondSubject, followupText } of [
+    { firstSubject: '退款批次', secondSubject: '出库记录', followupText: '检查出库记录' },
+    { firstSubject: '检查报告', secondSubject: '研究报告', followupText: '研究报告：请更新' },
+  ]) {
+    const firstMessage = h.actor('换个话题。请检查：' + firstSubject);
+    const first = h.interactions.receive(firstMessage);
+    const second = h.interactions.receive(h.actor('换个话题。请检查：' + secondSubject));
+    assert.ok('request' in first && 'request' in second);
+    assert.notEqual(first.request.conversation, second.request.conversation);
+    const scope = { owner: ownerKey(firstMessage), project: h.admission.project };
+    assert.equal(h.admission.store.matters.named(scope, firstSubject)?.id, first.request.conversation);
+    assert.equal(h.admission.store.matters.named(scope, secondSubject)?.id, second.request.conversation);
+    const followup = h.interactions.receive(h.actor(followupText));
+    assert.ok('request' in followup, followupText + ' should match one subject');
+    assert.equal(followup.request.conversation, second.request.conversation, followupText);
+  }
 });
 
 test('an explicit new topic admits its first request once and preserves the older quote and PR binding', async t => {
@@ -1873,7 +1948,7 @@ test('an explicit new topic admits its first request once and preserves the olde
   }
   assert.equal(h.admission.store.matters.focus(scope), result.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === fresh.id && row.text.startsWith('已新建 · 小程序登录页')).length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === fresh.id && row.text.includes('**新事项** · 小程序登录页')).length, 1);
   const sameTitle = h.interactions.receive(h.actor(fresh.text));
   assert.ok('request' in sameTitle);
   assert.notEqual(sameTitle.request.conversation, result.request.conversation);
@@ -1976,8 +2051,8 @@ test('a direct read of one known-address PR only opens and binds the first reque
   assert.equal(h.admission.store.matters.bound(scope, 'org/solura-app/pull/43'), mergeStatus.request.conversation);
   assert.notEqual(mergeStatus.request.conversation, current);
   await drain(h);
-  assert.ok(h.sent.some(row => row.options?.replyTo === start.id && row.text === '已新建 · solura-app PR #42'));
-  assert.ok(h.sent.some(row => row.options?.replyTo === same.id && row.text === '已续接 · solura-app PR #42'));
+  assert.ok(h.sent.some(row => row.options?.replyTo === start.id && row.text.includes('**新事项** · solura-app PR #42')));
+  assert.ok(h.sent.some(row => row.options?.replyTo === same.id && row.text.includes('**续接事项** · solura-app PR #42')));
 });
 
 test('an additive subject offers the current topic or a fresh start with the same held input', async t => {
@@ -2010,7 +2085,7 @@ test('an additive subject offers the current topic or a fresh start with the sam
   assert.equal(h.interactions.receive(message).status, 'duplicate');
   assert.equal(h.admission.store.requests().length, 1);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === message.id && row.text.startsWith('已新建 ·')).length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === message.id && row.text.includes('**新事项** ·')).length, 1);
   const other = h.actor('搜索页也看看');
   assert.equal(h.interactions.receive(other).status, 'matter-choice');
   await drain(h);
@@ -2073,7 +2148,9 @@ test('semantic routing holds the message, continues a matching request and opens
   await drain(h);
   assert.equal(classified.length, 2);
   assert.equal(h.admission.store.requests().length, 3);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('已新建')).length, 1);
+  const receipts = h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('### 已接单'));
+  assert.equal(receipts.length, 1);
+  assert.match(receipts[0]!.text, /\*\*新事项\*\*/u);
 });
 
 test('an inconclusive semantic decision is held until an authenticated Feishu selection', async t => {
@@ -2301,12 +2378,12 @@ test('the first vague follow-up after a switch waits for the prior or current ma
   assert.ok('request' in keepGoing);
   assert.equal(keepGoing.request.conversation, a.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === vague.id && row.text === '已收到 · 退款调查').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === vague.id && row.text.includes('**事项** · 退款调查')).length, 1);
   assert.equal(h.interactions.matterAction({ ...click, id: defaultCard.id, event: randomUUID(),
     message: 'delivered-' + defaultMessage.id, choice: 'default' }), 'accepted');
   assert.equal(h.admission.store.requestForMessage(backToDefault)?.conversation, original.request.conversation);
   await drain(h);
-  assert.equal(h.sent.filter(row => row.options?.replyTo === backToDefault.id && row.text === '已收到 · 默认对话').length, 1);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === backToDefault.id && row.text.includes('**事项** · 默认对话')).length, 1);
   assert.equal(h.codex.calls.length, 0);
 });
 
@@ -2687,7 +2764,7 @@ test('an ordinary answer becomes a reply anchor only when its Feishu delivery is
     assert.equal(failedReaction, true);
     const notices = h.sent.filter(row => row.options?.replyTo === fresh.id);
     assert.equal(notices.length, 1);
-    assert.match(notices[0]!.text, /已续接 · 退款调查/);
+    assert.match(notices[0]!.text, /续接事项\*\* · 退款调查/);
   } finally { transport.close(); }
 });
 

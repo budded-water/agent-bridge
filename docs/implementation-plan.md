@@ -15,6 +15,7 @@ Owner-private Feishu quoted-task replies are deployed on the managed M6 gateway 
 ## Owner-created Codex sessions
 
 The [scoped change](../openspec/changes/attach-owner-codex-sessions/tasks.md) adds an opt-in managed-gateway route for exact local session registration, progress and Codex-native queue submission. A pinned-binary loopback fixture confirms queue consumption by the original thread across two local app-server instances. Deployed desktop and Feishu acceptance are tracked separately.
+New owner-private matter receipts use an explicit acceptance header, point to the separate final reply and expose the exact progress command to authorized owners. Natural topic titles prefer a short explicit heading. See [receipt behavior](usage.md#收到表情后意味着什么).
 
 ## Owner-private screenshot and file input
 
