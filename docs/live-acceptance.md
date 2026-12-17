@@ -4,7 +4,7 @@
 
 The standalone review candidate used the installed gateway's Feishu application identity to list three group memberships and request each group's history for 19:52–20:52 Asia/Shanghai. All three histories completed without API or coverage errors and returned no new messages in the window. Fixtures exercised positive text and error cases.
 
-In an existing signed-in Chrome support tab, Computer Use exposed two engineer messages in one visible transcript. The operator's Codex session mapped those observations to the CLI input and verified both message references and timestamps in the visible-only report. A later capture attempt returned a native window error. Repeatable browser capture and positive Feishu text in a live window remain open. The session did not send messages or start a background monitor.
+In an existing signed-in Chrome support tab, Computer Use exposed two engineer messages in one visible transcript. The operator's Codex session mapped those observations to the CLI input and verified both message references and timestamps in the visible-only report. A later capture attempt returned a native window error while Chrome could not expose the selected window. Rebinding Chrome and selecting the same support tab succeeded. The repeat capture programmatically extracted the same two replies, including their multiline text and timestamps. Positive Feishu text in a live window remains open. The session did not send messages or start a background monitor.
 
 ## 2026-12-11 M6 Auto Loop package upgrade
 

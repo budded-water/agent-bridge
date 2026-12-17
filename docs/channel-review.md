@@ -43,3 +43,29 @@ node --env-file=/path/to/existing/bridge.env --import tsx scripts/review-channel
 ```
 
 `target` 和观测地址必须对应同一完整 URL。取样时间须达到区间结束时间。浏览器报告只覆盖本次提交的可见消息，页面可能隐藏历史或在同一 URL 下更换会话。没有原生 ID 的行仅支持本次取样内定位。未知时间随行标记，不能作为窗口内的新消息使用。报告只保留页面的来源和路径，不输出 URL 查询参数和片段。浏览器工具由当前 Codex session 调用，命令本身消费它交付的观测，不自行导航。
+
+### 阿里云在线服务
+
+已在 macOS Chrome 的「售后在线」人工对话中验证。原生 Chrome 无障碍树能读取工程师、时间和多行正文。在阿里云客服标签页处于选中状态后，当前 Codex session 可通过 Computer Use 执行以下取样。它仅匹配此页面已验证的工程师回复。页面结构无法识别时，需要重新检查对话区。
+
+```js
+// Run in Computer Use with `chrome` bound to the existing Chrome app.
+const expected = 'https://smartservice.console.aliyun.com/service/robot-chat?entrance=100&product=vpc';
+const ax = await chrome.getAXState({ emit: false, disableDiffing: true });
+const capturedAt = new Date().toISOString();
+const url = ax.match(/^\s*\d+ HTML content 在线服务, URL: (\S+)$/m)?.[1];
+if (url !== expected && `https://${url}` !== expected) throw new Error('Expected the selected Aliyun support tab');
+
+const lines = ax.split('\n');
+const start = lines.findIndex(line => /^\s*\d+ heading 售后在线(?:, Value: \d+)?\s*$/.test(line));
+const end = lines.findIndex((line, index) => index > start &&
+  /^\s*\d+ text (?:售后工程师已暂时离开|云小智\s*$|我要投诉\s*$)/.test(line));
+if (start < 0 || end < 0) throw new Error('Review the current transcript boundary');
+
+const transcript = lines.slice(start + 1, end).join('\n');
+const replies = /^[\t ]*\d+ text (售后工程师) (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})[\t ]*\n[\t ]*\d+ text ([\s\S]*?)(?=\n[\t ]*\d+ [A-Za-z]|(?![\s\S]))/gm;
+const rows = Array.from(transcript.matchAll(replies), ([, author, day, time, text]) =>
+  ({ author, at: `${day}T${time}+08:00`, text: text.trim() }));
+if (!rows.length) throw new Error('No engineer replies recognized in this observation');
+nodeRepl.write({ url: expected, capturedAt, rows });
+```
