@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-17 M6 Auto Loop package upgrade
+
+The managed Hub and Worker moved from v1.12.3 to [v1.13.1](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.13.1) at signed commit `f40385a4cddb3b30f77237658ab4c4b0035c43bf`. The existing Feishu gateway continued running. The cutover quiesced and drained admission, captured the closed scheduler state and service definition, and verified the prior Hub fact prefix. The Hub reported the exact new commit, the Worker recorded a fresh heartbeat, and admission reopened.
+
+In an isolated SQLite snapshot with workers and channels disabled, the new Hub and then the prior Hub opened the same database. The retained fact prefix, integrity check and foreign-key check passed. The pinned candidate also passed scripted Hub routing, assigned-native lifecycle and deferred-follow-up verification. Live health and state checks covered the managed scheduler cutover. The private M6 inventory records the rollout, scheduler revision, backup rehearsal, and scripted verification in `autoloop-v1.13.1-rollout.json`.
+
 ## 2026-12-11 M6 owner-private deferred follow-up activation
 
 The coordinated M6 cutover activated Bridge revision `4e653c63376622f8e22105ba50c400fd9dd05651` for both the gateway and the Worker runner with Auto Loop v1.12.3. That Bridge revision includes the queue reconciliation change in [PR #77](https://github.com/budded-water/agent-bridge/pull/77). Admission was paused and drained before the old processes and control endpoint closed. The compatible pilot lease was acquired for a private closed backup. Revalidation matched all 1,381 payloads and checked integrity and foreign keys in 98 copied SQLite databases using the pinned Hub SQL function.
