@@ -4728,6 +4728,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
       login: { threadId, directory },
       stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
     }),
+    projects: personalCodexProjects({ ride: directory }),
     assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
     connect: () => ({
       async start() {}, async close() { closedClients++; },
@@ -4754,6 +4755,9 @@ test('owner Codex commands validate binding, report stored progress and queue on
   }));
   h.config.approvalUsers = ['ou_owner', 'ou_admin'];
   h.config.approvalChat = 'chat';
+  const confirmation = t.mock.method(h.admission, 'confirmOwnerPrivateChat', () => {
+    throw Error('Private chat enrollment cannot be saved');
+  });
   const flushUntil = async (message: string, text: RegExp) => {
     for (let attempt = 0; attempt < 50; attempt++) {
       await h.interactions.flush();
@@ -4790,6 +4794,9 @@ test('owner Codex commands validate binding, report stored progress and queue on
   const unknownAlias = h.actor('/codex-session unknown');
   h.interactions.receive(unknownAlias);
   await flushUntil(unknownAlias.id, /发送 \/codex-sessions/u);
+  const aliases = h.actor('/codex-sessions');
+  h.interactions.receive(aliases);
+  await flushUntil(aliases.id, /已登记的 Codex 会话 · login/u);
   assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
 
   mismatched = true;
@@ -4812,6 +4819,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
   h.interactions.receive(first);
   h.interactions.receive(first);
   await flushUntil(first.id, /Codex 已确认入队/u);
+  assert.equal(confirmation.mock.callCount(), 0, 'registered alias commands must not write discovery enrollment');
   assert.deepEqual(calls.find(call => call.method === 'thread/queue/add')?.params.input,
     [{ type: 'text', text: '跑回归\n  保留缩进', text_elements: [] }]);
   assert.ok(h.sent.some(row => row.text.includes(submission)));
@@ -4906,6 +4914,7 @@ test('owner Codex discovery limits title listing and direct progress to configur
           const params = input as Record<string, unknown>;
           calls.push({ method, params });
           if (method === 'thread/list') {
+            if (params.searchTerm === 'Σ') return { data: [{ ...row, id: first, name: 'ΟΣ' }] } as T;
             if (params.searchTerm === '找不到') {
               const index = params.cursor ? Number(String(params.cursor).split('-')[1]) : 0;
               return { data: [{ ...row, id: previewOnly, name: 'Unrelated title', preview: '找不到' }], nextCursor: 'limit-'+(index+1) } as T;
@@ -4961,6 +4970,7 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.match(await query('/codex-sessions ride 找不到'), /没有找到[\s\S]+仅检查了部分候选/u);
   assert.deepEqual(calls.slice(-3).map(call => call.params.cursor), [undefined, 'limit-1', 'limit-2']);
   assert.equal(calls.length, 11);
+  assert.match(await query('/codex-sessions ride Σ'), /ΟΣ/u);
   assert.equal(h.codex.calls.length, 0);
   assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });

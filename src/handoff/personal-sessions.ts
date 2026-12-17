@@ -121,7 +121,6 @@ export class OwnerCodexSessions {
   receive(message: IncomingMessage) {
     if (!this.allows(message) || message.unsupported || message.imageKeys?.length ||
         message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
-    if (this.projects.size && this.ownsGateway()) this.admission.confirmOwnerPrivateChat(message);
     this.work = this.work.then(() => this.handle(message)).catch(() => {
       console.error('Personal Codex request could not retain its reply');
     });
@@ -163,12 +162,12 @@ export class OwnerCodexSessions {
 
   private async list(client: Client, project: string, directory: string, title: string | undefined): Promise<string> {
     verifyDirectory(directory);
-    const term = title?.toLowerCase();
-    const pageSize = term ? searchPageSize : discoveryLimit;
+    const foldedTitle = title?.toLowerCase() ?? '';
+    const pageSize = title ? searchPageSize : discoveryLimit;
     const seen = new Set<string>();
     const rows: string[] = [];
     let cursor: string | undefined;
-    for (let page = 0; page < (term ? searchPageLimit : 1); page++) {
+    for (let page = 0; page < (title ? searchPageLimit : 1); page++) {
       if (!this.ownsGateway() || !this.admission.ownerPrivateChatConfirmed()) throw new Error('Codex discovery is unavailable');
       const params = { cwd: directory, searchTerm: title, cursor, archived: false, sortKey: 'updated_at', sortDirection: 'desc',
         limit: pageSize, sourceKinds: [...discoverySources], useStateDbOnly: true } satisfies ThreadListParams;
@@ -178,7 +177,8 @@ export class OwnerCodexSessions {
         const thread = record(raw);
         if (typeof thread.id !== 'string' || !uuid.test(thread.id) || thread.cwd !== directory || !discoveryThread(thread)) continue;
         // The native search also matches conversation previews, which are outside the title filter.
-        if (term && (typeof thread.name !== 'string' || !thread.name.toLowerCase().includes(term))) continue;
+        if (title && (typeof thread.name !== 'string' ||
+            (!thread.name.includes(title) && !thread.name.toLowerCase().includes(foldedTitle)))) continue;
         const id = thread.id.toLowerCase();
         if (seen.has(id)) continue;
         seen.add(id);
@@ -191,7 +191,7 @@ export class OwnerCodexSessions {
       cursor = next;
     }
     verifyDirectory(directory);
-    const limited = term && cursor && rows.length < discoveryLimit ? '本次仅检查了部分候选。可尝试更具体的标题。' : undefined;
+    const limited = title && cursor && rows.length < discoveryLimit ? '本次仅检查了部分候选。可尝试更具体的标题。' : undefined;
     return [
       rows.length ? `项目 ${project} 的近期 Codex 会话（北京时间）` : `项目 ${project} 中没有找到符合条件的会话。`,
       ...(rows.length ? [fencedPreview(rows.join('\n\n')), '复制完整 ID 后发送 /codex-session-id 完整ID 查看进度。'] : []),
@@ -217,16 +217,26 @@ export class OwnerCodexSessions {
   private async handle(message: IncomingMessage): Promise<void> {
     if (!this.ownsGateway() || this.state.hasSeen(message)) return;
     const command = message.text.trim();
-    const discoveryAllowed = () => this.projects.size > 0 && this.admission.ownerPrivateChatConfirmed();
-    const showDiscovery = discoveryAllowed();
     if (command === '/codex-sessions') {
       const aliases = Array.from(this.registry.keys()).sort().join('、');
-      const projects = showDiscovery ? Array.from(this.projects.keys()).sort().join('、') : undefined;
+      const projects = Array.from(this.projects.keys()).sort().join('、');
       this.once(message, [
         aliases ? `已登记的 Codex 会话 · ${aliases}\n${usage}` : '还没有为排队指令登记会话别名。',
         ...(projects ? [`可查询的 Codex 项目 · ${projects}\n${discoveryUsage}`] : []),
       ].join('\n\n'));
       return;
+    }
+    const discoveryAllowed = () => this.projects.size > 0 && this.admission.ownerPrivateChatConfirmed();
+    const discoveryCommand = this.projects.size > 0 && /^\/codex-(?:sessions|session-id)[ \t]/u.test(command);
+    let showDiscovery = false;
+    if (discoveryCommand) {
+      try {
+        this.admission.confirmOwnerPrivateChat(message);
+        showDiscovery = discoveryAllowed();
+      } catch {
+        this.once(message, '暂时无法确认这个飞书私聊，请稍后再查询。');
+        return;
+      }
     }
     const list = /^\/codex-sessions[ \t]+([a-z0-9][a-z0-9_-]{0,39})(?:[ \t]+([^\r\n]{1,120}))?$/u.exec(command);
     const project = showDiscovery && list ? this.projects.get(list[1]!) : undefined;
