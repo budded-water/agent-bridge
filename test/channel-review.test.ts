@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { reviewBrowser, reviewWindow } from '../src/channel-review.js';
-import { reviewFeishu } from '../src/feishu-channel-review.js';
+import { backfillFeishuGroup, reviewFeishu, type FeishuBackfill } from '../src/feishu-channel-review.js';
 import { followFeishu, followWindow } from '../src/follow-feishu.js';
 
 const from = '2026-01-01T12:00:00.100+08:00';
@@ -244,9 +244,65 @@ test('follow backfills delayed history behind 500 newer rows while continuing th
     sleep: async delay => { time += delay; },
   })) events.push(event);
   const observations = events.filter(event => event.event === 'observation');
-  assert.deepEqual(observations.map(event =>
-    event.conversations[0]?.messages.filter(row => row.ref === 'late').length), [0, 0, 1, 0]);
+  assert.equal(observations.filter(event => !('phase' in event)).length, 4);
+  const recovered = observations.filter(event => event.conversations[0]?.messages.some(row => row.ref === 'late'));
+  assert.equal(recovered.length, 1);
+  assert.ok(recovered[0] && 'phase' in recovered[0] && recovered[0].phase === 'backfill');
   assert.ok(observations.every(event => event.conversations[0]?.coverage === 'partial'));
   assert.equal(new Set(historical.map(call => call.end)).size, 1);
   assert.deepEqual(historical.map(call => call.token), [undefined, '50', '100', '150', '200', '250', '300', '350']);
+});
+
+test('a final fresh observation is emitted before backfill can consume the remaining watch time', async () => {
+  const now = Date.parse(from);
+  const until = now + 12_000;
+  let time = now;
+  const controller = new AbortController();
+  const rows = Array.from({ length: 501 }, (_, index) => message(`m${index}`, now));
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => page([{ chat_id: 'oc_first' }]) },
+    message: { list: async request => {
+      assert.ok(request);
+      const newest = request.params.sort_type === 'ByCreateTimeDesc';
+      if (!newest && time >= until - 3_000) {
+        time = until;
+        controller.abort();
+        throw new Error('backfill reached cutoff');
+      }
+      const offset = Number(request.params.page_token ?? 0);
+      const candidates = newest ? [...rows].reverse() : rows;
+      if (newest && time >= until - 3_000) candidates.unshift(message('fresh-at-end', now + 8_000));
+      return page(candidates.slice(offset, offset + 50), offset + 50 < candidates.length ? String(offset + 50) : undefined);
+    } },
+  }, 'all', { from: now, until }, controller.signal, {
+    now: () => time,
+    sleep: async delay => { time += delay; },
+  })) events.push(event);
+  const last = events.at(-2);
+  assert.ok(last?.event === 'observation');
+  assert.equal(last.to, new Date(until - 3_000).toISOString());
+  assert.deepEqual(last.conversations[0]?.messages.map(row => row.ref), ['fresh-at-end']);
+  assert.equal(events.at(-1)?.event, 'finished');
+});
+
+test('backfill retries one transport failure but drops an API-rejected cursor', async () => {
+  const signal = new AbortController().signal;
+  const state: FeishuBackfill = new Map([['oc_first', { window, cursor: 'stale' }]]);
+  const current = { conversation: 'oc_first', coverage: 'partial' as const, issues: ['feishu_page_limit'], messages: [] };
+  const requests: (string | undefined)[] = [];
+  const api = {
+    chat: { list: async () => page([]) },
+    message: { list: async (request?: { params: { page_token?: string } }) => {
+      requests.push(request?.params.page_token);
+      if (requests.length === 1) throw new Error('transient transport failure');
+      if (requests.length === 2) return { code: 230001 };
+      return page([message('recovered', window.from)]);
+    } },
+  };
+  await backfillFeishuGroup(api, current, window, state, signal);
+  await backfillFeishuGroup(api, current, window, state, signal);
+  const recovered = await backfillFeishuGroup(api, current, window, state, signal);
+  assert.deepEqual(requests, ['stale', 'stale', undefined]);
+  assert.deepEqual(recovered.messages.map(row => row.ref), ['recovered']);
 });

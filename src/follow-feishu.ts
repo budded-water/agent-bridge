@@ -1,6 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
-import { timestamp } from './channel-review.js';
-import { reviewFeishuGroups, selectFeishuGroups, type FeishuBackfill, type FeishuReviewClient } from './feishu-channel-review.js';
+import { timestamp, type ConversationReview } from './channel-review.js';
+import { backfillFeishuGroup, reviewFeishuGroups, selectFeishuGroups, type FeishuBackfill, type FeishuReviewClient } from './feishu-channel-review.js';
 
 const intervalMs = 15_000;
 const finalReadLeadMs = 3_000;
@@ -31,6 +31,14 @@ export async function* followFeishu(
 
   const delivered = new Map(groups.map(group => [group.id, new Set<string>()]));
   const backfill: FeishuBackfill = new Map();
+  function newRows(conversation: ConversationReview) {
+    const seen = delivered.get(conversation.conversation)!;
+    return { ...conversation, messages: conversation.messages.filter(message => {
+      if (seen.has(message.ref)) return false;
+      seen.add(message.ref);
+      return true;
+    }) };
+  }
   let lastObservationTo: string | undefined;
   for (let nextRead = from + 1; !signal.aborted && groups.length > 0;) {
     try {
@@ -45,19 +53,27 @@ export async function* followFeishu(
     if (signal.aborted || to >= until) break;
     // Replay the elapsed window so delayed rows and transient failures can be picked up.
     // A hot group must keep exposing new messages even if the elapsed window exceeds the page budget.
-    const conversations = await reviewFeishuGroups(api, groups, { from, to }, { signal, newestFirst: true, backfill });
+    const conversations = await reviewFeishuGroups(api, groups, { from, to }, { signal, newestFirst: true });
     if (signal.aborted || clock.now() >= until) break;
-
-    for (const conversation of conversations) {
-      const seen = delivered.get(conversation.conversation)!;
-      conversation.messages = conversation.messages.filter(message => {
-        if (seen.has(message.ref)) return false;
-        seen.add(message.ref);
-        return true;
-      });
-    }
     lastObservationTo = new Date(to).toISOString();
-    yield { event: 'observation', from: new Date(from).toISOString(), to: lastObservationTo, conversations } as const;
+    const bounds = { from: new Date(from).toISOString(), to: lastObservationTo };
+    yield { event: 'observation', ...bounds, conversations: conversations.map(newRows) } as const;
+
+    // Emit the fresh read before spending any of the remaining budget on older pages.
+    for (const current of conversations) {
+      if (signal.aborted || clock.now() >= until) break;
+      if (!current.issues.includes('feishu_page_limit')) {
+        if (current.coverage === 'complete') backfill.delete(current.conversation);
+        continue;
+      }
+      const older = await backfillFeishuGroup(api, current, { from, to }, backfill, signal);
+      if (signal.aborted || clock.now() >= until) break;
+      const supplement = newRows(older);
+      if (supplement.messages.length || supplement.issues.some(issue => issue !== 'feishu_page_limit')) {
+        yield { event: 'observation', ...bounds, phase: 'backfill', conversations: [supplement] } as const;
+      }
+    }
+
     if (to >= finalRead) break;
     nextRead = Math.min(to + intervalMs, finalRead);
   }

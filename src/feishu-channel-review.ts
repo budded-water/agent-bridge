@@ -83,24 +83,24 @@ async function listGroups(api: Inventory, signal?: AbortSignal) {
   return { groups: [...groups.values()], issue: issue ?? (malformedGroup ? 'feishu_invalid_row' : undefined) };
 }
 
-export type FeishuBackfill = Map<string, { window: ReviewWindow; cursor?: string }>;
-type HistoryOptions = { signal?: AbortSignal; newestFirst?: boolean; backfill?: FeishuBackfill };
+export type FeishuBackfill = Map<string, { window: ReviewWindow; cursor?: string; retried?: boolean }>;
+type HistoryOptions = PageOptions & { newestFirst?: boolean };
 
-async function readGroup(api: History, group: Group, window: ReviewWindow, options: HistoryOptions): Promise<ConversationReview> {
+async function readGroup(api: History, group: Group, window: ReviewWindow, options: HistoryOptions) {
   const messages = new Map<string, ReviewMessage & { at: string }>();
   const issues = new Set<string>();
-  const read = (range: ReviewWindow, newestFirst: boolean, paging: PageOptions) => readPages<MessageRow>(
+  const { pages, issue, next } = await readPages<MessageRow>(
     page_token => api.list({ params: {
       container_id_type: 'chat', container_id: group.id, page_size: 50, page_token,
-      sort_type: newestFirst ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', with_sender_name: true,
-      start_time: String(Math.floor(range.from / 1000)),
-      end_time: String(Math.ceil(range.to / 1000)),
+      sort_type: options.newestFirst ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', with_sender_name: true,
+      start_time: String(Math.floor(window.from / 1000)),
+      end_time: String(Math.ceil(window.to / 1000)),
     } }),
     row => {
       if (row.chat_id !== group.id) { issues.add('feishu_conversation_mismatch'); return; }
       const at = typeof row.create_time === 'string' && /^\d+$/.test(row.create_time) ? Number(row.create_time) : NaN;
       if (!Number.isSafeInteger(at)) { issues.add('feishu_invalid_timestamp'); return; }
-      if (at < range.from || at >= range.to || row.deleted) return;
+      if (at < window.from || at >= window.to || row.deleted) return;
       if (typeof row.message_id !== 'string' || !row.message_id) { issues.add('feishu_missing_message_id'); return; }
       if (messages.has(row.message_id)) return;
       if (row.msg_type !== 'text') { issues.add('feishu_non_text_omitted'); return; }
@@ -109,26 +109,14 @@ async function readGroup(api: History, group: Group, window: ReviewWindow, optio
       if (typeof text !== 'string' || !text.trim()) { issues.add('feishu_unreadable_text'); return; }
       messages.set(row.message_id, { ref: row.message_id, at: new Date(at).toISOString(),
         author: typeof row.sender?.sender_name === 'string' ? row.sender.sender_name : undefined, text });
-    }, paging,
+    }, options,
   );
-  const { signal, newestFirst = false, backfill } = options;
-  const { pages, issue } = await read(window, newestFirst, { signal });
   if (issue) issues.add(issue);
-
-  if (backfill && issue === 'feishu_page_limit' && !signal?.aborted) {
-    // Keep the query window fixed while advancing the historical cursor across polls.
-    const prior = backfill.get(group.id) ?? { window };
-    const older = await read(prior.window, false, { signal, limit: 2, cursor: prior.cursor });
-    if (older.issue) issues.add(older.issue);
-    if (older.next) backfill.set(group.id, { window: prior.window, cursor: older.next });
-    else if (older.issue === 'feishu_request_failed' || older.issue?.startsWith('feishu_api_')) backfill.set(group.id, prior);
-    else backfill.delete(group.id);
-  } else if (issue === undefined || issue === 'feishu_invalid_row') {
-    backfill?.delete(group.id);
-  }
-
-  return { conversation: group.id, name: group.name, coverage: pages === 0 ? 'unavailable' : issues.size ? 'partial' : 'complete',
-    issues: [...issues], messages: [...messages.values()].sort((first, second) => first.at.localeCompare(second.at)) };
+  const review: ConversationReview = {
+    conversation: group.id, name: group.name, coverage: pages === 0 ? 'unavailable' : issues.size ? 'partial' : 'complete',
+    issues: [...issues], messages: [...messages.values()].sort((first, second) => first.at.localeCompare(second.at)),
+  };
+  return { review, next };
 }
 
 export async function selectFeishuGroups(api: FeishuReviewClient, target: string, signal?: AbortSignal) {
@@ -147,10 +135,25 @@ export async function reviewFeishuGroups(
   const conversations: ConversationReview[] = [];
   // Keep concurrent history reads bounded even when a bot is in many groups.
   for (let offset = 0; offset < groups.length && !options.signal?.aborted; offset += 4) {
-    conversations.push(...await Promise.all(groups.slice(offset, offset + 4)
-      .map(group => readGroup(api.message, group, window, options))));
+    const batch = await Promise.all(groups.slice(offset, offset + 4).map(group => readGroup(api.message, group, window, options)));
+    conversations.push(...batch.map(result => result.review));
   }
   return conversations;
+}
+
+export async function backfillFeishuGroup(
+  api: FeishuReviewClient, current: ConversationReview, window: ReviewWindow, state: FeishuBackfill, signal: AbortSignal,
+) {
+  const group = { id: current.conversation, name: current.name };
+  const previous = state.get(group.id) ?? { window };
+  const { review, next } = await readGroup(api.message, group, previous.window, { signal, limit: 2, cursor: previous.cursor });
+  if (next) state.set(group.id, { window: previous.window, cursor: next });
+  else if (review.issues.includes('feishu_request_failed') && !previous.retried) {
+    state.set(group.id, { ...previous, retried: true });
+  } else state.delete(group.id);
+
+  if (review.coverage === 'complete') review.coverage = 'partial';
+  return review;
 }
 
 export async function reviewFeishu(api: FeishuReviewClient, target: string, window: ReviewWindow) {
