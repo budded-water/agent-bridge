@@ -111,6 +111,21 @@ A profile can additionally register the explicit [bounded repair policy](bounded
 
 P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现有访问配置，无新增字段。仅任务本人同时具备审批权限、且处于已登记私聊时可用；管理员身份不允许替另一个任务主人恢复。详见 [检查后恢复](usage.md#p2检查后恢复p1-网关)。实际部署状态见 [验收记录](live-acceptance.md)。
 
+## 登记本机 Codex 手动会话
+
+在管理网关的私有 `HANDOFF_CONFIG` 文件里加入可选字段 `personalCodexSessions`，设置后由部署者重启 managed gateway。不填写或留空时功能关闭。普通 bridge 配置和团队/个人模板沿用原默认值。
+
+```json
+"personalCodexSessions": {
+  "login": {
+    "threadId": "00000000-0000-0000-0000-000000000000",
+    "directory": "/absolute/path/to/your/worktree"
+  }
+}
+```
+
+用原会话的准确 UUID 和已存在的工作目录替换占位值。Zhe 启动的 Codex 须使用和原会话可共享的本机会话存储。别名使用 1–40 个小写字母、数字、下划线或连字符，从字母或数字开始。项目目录以及会话 ID 会在每次访问时核对。只登记你愿意开放给本人维护私聊的会话，优先使用专用 worktree。
+
 ## 审批卡片
 
 卡片沿用 `approvalUsers`、`approvalChat`、租户 / allowlist 和原生超时，不增加配置开关。仅已知同一私聊且提交者为指定审批人时使用按钮；路由到其他审批聊天、群聊和超长动作使用整理后的完整命令预览。应用需额外订阅 `card.action.trigger` 回调，见 [飞书应用设置](feishu-setup.md#审批卡片回调)。两份示例配置无需新增权限或字段。

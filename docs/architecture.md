@@ -4,6 +4,10 @@ This MVP is implemented and covered by simulated behavior tests. Application set
 
 User-facing onboarding: [installation](installation.md), [configuration](configuration.md), [usage](usage.md), [tools and identities](integrations.md), and [troubleshooting](troubleshooting.md).
 
+## Owner-created local sessions
+
+The managed handoff gateway's optional `personalCodexSessions` registry binds an enrolled private owner and local alias to a native thread UUID and canonical directory. An isolated app-server client reads stored metadata and one turn header. Native queue submission uses the actual Feishu message as its durable transport identity and keeps uncertain writes from replaying. Native Codex owns queue consumption. This route makes no Autoloop request or execution grant.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.

@@ -46,6 +46,10 @@ export class State {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS migration_reconciliations (task TEXT PRIMARY KEY, reference TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS seen (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE IF NOT EXISTS pending_personal_queue (
+          tenant TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL,
+          PRIMARY KEY (tenant,id)
+        );
         CREATE TABLE IF NOT EXISTS sessions (
           id TEXT PRIMARY KEY, owner TEXT, tenant TEXT, user TEXT, chat TEXT,
           project TEXT, directory TEXT, thread TEXT
@@ -275,6 +279,28 @@ export class State {
   }
   seen(message: Pick<IncomingMessage, 'tenant' | 'id'>): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM seen WHERE tenant=? AND id=?').get(message.tenant, message.id));
+  }
+
+  reservePersonalQueue(message: IncomingMessage, alias: string): boolean {
+    return this.transaction(() => {
+      if (!this.remember(message)) return false;
+      this.db.prepare('INSERT INTO pending_personal_queue VALUES (?,?,?,?,?)').run(message.tenant, message.id, message.user, message.chat, alias);
+      this.send(message.chat, `Codex 会话 · ${alias}\nZhe 已收到排队请求，等待 Codex 确认。`, { replyTo: message.id });
+      return true;
+    });
+  }
+
+  personalQueuePending(tenant: string, user: string, chat: string): { id: string; alias: string }[] {
+    return this.db.prepare('SELECT id, alias FROM pending_personal_queue WHERE tenant=? AND user=? AND chat=? ORDER BY rowid')
+      .all(tenant, user, chat) as { id: string; alias: string }[];
+  }
+
+  finishPersonalQueue(message: Pick<IncomingMessage, 'tenant' | 'id' | 'user' | 'chat'>, text: string): void {
+    this.transaction(() => {
+      const removed = this.db.prepare('DELETE FROM pending_personal_queue WHERE tenant=? AND id=? AND user=? AND chat=?')
+        .run(message.tenant, message.id, message.user, message.chat);
+      if (removed.changes) this.send(message.chat, text, { replyTo: message.id });
+    });
   }
 
   selected(message: IncomingMessage): Session | undefined {

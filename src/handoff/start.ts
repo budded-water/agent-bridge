@@ -10,6 +10,7 @@ import { NativeExecutions } from './native.js';
 import { AutoloopSource, SourceOutbox } from './source.js';
 import { PilotInteractions } from './interactions.js';
 import { pilotMaintenance } from './maintenance.js';
+import { personalSessions } from './personal-sessions.js';
 import { verificationProfiles } from './verification-profile.js';
 
 export async function startPilot(config: Config, auth: { appId: string; appSecret: string }, configPath: string): Promise<void> {
@@ -22,6 +23,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   const hubUrl = value.hubUrl;
   const sourceKey = process.env.HANDOFF_SOURCE_KEY;
   const profiles = verificationProfiles(value.verificationProfiles);
+  const codexSessions = personalSessions(value.personalCodexSessions);
   let shutdown: (() => Promise<void>) | undefined;
   let compromised = false;
   const lease = await acquireRoot(config.stateDirectory, 'pilot', directory, () => { compromised = true; void shutdown?.(); });
@@ -57,7 +59,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       admission = new PilotAdmission(directory, record(value.scope) as unknown as PilotScope, config.projectRouting);
       native = new NativeExecutions(admission, config, undefined, profiles, { nativePermissions: nativePermissions(value.nativePermissions) });
       const source = new SourceOutbox(admission, new AutoloopSource(hubUrl, sourceKey));
-      interactions = new PilotInteractions(admission, config, source, native, feishu, feishu, [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles);
+      interactions = new PilotInteractions(admission, config, source, native, feishu, feishu, [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, { registry: codexSessions, assertOwnership: lease.assertHeld });
       admission.store.bindChannel('feishu', await feishu.botIdentity());
       await interactions.start();
     })();
