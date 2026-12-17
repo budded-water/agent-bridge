@@ -100,6 +100,11 @@ export class RepairStore {
       .run(JSON.stringify(observation), Date.now(), id, permit.execution).changes) throw new Error('Verification attempt already settled');
   }
 
+  closeUnstarted(execution: string, reason: string): void {
+    this.db.prepare(`UPDATE repair_goals SET status='incomplete',reason=? WHERE execution=? AND status IS NULL
+      AND NOT EXISTS(SELECT 1 FROM repair_attempts a WHERE a.execution=repair_goals.execution)`).run(reason, execution);
+  }
+
   finish(permit: Permit, status: RepairOutcome, reason: string): void {
     this.validate(permit);
     if (!this.db.prepare('UPDATE repair_goals SET status=?,reason=? WHERE execution=? AND status IS NULL').run(status, reason, permit.execution).changes) {

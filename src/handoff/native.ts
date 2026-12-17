@@ -1,5 +1,7 @@
+import { attachmentUnavailable, materializeAttachment } from './attachments.js';
 import { readBrowserAccessBlocks, parseBrowserAccessBlock, type BrowserAccessBlock } from '../browser-access.js';
 import { PermissionSession, PermissionState } from '../permission-state.js';
+import { isDeferredFollowupOwner } from './owner-access.js';
 import type { NativePermissions } from '../permissions.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
@@ -11,11 +13,12 @@ import { Bridge } from '../bridge.js';
 import { State } from '../state.js';
 import { ownerKey, record, type CodexPort, type IncomingMessage, type NativeControlTarget, type ControlDisposition, type NativeActivity } from '../types.js';
 import { PilotAdmission } from './gateway.js';
-import type { Permit, RequestRecord } from './store.js';
+import type { Permit, RequestRecord, VerificationRecord } from './store.js';
 import { openOwnerChannel, probeOwner, requestOwner } from './owner-channel.js';
 import { journalControl, journalProjection, readJournal } from './journal.js';
 import { ProcessObserver, parseProcessObservation, readProcessTable, processState, type ProcessObservation, type ProcessTable } from './processes.js';
-import { profileDigest, type VerificationProfiles } from './verification-profile.js';
+import { fingerprint, profileDigest, type VerificationProfiles } from './verification-profile.js';
+import { verificationApplicabilityState, verificationDeliveryReference } from './verification-evidence.js';
 import { runVerification } from './verification-runner.js';
 import { RepairOwner, type RepairReport } from './repair-owner.js';
 
@@ -66,7 +69,7 @@ export class NativeExecutions {
   readonly permissions?: PermissionState;
 
   constructor(private gateway: PilotAdmission, private config: Config, private createCodex?: () => ManagedCodex,
-    private profiles: VerificationProfiles = {}, private options: { outerDeadline?: number; nativePermissions?: NativePermissions; codexHome?: string } = {}) {
+    private profiles: VerificationProfiles = {}, private options: { outerDeadline?: number; nativePermissions?: NativePermissions; codexHome?: string; deferredFollowups?: boolean } = {}) {
     if ((config.allowedTenant && config.allowedTenant !== gateway.scope.tenant) ||
       (config.accessMode === 'allowlist' && !config.allowedUsers.includes(gateway.scope.operator)) ||
       config.projects[gateway.scope.pilot] !== gateway.directory) throw new Error('Native configuration does not admit the pilot');
@@ -137,7 +140,8 @@ export class NativeExecutions {
     if (this.gateway.store.verification(execution)?.phase === 'unknown' || this.gateway.store.repairs.get(execution)?.status === 'unknown') {
       this.gateway.uncertain(report.permit, 'verification_unconfirmed');
     } else if (report.outcome.status === 'completed' || report.outcome.status === 'interrupted') {
-      this.gateway.terminal(report.permit, { status: report.outcome.status, processSettled: true, reference });
+      this.gateway.terminal(report.permit, { status: report.outcome.status, processSettled: true, reference,
+        unsubmittedTurn: report.outcome.status === 'interrupted' && report.outcome.turn === null });
     } else this.gateway.uncertain(report.permit, 'completion_unconfirmed');
     return report;
   }
@@ -162,14 +166,16 @@ export class NativeExecutions {
     return recovered;
   }
 
-  async poll(): Promise<void> {
+  async poll(now = Date.now()): Promise<void> {
     for (const execution of this.gateway.store.unsettled()) {
       try { this.apply(execution.id); continue; } catch { /* A running owner has no sealed checkpoint yet. */ }
-      try {
-        lstatSync(join(this.folder(execution.id), ownerFile));
-      } catch (error) {
-        // A newly granted worker may not have published its owner yet. Strict boot recovery remains explicit.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      const ownerMissing = () => {
+        try { lstatSync(join(this.folder(execution.id), ownerFile)); return false; }
+        catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+      };
+      if (ownerMissing()) {
+        this.gateway.store.expireUnpublishedOwner(execution.id, now, ownerMissing);
+        continue;
       }
       try { await this.inspect(execution.id); }
       catch { this.recoverReferences(execution.id); this.gateway.store.ownerUnconfirmed(execution.id); }
@@ -189,7 +195,8 @@ export class NativeExecutions {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         this.gateway.store.startableRequest(permit);
         if (request.message.chatType === 'group' && !this.config.enableGroups) throw new Error('Native configuration does not admit the pilot chat');
-        if (request.message.chatType === 'group' && !this.gateway.store.reference(request.execution, request.message)?.context) throw new Error('Missing retained group references');
+        if ((request.message.chatType === 'group' || request.message.imageKeys?.length || request.message.attachment) &&
+          !this.gateway.store.reference(request.execution, request.message)?.context) throw new Error('Missing retained message references');
         const factory = () => this.createCodex?.() ?? new CodexClient(this.config.codexExecutable, [], 30_000, this.config.codexReasoningEffort);
         const retry = this.gateway.store.permissionRetry(request.execution);
         if (retry) {
@@ -206,11 +213,25 @@ export class NativeExecutions {
             source.outcome.turn !== browserRetry.turn || JSON.stringify(projection.accessBlocks) !== JSON.stringify(browserRetry.blocks)) throw Error('Browser source evidence differs');
         }
         const permissions = this.permissions && request.message.chatType === 'p2p' ? new PermissionSession(this.options.nativePermissions!, this.permissions, request.execution, retry?.review) : undefined;
+        const delivery = this.gateway.store.deliveryForContinuation(request.id);
+        const verification = delivery && this.gateway.store.verification(delivery.execution);
+        const checkStart = delivery && verification ? async () => {
+          if (verificationDeliveryReference(verification) !== delivery.reference ||
+            await verificationApplicabilityState(verification, this.profiles) !== 'unchanged' ||
+            !this.deliverySourceMatches(delivery.execution, verification, request)) {
+            return '交付证据已变化或无法核实，续接未启动。\n/delivery ' + delivery.execution;
+          }
+          try { this.gateway.store.startableRequest(permit); }
+          catch { return '续接的启动权限已失效，没有启动本轮模型任务。'; }
+        } : undefined;
         this.active = this.gateway.store.repairs.get(request.execution)
           ? new RepairOwner(this.gateway, this.config, request, permit, folder, binding(this.gateway, request), factory, this.profiles, this.options.outerDeadline, permissions)
-          : new NativeOwner(this.gateway, this.config, request, permit, folder, factory(), this.profiles, permissions);
+          : new NativeOwner(this.gateway, this.config, request, permit, folder, factory(), this.profiles, permissions, this.options.deferredFollowups === true);
         if (this.stopping) await this.active.stop();
-        try { await this.active.run(); }
+        try {
+          if (this.active instanceof NativeOwner) await this.active.run(checkStart);
+          else await this.active.run();
+        }
         catch (failure) {
           try { return this.apply(permit.execution); }
           catch { this.gateway.store.ownerUnconfirmed(permit.execution); throw failure; }
@@ -222,6 +243,15 @@ export class NativeExecutions {
       this.active = undefined;
       await release();
     }
+  }
+
+  private deliverySourceMatches(execution: string, verification: VerificationRecord, request: RequestRecord): boolean {
+    try {
+      const source = this.evidence(execution);
+      return source.version === 1 && source.verification === fingerprint(JSON.stringify(verification)) &&
+        source.outcome.status === 'completed' && source.outcome.thread === this.gateway.store.conversationThread(request.conversation) &&
+        this.gateway.store.execution(execution)?.evidence === 'native-checkpoint/' + source.checkpoint;
+    } catch { return false; }
   }
 
   async relay(execution: string, message: IncomingMessage, target: NativeControlTarget): Promise<ControlDisposition> {
@@ -418,7 +448,8 @@ class NativeOwner {
   private verificationAbort = new AbortController();
 
   constructor(private gateway: PilotAdmission, private config: Config, private request: RequestRecord,
-    private permit: Permit, private folder: string, private codex: ManagedCodex, private profiles: VerificationProfiles, private permissions?: PermissionSession) {
+    private permit: Permit, private folder: string, private codex: ManagedCodex, private profiles: VerificationProfiles, private permissions?: PermissionSession,
+    private deferredFollowups = false) {
     this.outcome = { task: null, thread: null, turn: null, status: 'interrupted', generation: '' };
   }
 
@@ -430,7 +461,7 @@ class NativeOwner {
         .map(row => ({ id: row.id, chat: row.chat, body: row.body.slice(0, 2000), truncated: row.body.length > 2000 })) ?? [] };
   }
 
-  async run(): Promise<void> {
+  async run(checkStart?: () => Promise<string | undefined>): Promise<void> {
     const channel = await openOwnerChannel(this.permit.token, this.permit.execution, async incoming => {
       if (incoming.op === 'diagnostic') return { execution: this.permit.execution, pid: process.pid };
       if (incoming.op === 'progress') return { execution: this.permit.execution, pid: process.pid, generation: this.codex.generation, activity: this.bridge?.progress() ?? null };
@@ -469,6 +500,13 @@ class NativeOwner {
     const marker: Owner = { version: 1, binding: binding(this.gateway, this.request), permit: this.permit, socket: channel.path, pid: process.pid };
     try {
       writeFileSync(join(this.folder, ownerFile), JSON.stringify(marker), { mode: 0o600, flag: 'wx' });
+      this.gateway.store.confirmOwnerPublication(this.permit);
+    } catch (error) {
+      await channel.close();
+      throw error;
+    }
+    try {
+      if (checkStart && await checkStart()) return;
       if (this.stopping) return;
       this.gateway.store.startableRequest(this.permit);
       await this.codex.start();
@@ -483,14 +521,25 @@ class NativeOwner {
       this.bridge = new Bridge(config, this.state, this.codex, {
         context: async (session, source) => {
           const saved = this.gateway.store.reference(this.permit.execution, { tenant: session.tenant, id: source.id });
-          if (!saved?.context) throw new Error('Missing retained group references');
-          return saved.context;
+          if (!saved?.context) throw new Error('Missing retained message references');
+          const { attachmentBytes, ...context } = saved.context;
+          if (source.hasAttachment && this.request.message.attachment && attachmentBytes !== undefined) {
+            try { context.file = materializeAttachment(this.gateway.stateDirectory, this.permit.execution, this.request.message.attachment, attachmentBytes); }
+            catch { context.note = attachmentUnavailable; }
+          }
+          return context;
         },
-      }, this.permissions);
+      }, this.permissions, {
+        prepare: checkStart,
+        dispatch: send => this.gateway.store.dispatchTurn(this.permit, send,
+          this.deferredFollowups && isDeferredFollowupOwner(this.gateway.scope, this.config, this.request.message)),
+      });
       this.state.transaction(() => {
         if (!this.state!.remember(this.request.message)) throw new Error('Assigned request already exists');
-        const { id, chatType, createTime, parentId } = this.request.message;
-        this.state!.enqueue(session.id, this.request.input, { id, chatType, createTime, parentId }, undefined, undefined, true);
+        const { id, chatType, createTime, parentId, imageKeys, attachment } = this.request.message;
+        this.state!.enqueue(session.id, this.request.input, {
+          id, chatType, createTime, parentId, imageCount: imageKeys?.length, ...(attachment ? { hasAttachment: true } : {}),
+        }, undefined, undefined, true);
       });
       const settled = new Promise<void>(resolve => {
         this.timer = setInterval(() => {

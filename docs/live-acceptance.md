@@ -1,5 +1,107 @@
 # Live acceptance evidence
 
+## 2026-12-11 M6 Auto Loop package upgrade
+
+The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.
+
+The restarted live Hub reported the exact release commit, and the live Worker registered a fresh heartbeat. The existing gateway process remained the consumer and admission reopened drained. The dependency candidate also passed the isolated pinned routing, native lifecycle and bounded repair exercises. These checks used scripted Codex and synthetic transport. The upgrade did not create a new Feishu roundtrip or enable deferred follow-ups. The private inventory has the rollout and backup receipt.
+
+## 2026-11-21 M6 owner-private attachments
+
+The managed gateway and Worker adopted [PR #69](https://github.com/budded-water/codex-feishu-bridge/pull/69) at merge commit `3cea881d332a75bb8a37610014e990adb5efe9da`, whose tree matched the reviewed candidate. The cutover verified a closed backup of six SQLite databases and the retained native execution evidence before reopening admission.
+
+In the enrolled Feishu desktop private chat, a synthetic PDF uploaded as a reply to the original task and a synthetic DOCX uploaded as a reply to its confirmed final answer were registered without execution. A separate instruction quoting each file produced a new turn in that same Codex thread. Each turn read the expected text from its own document, and Feishu delivered both answers. A rich post with an inline PNG and an explicit new-topic instruction opened a separate thread and returned the correct visual observations.
+
+The attachment payloads and task-scoped working copies were retired. Default focus was restored, and admission remained open and drained. The private deployment inventory holds the correlated records. The live exercise covered these three inputs in one enrolled desktop private chat. Reading other file formats depends on the authorized tools available to the task.
+
+## 2026-11-21 M6 screenshot review action
+
+The managed gateway and Worker adopted the reviewed artifact from [PR #64](https://github.com/budded-water/codex-feishu-bridge/pull/64) after local and exact-head checks and independent review. The coordinated deployment reopened admission with a verified closed backup and retained sealed task evidence.
+
+A new receipt in the enrolled Feishu desktop private chat reused two verified WeChat simulator screenshots from a completed task. The acceptance-only button recorded one decision and updated that exact Feishu message with both original image keys. The click added zero requests, Codex executions, or Hub assignments. A regular quote of that updated card resumed the original Codex thread in a new turn and included the reviewed state. Feishu delivered the resulting answer, and managed admission was open and drained. Private evidence records the correlation. Duplicate callbacks and both deferred quote destinations after restart were exercised in fixtures.
+
+The live receipt exercised visual acceptance only. The merge and developer-upload branch, including inspected recovery after an uncertain provider result, was exercised with local workflow fixtures. Actual project adapter enrollment and a selected business candidate remain open in the [review-action change](../openspec/changes/add-visual-review-actions/tasks.md).
+
+## 2026-11-21 M6 natural topic routing
+
+The managed gateway and Worker adopted [PR #65](https://github.com/budded-water/codex-feishu-bridge/pull/65) and its [prior-message correction in PR #66](https://github.com/budded-water/codex-feishu-bridge/pull/66). Both merged trees matched the reviewed sources. Local checks, exact-head CI and independent review passed. The coordinated cutovers retained conversation rows, sealed originals and native command rules, and the closed backup passed integrity checks for six databases.
+
+The enrolled owner-private Feishu desktop chat submitted a first request with 「换个话题」, replied to the confirmed old answer from another selected matter, and chose 「用这条消息开新话题」 for an ambiguous message. The held message had no admitted request before the click. Its saved original input received one execution in a distinct thread. A direct GitHub PR query opened and bound a separate thread. A later message naming the same PR used that thread after the selected matter changed.
+
+The original rollout reproduced an unnecessary matter choice when a prior-message question shared words with multiple titles. After the correction, the same unquoted question directly resumed the original thread and returned its earlier context. Seven accepted runs ended with separate native turns across three verified threads and confirmed Feishu answers. Default focus was restored and admission was open with no pending work. The private operator inventory retains the scoped run, message and backup evidence.
+
+## 2026-11-20 M6 Web verification delivery checkpoints
+
+The managed gateway and Worker assignment runner adopted [PR #60](https://github.com/budded-water/codex-feishu-bridge/pull/60). The merged source matched the tested tree with 471 passing tests, OpenSpec validation, green CI and independent review corrections. The cutover verified a closed backup of six databases and retained existing task state, sealed journals and native command rules.
+
+An enrolled Feishu private chat submitted the existing browser login suite against local test fixtures in an isolated project checkout. The pinned verifier produced passing desktop and mobile JSON and HTML evidence. The checkout was observed clean at the recorded commit and the verification receipt reached Feishu.
+
+`/delivery-wait` registered the report and `/delivery` retrieved the same waiting checkpoint after a gateway restart. An incorrect reference and repeat confirmation admitted zero requests. The exact confirmation produced one new Hub assignment and one distinct Codex turn in the original thread. Its final answer reached Feishu and verification did not rerun. The queue and execution protection were empty at closeout. Detailed evidence remains in the private deployment inventory. Acceptance covers this login suite and continuation path with local fixtures.
+
+## 2026-11-19 M6 SLS refund subscription
+
+An isolated cloud queue received a scoped fixture firing through SLS and EventBridge. The fixture checked the notification fields and scoped receive and acknowledgment behavior. The authorized M6 cutover retained the original alert email action, verified unattended SLS read access and checked the captured state before reopening admission. The gateway consumed and acknowledged real notifications from the dedicated queue. Multiple firings were recorded against one incident.
+
+An actual owner-private `/status` established the private card destination. Feishu acknowledged a `需人工核对` incident card. Selecting the card's matter changed the owner selection with zero new task requests. The default selection was restored and reconfirmed. Two later replies to the same delivered card each carried the historical observation into the incident matter. Both results reached Feishu. The distinct native turns used one thread, and the second result used a marker from the first turn. Quoting the card preserved the default selection.
+
+This run verified alert delivery and owner-initiated continuation. The last observation lacked a complete fresh sample, so the incident required human inspection. Refund jobs, financial state and production release are outside the acceptance scope. Scoped backup, native execution and delivery evidence remain in private deployment inventory. See [PR #57](https://github.com/budded-water/codex-feishu-bridge/pull/57).
+
+This live record applies to the candidate activated before the PR closeout. The subsequent observer compatibility, catch-up timing and late-evaluation fixes are covered by offline regression tests. They require their own deployment verification.
+
+## 2026-11-19 M6 matter follow-up rollout
+
+The M6 gateway and Worker runner adopted [PR #53](https://github.com/budded-water/codex-feishu-bridge/pull/53) at reviewed head `6f00eff0fd224cb7c2dd18c30f390069e10bcf77`. The merged tree matched the reviewed artifact. The final candidate passed 411 tests, 17 strict OpenSpec checks, the pinned Hub and Worker verifiers, and exact-head CI and independent review. The deployment build used the pinned Node runtime, locked dependencies and the installed Codex protocol smoke check.
+
+The cutover drained tasks and deliveries, observed both services stop and captured 1,262 private files before replacing the bridge artifact. Five isolated SQLite copies passed integrity and foreign-key checks. Admission and delivery identities, existing matter cards, the Hub fact prefix and 225 sealed native files were preserved. The focus migration preserved confirmed choices. Feishu connected under managed ownership, the Worker recorded a fresh heartbeat, and admission resumed open and drained.
+
+A live Feishu desktop campaign verified both new routes in the enrolled private chat. A plain short continuation offered the selected release matter and the more recently admitted refund matter. A reply to the confirmed refund answer with the release matter's exact title offered the same two candidates. Both real interactive cards were delivered and neither input had a request before the selection.
+
+Selecting refund for the short continuation and release for the conflicting reply admitted each original input exactly once. Each continued its respective existing native thread, settled in one Hub run with zero retries and produced one labeled receipt and one final answer. The conflicting reply used the chosen matter's body without importing the quoted answer. Official platform reads verified the two cards, three owner test triggers, receipts and final replies. The selected matter returned to the confirmed default, with open admission and an empty queue, guard and delivery backlog. The live campaign used text fixtures within one registered private chat. The official delivery matches, thread bindings and rollout details are retained in private inventory.
+
+## 2026-11-19 M6 owner-private matter routing
+
+The M6 gateway and Worker assignment runner adopted [PR #51](https://github.com/budded-water/codex-feishu-bridge/pull/51) at reviewed head `ca1960dabb4e7ba1b41fbb23c68bd60928c5c66d`. The merge commit has the same source tree. The candidate passed 408 local tests, exact-head GitHub CI and an independent complete-diff review. The pinned Node build and Codex protocol checks passed before installation.
+
+The managed cutover drained admission and Hub work, verified that both prior processes exited, and captured 1,200 hashed files. Integrity and foreign-key checks passed on five isolated SQLite copies, including the Hub with its pinned index function. Before reopening admission, the new gateway connected to Feishu and the Worker registered a fresh heartbeat with the pinned Hub. The default conversation, prior task/delivery mappings and 201 sealed native files retained their identities and bytes.
+
+The first genuine owner task produced one labeled matter receipt and the expected ordinary final answer. Official Feishu reads and the matching Hub, native journal and transport records verified the request and both deliveries.
+
+After the owner switched to a second matter, a short unquoted follow-up stayed unadmitted and produced a confirmed interactive card offering both matters. The owner replied directly to the first matter’s Bot answer while the second matter remained selected. The quoted follow-up produced one labeled receipt and a new turn on the first matter’s existing native thread. Official Feishu reads matched the exact parent message and both deliveries. A separate task in the second matter used a distinct native thread and its own labeled receipt.
+
+After the first clarification card was selected, the original held message produced one request and one Hub run in the selected matter’s existing thread. A subsequent idle gateway restart retained the named matters, their native thread bindings, the selection decision and the registered test PR object. The pinned Hub and Worker stayed online throughout the gateway restart.
+
+After restart, the owner sent a message containing the registered fixture PR URL while the first matter was selected. It reached the second matter’s original thread. A reply to the owner’s original first-matter task also reached that matter’s original thread. Six verified tasks each had one matched Hub run with zero retries, a settled native checkpoint, one labeled receipt and the expected Feishu answer. The owner restored and reconfirmed the default selection. Admission was open and drained, with its original default thread and prior sealed evidence intact.
+
+The campaign used one enrolled private chat and a synthetic PR URL to check routing. The private rollout, gateway restart and platform evidence remain in the deployment inventory.
+
+## 2026-11-18 M6 owner-private quoted task replies
+
+The M6 gateway and Worker assignment runner adopted [PR #49](https://github.com/budded-water/codex-feishu-bridge/pull/49) at reviewed artifact `cb13911672f5029b21a7a7c0afb26dfcb1dc184c`. The first attempt restored the original bindings and reopened admission when the new Worker heartbeat did not appear within the initial readiness window. The retry used a window that covers the pinned Hub's 60-second heartbeat storage interval and the Worker's 50-second long poll, and required a Worker check-in newer than the new Hub start.
+
+The accepted cutover quiesced and drained both services before switching their bridge artifacts. It verified a fresh Feishu connection, a new check-in from the Worker under the v1.9.2 Hub, the same retained Hub fact prefix and master key, and matching admission, assignment, conversation and transport histories before admission reopened. The closed capture matched 660 file hashes, including 189 retained files under the native execution directories. Five disposable SQLite copies passed integrity and foreign-key checks. The Hub check used the pinned credential index function with the captured key.
+
+A genuine owner reply to a waiting shell task was accepted by the exact original native turn and did not create another request or Hub run. A separate original task was still unclaimed when its owner reply was merged. Its single later native turn produced the merged reply marker. The owner stopped the waiting fixture through a quoted command, and the original waiting execution was sealed as interrupted.
+
+After the merged task completed, the owner replied to its original Feishu message again. The resulting new request retained a direct source link, reused the same Codex thread and started a distinct turn. Each of the merged task and its follow-up settled in one matched Hub run with zero retries. Their final messages matched the expected markers in the sealed journals and transport checkpoints. Feishu acknowledged both final deliveries. The owner confirmed receiving the merged marker.
+
+## 2026-11-18 M6 gateway synchronization rollout
+
+The managed gateway adopted [PR #45](https://github.com/budded-water/codex-feishu-bridge/pull/45) and [PR #47](https://github.com/budded-water/codex-feishu-bridge/pull/47) at reviewed artifact `3f43ca78ccea946cc423871f4ae243f54183cded`. Feishu had reported that the message for one pending reaction cleanup was missing. The fix reads the Feishu response-body code before the HTTP client's generic code, and the pending record cleared through normal runtime cleanup after activation. The local check passed typecheck, 379 tests and build. The pinned integration exercised the real Hub and Worker with scripted native execution.
+
+With admission paused, the gateway exited and a closed backup was captured. Verification matched 404 file hashes and passed integrity and foreign-key checks on copies of the three gateway SQLite databases. Before reopening admission, checks confirmed the new Feishu connection, three new SQLite indexes, matching admission, execution, conversation and transport records, and 185 matching sealed native files. Health checks before and after cutover identified the same running AutoLoop v1.9.2 Hub process.
+
+A genuine owner-private message resumed the existing Codex thread. Its one Hub run completed without retry. The native checkpoint matched the sealed journal and the transport projection. Feishu acknowledged one final reply, and the owner confirmed receiving it.
+
+The one-second synchronization cadence continues. SQL selects pending work and incomplete projections before the gateway loads per-task evidence. The rollout verified functional continuity. No matched-workload latency or CPU measurements were taken.
+
+## 2026-11-18 pinned Autoloop v1.9.2 upgrade
+
+The M6 Hub/Worker advanced to the [v1.9.2 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.9.2), pinned to its signed commit. The tested release passed both isolated routing and assigned-native verifiers with the deployed gateway source, plus 123 relevant upstream tests. Those verifiers and the scripted P0 probe also passed with the updated repository pin. An isolated old → new → old test retained an original run, its later human decision and the follow-up run. The new runtime associated the answer with the originating event.
+
+Admission was paused and execution, publication, controls, prompts and reply delivery drained. Only the Hub/Worker service was replaced. Its closed backup passed per-file hash verification, followed by SQLite integrity and foreign-key checks on a disposable copy using the prior revision's Hub SQL function. The running gateway retained its existing terminal reaction cleanup retry. Runtime health reported the new commit, the Worker checked in after replacement, and admission reopened after checking the prior Hub fact prefix, master key, admissions and conversation pointers.
+
+A genuine owner-private request resumed the existing Codex thread, settled in one Hub run, and produced one final reply. The verified checkpoint matched the sealed journal and transport projection. Feishu acknowledged delivery and the owner confirmed receiving the expected reply.
+
 ## 2026-11-18 task disclosure affordance correction
 
 The owner originally reported that the deployed disclosure headings looked like ordinary text and requested a chevron. The initial exact source-task query is bound to a confirmed structured platform message; that established delivery while the owner's feedback left discoverability unaccepted. [PR #43](https://github.com/budded-water/codex-feishu-bridge/pull/43) explicitly configured native down-chevrons, right placement and expansion rotation, blue Markdown titles, padded bordered headers, and a concise expand/collapse hint. Its 376-test/typecheck/build, exact-head CI/preflight and independent complete-diff review passed before merge.
@@ -191,7 +293,7 @@ Durable reply association, concrete-action approvals, scoped natural controls, e
 
 This evidence belongs to an isolated source checkout and temporary test state, not the running Feishu deployment. The native executable matched the regenerated [release constant](../src/codex/generated/version.ts). The reviewed changes were optional initialization/turn/tool-output fields and an audio input representation; supported text and interactive behavior passed the local type/behavior/build check. The real no-inference stdio/model-catalog/tool-disabled-routing-thread smoke passed outside the filesystem sandbox; its initial sandboxed child start failed and is not counted as a successful handshake.
 
-Using the clean source revision in [source.json](../experiments/autoloop/source.json), the explicit verifier ran the actual Autoloop Hub and Worker with the standalone plugin and a scripted native RPC process. It verified:
+Using [Autoloop revision `c9ec4a1`](https://github.com/KKKKhazix/agent-autoloop/commit/c9ec4a187cab49627947e7e33db265ec143db3b8), the explicit verifier ran the actual Autoloop Hub and Worker with the standalone plugin and a scripted native RPC process. It verified:
 
 - Worker/Hub process loss and restart while the original native turn remained alive, followed by owner steering and completion without another start.
 - Started and result acknowledgements lost after Hub acceptance; persisted result delivery retried without native replay.
@@ -209,7 +311,7 @@ Required local checks, strict OpenSpec validation and the separate no-inference 
 
 ## 2026-11-13: P1 routing feasibility
 
-The [P1 handoff design](../openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/design.md) was checked against the same pinned upstream source. The explicit `npm run verify:handoff-routing -- <pinned-checkout>` command started an isolated actual Hub and used its public source/worker/owner HTTP APIs with synthetic records. It did not start a Worker process, native agent, model call, Feishu connection or service installation.
+The [P1 handoff design](../openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/design.md) was checked against the same `c9ec4a1` Autoloop revision as the P0 run above. The explicit `npm run verify:handoff-routing -- <pinned-checkout>` command started an isolated actual Hub and used its public source/worker/owner HTTP APIs with synthetic records. It did not start a Worker process, native agent, model call, Feishu connection or service installation.
 
 The negative control reproduced coalescing of two distinct events into the default queued lane and inheritance of that lane's completed session. The proposed configuration then verified separate runs for burst requests, source deduplication, retrieval of an existing claim after acknowledgement loss, serial dispatch across aliases sharing a canonical-project group, and independent dispatch for another project. Subject lanes with group concurrency one were sufficient; no per-project agent fleet or kernel patch was required. A deliberately reused lane with resume disabled did not inherit its earlier session. Native owner/conversation lookup remains proposed gateway behavior, not evidence supplied by this Hub test.
 

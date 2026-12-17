@@ -8,3 +8,8 @@ export function isMaintenanceOwner(scope: PilotScope, config: Config, message: I
     message.chat === (config.approvalChat ?? scope.chat) &&
     (config.accessMode !== 'allowlist' || config.allowedUsers.includes(message.user));
 }
+
+export function isDeferredFollowupOwner(scope: PilotScope, config: Config, message: IncomingMessage): boolean {
+  return (config.allowedTenant === null || config.allowedTenant === message.tenant) &&
+    isMaintenanceOwner(scope, config, message);
+}

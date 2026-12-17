@@ -2,7 +2,7 @@
 
 OpenSpec records execution, orchestration, authorization, interaction, recovery and evidence contracts. It is a development workflow; pinned Autoloop remains the deployed pilot scheduler.
 
-## Current checkpoint — 2026-11-18
+## Current checkpoint — 2026-11-19
 
 Completed bounded changes have been synchronized into delivered main specifications and archived. Their requirement/scenario bodies are preserved from the delivered deltas; each new main spec has a completed Purpose. Relocated Markdown references are rebased. Archived plans/tasks retain their historical status statements and evidence limits; they are not current merge or deployment instructions.
 
@@ -18,16 +18,57 @@ Completed bounded changes have been synchronized into delivered main specificati
 | Approval cards | [approval-cards](specs/approval-cards/spec.md) | [Cards](changes/archive/2026-11-16-enable-feishu-approval-cards/tasks.md) |
 | Bounded verification repair | [bounded-verification-repair](specs/bounded-verification-repair/spec.md) | [Repair](changes/archive/2026-11-16-add-bounded-verification-repair/tasks.md) |
 | Read-only verification findings | [verification-findings](specs/verification-findings/spec.md) | [Findings](changes/archive/2026-11-16-add-verification-findings/tasks.md) |
+| Owner task replies | [owner-task-replies](specs/owner-task-replies/spec.md) | [Quoted replies](changes/archive/2026-11-18-route-owner-task-replies/tasks.md) |
+| Owner matter routing | [owner-matter-routing](specs/owner-matter-routing/spec.md) | [Named matters](changes/archive/2026-11-19-add-owner-matter-routing/tasks.md) |
 | Owner task progress | [owner-task-progress](specs/owner-task-progress/spec.md) | [Task progress](changes/archive/2026-11-16-add-owner-task-progress/tasks.md) |
 | Browser access handoff | [browser-access-handoff](specs/browser-access-handoff/spec.md) | [Browser handoff](changes/archive/2026-11-18-add-browser-access-handoff/tasks.md) |
+| SLS refund observation | [sls-refund-observer](specs/sls-refund-observer/spec.md) | [Standalone observer](changes/archive/2026-11-19-add-sls-refund-observer/tasks.md) |
+| SLS refund matters and subscription | [sls-refund-matters](specs/sls-refund-matters/spec.md) | [Managed matters](changes/archive/2026-11-19-connect-sls-refund-matters/tasks.md), [SMQ subscription](changes/archive/2026-11-19-subscribe-sls-refund-events/tasks.md) |
 
 These are implemented contracts with bounded evidence, not universal live acceptance. Owner-private operation is observed on one M6 deployment. Other typed-English, colleague/group, host-login/wake/network and additional fault families retain the limits in [live acceptance](../docs/live-acceptance.md) and [operation](../docs/operation.md).
 
+The delivered [matter follow-up refinement](changes/archive/2026-11-19-clarify-owner-matter-followups/tasks.md) covers short continuations and conflicting answer references. The [M6 acceptance](../docs/live-acceptance.md#2026-11-19-m6-matter-follow-up-rollout) verifies both choices and the resumed threads.
+
+[Natural topic creation](changes/archive/2026-11-21-start-matters-from-chat/tasks.md) extends the delivered [matter specification](specs/owner-matter-routing/spec.md). The [M6 acceptance](../docs/live-acceptance.md#2026-11-21-m6-natural-topic-routing) records one-message creation, held selection, quote and PR continuation and the prior-message correction.
+
+[Owner-private attachments](specs/owner-private-image-tasks/spec.md) support same-message screenshots and quoted files. The [M6 desktop acceptance](../docs/live-acceptance.md#2026-11-21-m6-owner-private-attachments) covers inline PNG, PDF and DOCX. See the [completed change](changes/archive/2026-11-21-add-owner-private-image-tasks/tasks.md).
+
+## Delivered SLS observer and subscription
+
+The subscription, read-only observation, owner-private card delivery and quoted Codex continuation were verified on the managed M6 pilot. See the [dated acceptance record](../docs/live-acceptance.md#2026-11-19-m6-sls-refund-subscription) for the scope and observed incident disposition.
+
+The active [refund diagnosis supplement](changes/add-refund-diagnostic-companion/proposal.md) adds a bounded same-batch read and presents it beside the original incident assessment. The existing recovery boundary remains authoritative and deployment evidence is tracked separately.
+
+The active [refund card recheck](changes/add-refund-card-recheck/proposal.md) covers the summary layout, owner-requested snapshot and same-matter delivery. Its acceptance record tracks source checks and the genuine owner-private test.
+
 ## Active P3 change
+
+[Owner-deferred follow-up](changes/add-owner-deferred-followup/proposal.md) defines a fixed Auto Loop wakeup and a single owner-authorized continuation in the original Codex conversation. The change retains separate isolated and live acceptance.
+
+[P1 queue reconciliation](changes/reconcile-pilot-queue/proposal.md) covers a terminal Hub run without a Bridge grant and a granted Worker that never publishes its owner.
+
+[Single-action visual merge](changes/add-single-action-visual-merge/proposal.md) adds a merge-only decision and a release question after confirmed merge.
+
+[Web screenshot review receipts](changes/add-web-visual-receipts/proposal.md) extend the existing owner-private visual acceptance card to operator-selected candidate screenshots.
+
+[WeChat visual receipts](changes/add-wechat-visual-receipts/proposal.md) associate
+selected original screenshot evidence with an existing owner-private task.
+Source and actual Feishu owner acceptance have separate
+[tasks](changes/add-wechat-visual-receipts/tasks.md).
+
+[Visual review actions](changes/add-visual-review-actions/proposal.md) add an
+owner decision and optional project delivery steps on the same card.
+The [M6 desktop acceptance](../docs/live-acceptance.md#2026-11-21-m6-screenshot-review-action)
+verified the owner decision and quotation. The actual project adapter stays
+open in the [change tasks](changes/add-visual-review-actions/tasks.md).
 
 [add-project-verification-handoff](changes/add-project-verification-handoff/proposal.md) stays active. Its optional runtime is merged/deployed, and real owner-private fixture `/verify` plus historical `/verification` are accepted. Native execution, project validation, review and publication remain separate.
 
 [Task 3.2](changes/add-project-verification-handoff/tasks.md) still requires an authorized business task with its declared acceptance plan and retained reports. The owner currently has no such task. Fixture success, source checks and layout acceptance do not complete that business gate. This change is not archived or promoted to a main spec by the current synchronization. Broader repair/discovery and Release Kit integration remain separate future work.
+
+[bind-delivery-to-ui-eval](changes/bind-delivery-to-ui-eval/proposal.md) connects
+passing Web reports to owner delivery checkpoints. Its scoped Provider diagnostic
+acceptance has its own [tasks](changes/bind-delivery-to-ui-eval/tasks.md).
 
 ## Where facts belong
 

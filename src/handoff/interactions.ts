@@ -1,4 +1,8 @@
+import { OwnerMatters } from './matters.js';
+import type { MatterIntentClassifier } from './matter-intent.js';
+import type { MatterClick } from '../matter-card.js';
 import { OwnerBrowserAccess, browserAllowIntent } from './browser-access.js';
+import { attachmentUnavailable, readAttachment } from './attachments.js';
 import { message as present, section, copyBlock } from '../presentation.js';
 import type { Config } from '../config.js';
 import type { Sender } from '../outbox.js';
@@ -11,6 +15,7 @@ import type { SourceOutbox } from './source.js';
 import { HandoffTransport } from './transport.js';
 import type { ControlRecord, RequestRecord } from './store.js';
 import { FeishuRecovery } from './recovery.js';
+import { OwnerFollowups } from './followups.js';
 import { OwnerQueue } from './queue.js';
 import { approvalActorAllowed, type ApprovalClick, type CardResult } from '../approval.js';
 import { isMaintenanceOwner } from './owner-access.js';
@@ -18,18 +23,24 @@ import { repairText } from './repair-view.js';
 import { type VerificationProfiles } from './verification-profile.js';
 import { verificationApplicability, verificationText } from './verification-view.js';
 import { verificationFindings } from './findings.js';
+import { OwnerDeliveries } from './deliveries.js';
 import { OwnerTasks } from './tasks.js';
 import { OwnerCodexSessions, type PersonalCodexOptions } from './personal-sessions.js';
 import type { TaskRefreshClick } from '../task-card.js';
 import { OwnerPermissions } from './permissions.js';
 import type { ReviewClick } from '../review-card.js';
+import type { VisualReviewClick } from '../visual-review.js';
+import { executeVisualOperation, type VisualOperation, type VisualOperationResult, type VisualWorkflows } from './visual-review-workflow.js';
 
 export class PilotInteractions {
   readonly transport: HandoffTransport;
   private recovery: FeishuRecovery;
   private queue: OwnerQueue;
+  private followups?: OwnerFollowups;
   private tasks: OwnerTasks;
   private personalCodex: OwnerCodexSessions;
+  private deliveries: OwnerDeliveries;
+  private matters: OwnerMatters;
   private permissions: OwnerPermissions;
   private browserAccess: OwnerBrowserAccess;
   private work?: Promise<void>;
@@ -38,14 +49,20 @@ export class PilotInteractions {
   private startup?: Promise<void>;
   private publication?: Promise<void>;
   private controlWork?: Promise<void>;
+  private visualWork?: Promise<void>;
+  private visualResult?: { operation: VisualOperation; result?: VisualOperationResult };
   private viewWork: Promise<void> = Promise.resolve();
 
   constructor(readonly admission: PilotAdmission, private config: Config, private source: Pick<SourceOutbox, 'flush' | 'diagnose'>,
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
-    private profiles: VerificationProfiles = {}, personalCodex?: PersonalCodexOptions) {
+    private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
+    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions) {
     this.transport = new HandoffTransport(admission, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
+    if (deferredFollowups) this.followups = new OwnerFollowups(admission, config, native, this.transport.state);
+    this.deliveries = new OwnerDeliveries(admission, config, this.transport.state, native, profiles);
+    this.matters = new OwnerMatters(admission, this.transport.state, classifyMatter, this.assertVisualOwner);
     this.tasks = new OwnerTasks(admission, config, native, this.transport.state, profiles);
     this.personalCodex = new OwnerCodexSessions(admission, config, this.transport.state, personalCodex);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
@@ -54,15 +71,25 @@ export class PilotInteractions {
 
   receive(message: IncomingMessage) {
     if (this.closing) return { status: 'rejected' as const };
+    const operator = message.tenant === this.admission.scope.tenant && message.user === this.admission.scope.operator && message.chat === this.admission.scope.chat;
+    const ordinaryOwner = operator && message.chatType === 'p2p';
+    if (message.attachment?.messageId === message.id) {
+      if (!ordinaryOwner || !this.admission.store.registerAttachment(message)) return { status: 'ignored' as const };
+      this.transport.projectAttachmentReceipt(message);
+      return { status: 'file-registered' as const };
+    }
+    if (this.followups && /^\/(?:follow-up|follow-ups|cancel-follow-up)(?:\s|$)/.test(message.text.trim())) return this.followups.receive(message);
     if (this.admission.store.retained(message)) return { status: 'ignored' as const };
     if (message.unsupported === 'post' && isMaintenanceOwner(this.admission.scope, this.config, message)) {
       this.transport.state.transaction(() => {
         if (this.transport.state.remember(message)) this.transport.state.send(message.chat,
-          '暂不支持这类消息。请用纯文本交办任务；进度查询可发送 /tasks 或 /task 完整编号，也支持仅包含进度或权限只读查询的文字富文本。', { replyTo: message.id });
+          '暂不支持这类消息。请在本人私聊发送纯文本，或在同一条消息里写清任务并附上截图。审批等操作请单独发送命令。', { replyTo: message.id });
       });
       return { status: 'rejected' as const };
     }
     if (/^\/browser-retry(?:\s|$)/.test(message.text.trim()) || browserAllowIntent(message.text)) return this.browserAccess.receive(message);
+    if (/^\/(?:matters|matter-new|matter-bind)(?:\s|$)/.test(message.text.trim())) return this.matters.receive(message);
+    if (/^\/delivery(?:-wait|-confirm)?(?:\s|$)/.test(message.text.trim())) return this.deliveries.receive(message);
     if (this.personalCodex.registry.size && /^\/codex-(?:sessions?|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
     if (/^\/(?:tasks|task)(?:\s|$)/.test(message.text.trim())) return this.tasks.receive(message);
     if (/^\/(?:rules|reviews|review|review-retry)(?:\s|$)/.test(message.text.trim())) return this.permissions.receive(message);
@@ -70,16 +97,57 @@ export class PilotInteractions {
     if (/^\/(?:verify|verify-repair|verification)(?:\s|$)/.test(message.text.trim())) return this.verificationCommand(message);
     if (/^\/recover(?:\s|$)/.test(message.text.trim())) return this.recovery.receive(message);
     if (/^\/(?:queue|withdraw)(?:\s|$)/.test(message.text.trim())) return this.queue.receive(message);
-    const operator = message.tenant === this.admission.scope.tenant && message.user === this.admission.scope.operator && message.chat === this.admission.scope.chat;
     const approval = /^\/(?:approve|approve-save|reject|answer)(?:\s|$)/.test(message.text.trim());
     const admin = approval && message.tenant === this.admission.scope.tenant && this.config.approvalUsers.includes(message.user) &&
       message.chat === (this.config.approvalChat ?? this.admission.scope.chat) &&
       (this.config.accessMode !== 'allowlist' || this.config.allowedUsers.includes(message.user));
     if (!operator && !admin) return { status: 'ignored' as const };
-    const natural = naturalControl(message.text.trim());
+    if (ordinaryOwner) {
+      const request = this.admission.store.requestForMessage(message);
+      if (request) {
+        this.transport.admit(request);
+        return { status: 'duplicate' as const, request };
+      }
+      const control = this.admission.store.control(message);
+      if (control) return { status: 'duplicate' as const, control };
+      if (this.matters.hasDisposition(message)) return this.matters.route(message);
+      if (this.transport.state.hasSeen(message)) return { status: 'duplicate' as const };
+      if (message.parentId && !message.unsupported && message.text.trim() && message.text.length <= 30_000 &&
+        !message.text.trimStart().startsWith('/') && naturalControl(message.text.trim()) !== 'stop') {
+        const file = this.admission.store.replyAttachment(message);
+        if (file?.attachment) {
+          const original = file.parentId ? this.admission.store.requestForMessage({ ...message, id: file.parentId }) : undefined;
+          const linked = { ...message, parentId: file.parentId, attachment: file.attachment };
+          const ownedOriginal = original?.project === this.admission.project && ownerKey(original.message) === ownerKey(message) ? original : undefined;
+          const confirmedAnswer = file.parentId ? this.transport.state.confirmedAnswer(linked) : undefined;
+          if (file.parentId && !ownedOriginal && !confirmedAnswer && !this.transport.state.matterReference(linked)) {
+            this.attachmentNotice(message, '无法核对该文件引用的原任务。请在原任务或 Bot 最终答复下重新发送文件，再回复该文件说明需求。');
+            return { status: 'rejected' as const };
+          }
+          if (file.parentId && this.matters.conflictsWithFileAnchor(linked, ownedOriginal?.conversation, confirmedAnswer)) {
+            this.attachmentNotice(message, '这个文件已引用原事项。要用于其他事项，请直接发文件，再回复文件说明事项和需求。');
+            return { status: 'rejected' as const };
+          }
+          message = linked;
+        }
+      }
+    }
+    const natural = message.imageKeys?.length || message.attachment ? undefined : naturalControl(message.text.trim());
     const command = /^\/(?:help|status|stop|steer|approve|approve-save|reject|answer)(?:\s|$)/.test(message.text.trim());
-    if (!command && !natural) {
-      const result = this.admission.receive(message);
+    if (ordinaryOwner && message.parentId && !message.unsupported && !this.matters.opensNewTopic(message) &&
+      message.text.length <= 30_000 && message.text.trim() && !message.text.trimStart().startsWith('/') && natural !== 'stop') {
+      const answer = this.transport.state.confirmedAnswer(message);
+      if (answer) {
+        if (this.admission.projectAddress(message.text)?.outsidePilot) return this.admission.receive(message);
+        const held = this.matters.holdConflictingAnswer(message, answer);
+        if (held) return held;
+      }
+      const visual = answer ? this.transport.state.visualReviews.context(message.parentId) : undefined;
+      const reply = this.admission.store.acceptTaskReply(message, this.admission.project, answer, visual);
+      if (reply) return reply;
+    }
+    if (!command && (!natural || (natural === 'steer' && this.matters.overridesNaturalSteer(message)))) {
+      const result = this.matters.route(message);
       if ('request' in result) this.transport.admit(result.request);
       if (result.status === 'rejected' && result.reason === 'maintenance') this.transport.state.transaction(() => {
         if (this.transport.state.remember(message)) this.transport.state.send(message.chat, '系统正在维护，这条新请求没有开始。恢复后请重新发送需求。', { replyTo: message.id });
@@ -99,9 +167,15 @@ export class PilotInteractions {
       if (!this.transport.state.remember(message)) return { status: 'duplicate' as const };
       this.transport.state.send(message.chat,
         present('使用帮助',
-          section('交办任务', ['直接发送普通消息；需要操作仓库时说明目标目录或项目。']),
+          section('交办任务', ['直接发送文字；本人私聊可在任务中附上截图。文件可先发，再回复文件说明需求。', '回复原任务可用文字补充等待中或执行中的任务，也可以对已结束的任务发起追问。']),
+          section('按事项接续', ['- 「换个话题，第一条需求」一次新建并交办 · `/matters` 查看及切换',
+            '- 可回复 Bot 的普通最终答案，或用「事项名：任务」、事项卡片、精确 PR 地址直达', '- `/matter-bind PR链接` 绑定已选中的事项']),
+          section('交付等待', ['- `/delivery-wait 普通任务编号 证据引用` 登记 · `/delivery 任务编号` 查看',
+            '- `/delivery-wait 验证任务编号` 绑定通过的 Web 报告', '- `/delivery-confirm 任务编号 证据引用`，换行写后续任务']),
           section('查看与控制', ['- `/status` · `/status details` 查看状态', '- `/steer 内容` 补充要求 · `/stop` 停止', '- `/approve 编号` · `/reject 编号` · `/answer 编号 内容` 回应请求']),
           section('本人私聊维护', ['- `/tasks [页码]` 任务列表 · `/task 完整编号` 查看/刷新进度', '- `/rules` 原生规则 · `/reviews` 非通过审查记录', '- `/browser-retry 编号 local-change-confirmed` 本机处理后检查并续接普通任务', '- `/recover [编号 检查依据]` 检查后恢复', '- `/queue` 查看队列 · `/withdraw [完整请求编号]` 撤回', '维护操作还须具备审批角色；撤回仅处理尚未取得执行授权的请求。']),
+          this.followups ? section('定时续接', ['- `/follow-up 分钟 任务编号 指令` 定时续接原任务',
+            '- `/follow-ups` 查看记录 · `/cancel-follow-up 续接编号` 撤销等待触发的续接']) : undefined,
           Object.keys(this.profiles).length ? section('项目验证', ['- `/verify profile 任务内容` 新建验证任务',
             ...(Object.values(this.profiles).some(p => p.repair) ? ['- `/verify-repair profile 任务内容` 显式允许一轮修复'] : []),
             '- `/verification 任务编号` 查看历史观测', '- `/findings` 汇总待核对验证线索（只读）']) : undefined,
@@ -144,7 +218,9 @@ export class PilotInteractions {
         return { status: 'verification-status' as const };
       }
     }
-    const quotedSupplement = /^\/steer\s/.test(message.text.trim()) && !reference;
+    const quotedSupplement = message.parentId && !reference && /^\/steer\s/.test(message.text.trim()) &&
+      (!ordinaryOwner || (!this.matters.hasNamedMatters(message) && !this.transport.state.matterReference(message) &&
+        !this.matters.refundReferenceUncertainty(message)));
     if (!execution || (!approval && message.parentId && reference !== execution.id && !quotedSupplement)) {
       this.transport.state.transaction(() => {
         if (!this.transport.state.remember(message)) return;
@@ -170,6 +246,12 @@ export class PilotInteractions {
     if (message.text.trim() === '/stop' || natural === 'stop') void this.relay(control).catch(() => console.error('Stop relay unavailable; retained dispatch will be inspected'));
     void this.flushControls().catch(() => console.error('Control relay unavailable; retained dispatch will be inspected'));
     return { status: 'control' as const, control };
+  }
+
+  private attachmentNotice(message: IncomingMessage, text: string): void {
+    this.transport.state.transaction(() => {
+      if (this.transport.state.remember(message)) this.transport.state.send(message.chat, text, { replyTo: message.id });
+    });
   }
 
   private findingsCommand(message: IncomingMessage) {
@@ -263,18 +345,28 @@ export class PilotInteractions {
     return 'accepted';
   }
 
+  matterAction(click: MatterClick): CardResult {
+    if (this.closing) return 'rejected';
+    const result = this.matters.click(click);
+    if (result.flush) void this.flush().catch(() => console.error('Matter decision is retained; publication awaits retry'));
+    return result.status;
+  }
+
   taskRefresh(click: TaskRefreshClick): CardResult { return this.closing ? 'rejected' : this.tasks.refresh(click); }
   reviewAction(click: ReviewClick): CardResult { return this.closing ? 'rejected' : this.permissions.click(click); }
 
   private async relay(control: ControlRecord): Promise<void> {
     const message = this.dispatchMessage(control);
+    const taskReply = this.admission.store.taskReply(control.origin);
+    const rejection = taskReply ? undefined : '原任务或请求已结束、过期或无权控制，这条指令没有执行。';
     if (control.status !== 'received') {
       try {
         const status = await this.native.controlResult(control.execution, message);
-        if (status && status !== 'dispatching') this.admission.store.controlResult(control.message, status, status === 'rejected' ? '原任务或请求已结束、过期或无权控制，这条指令没有执行。' : undefined);
+        if (status && status !== 'dispatching') this.admission.store.controlResult(control.message, status, status === 'rejected' ? rejection : undefined);
       } catch { /* Uncertain dispatch is lookup-only; approvals are never resent. */ }
       return;
     }
+    if (taskReply && this.admission.store.execution(control.execution)?.status !== 'active') return;
     if (message.chatType === 'group' && message.parentId && /^\/steer\s/.test(message.text.trimStart())) {
       const execution = this.admission.store.execution(control.execution)!;
       await this.prepareReference(this.admission.store.request(execution.request)!, message, 0);
@@ -283,11 +375,14 @@ export class PilotInteractions {
     if (!target) {
       try {
         const owner = await this.native.inspect(control.execution);
+        if (taskReply && owner.status !== 'running') return;
         const fields = { generation: owner.generation, thread: owner.thread, turn: owner.turn };
         if (Object.values(fields).some(value => typeof value !== 'string' || !value)) return;
         target = fields as NativeControlTarget;
         this.admission.store.bindControl(control.message, target);
       } catch {
+        // A new Worker may not have started. Polling settles quoted controls against the exact execution.
+        if (taskReply) return;
         this.admission.store.controlResult(control.message, 'rejected', '原执行器当前不可确认，这条控制没有执行。请先核对状态。');
         return;
       }
@@ -295,7 +390,7 @@ export class PilotInteractions {
     if (!this.admission.store.dispatchControl(control.message)) return;
     try {
       const result = await this.native.relay(control.execution, message, target);
-      this.admission.store.controlResult(control.message, result, result === 'rejected' ? '原任务或请求已结束、过期或无权控制，这条指令没有执行。' : undefined);
+      this.admission.store.controlResult(control.message, result, result === 'rejected' ? rejection : undefined);
     } catch {
       this.admission.store.controlResult(control.message, 'unknown', '这条控制是否生效尚未确认，正在核对执行记录；不会自动重发。');
     }
@@ -308,6 +403,19 @@ export class PilotInteractions {
       user: request.message.user, chat: request.message.chat, project: this.admission.scope.pilot, directory: this.admission.directory,
       thread: this.admission.store.conversationThread(request.conversation) };
     const { id, chatType, createTime, parentId } = message;
+    const imageCount = message.imageKeys?.length ?? 0;
+    if (imageCount || message.attachment) {
+      const attached = imageCount ? await this.contextPort?.attachedImages?.(message) : undefined;
+      const attachmentBytes = message.attachment ? await readAttachment(this.contextPort, message.attachment).catch(() => undefined) : undefined;
+      if (this.admission.store.request(request.id)?.blocked || this.admission.store.submission(request.id)?.status === 'blocked') return;
+      const missingImages = imageCount > 0 && attached?.images?.length !== imageCount;
+      const missingFile = message.attachment && attachmentBytes === undefined;
+      this.admission.store.saveReference(execution, message,
+        missingFile || missingImages ? { status: 'unavailable', messages: [], note: missingFile ? attachmentUnavailable : '本次截图未能全部读取。' }
+          : { ...(attached ?? { status: 'available', messages: [], note: '本轮的附件属于已验证的飞书回复。' }),
+            ...(attachmentBytes !== undefined ? { attachmentBytes } : {}) });
+      return;
+    }
     const context = (limit || parentId) && this.contextPort
       ? await this.contextPort.context(session, { id, chatType, createTime, parentId }, limit)
       : { status: 'unavailable' as const, messages: [], note: '尚未启用群聊前文读取；请引用或粘贴要讨论的内容。' };
@@ -315,10 +423,8 @@ export class PilotInteractions {
   }
 
   private async publish(): Promise<void> {
-    for (const request of this.admission.store.requests()) {
-      if (!request.blocked && !this.admission.store.execution(request.execution) && request.message.chatType === 'group') {
-        await this.prepareReference(request, request.message, this.config.groupContextMessages);
-      }
+    for (const request of this.admission.store.unpreparedReferences()) {
+      await this.prepareReference(request, request.message, request.message.chatType === 'group' ? this.config.groupContextMessages : 0);
     }
     await this.source.flush();
   }
@@ -336,6 +442,11 @@ export class PilotInteractions {
     return this.controlWork;
   }
 
+  followupTick(): { released: boolean } {
+    if (!this.followups || this.closing) throw new Error('Deferred follow-ups are unavailable');
+    return { released: this.followups.tick() };
+  }
+
   flush(): Promise<void> {
     if (this.closing) return Promise.resolve();
     if (this.work) return this.work;
@@ -343,14 +454,60 @@ export class PilotInteractions {
     return this.work;
   }
 
+  visualReviewAction(click: VisualReviewClick): CardResult {
+    if (this.closing || this.admission.store.maintenance.paused ||
+      !isMaintenanceOwner(this.admission.scope, this.config, { ...click, chatType: 'p2p', text: '' })) return 'rejected';
+    if (click.decision !== 'accept' && this.admission.store.unsettled().some(execution => execution.status === 'unknown')) return 'rejected';
+    this.assertVisualOwner();
+    const state = this.transport.state;
+    const result = state.transaction(() => state.visualReviews.decide(click));
+    if (result === 'accepted') void this.flush().catch(() => console.error('Visual decision is retained'));
+    return result;
+  }
+
+  private launchVisualReview(): void {
+    if (this.visualWork || this.closing || !this.persistVisualResult()) return;
+    if (this.admission.store.unsettled().some(execution => execution.status === 'unknown')) return;
+    this.assertVisualOwner();
+    const state = this.transport.state;
+    const operation = state.transaction(() => state.visualReviews.take());
+    if (!operation) return;
+    this.visualWork = (async () => {
+      let result: VisualOperationResult | undefined;
+      try {
+        result = isMaintenanceOwner(this.admission.scope, this.config, { ...operation.owner, chatType: 'p2p', id: operation.id, text: '' })
+          ? await executeVisualOperation(operation, this.workflows)
+          : { status: 'blocked', reason: 'authorization' };
+      } catch { console.error('Visual review workflow result requires inspection'); }
+      this.visualResult = { operation, result };
+      this.persistVisualResult();
+    })().finally(() => { this.visualWork = undefined; });
+  }
+
+  private persistVisualResult(): boolean {
+    if (!this.visualResult) return true;
+    try {
+      this.assertVisualOwner();
+      this.transport.state.finishVisualOperation(this.visualResult.operation, this.visualResult.result);
+      this.visualResult = undefined;
+      return true;
+    } catch {
+      console.error('Visual workflow outcome awaits ledger retry');
+      return false;
+    }
+  }
+
   private async synchronize(): Promise<void> {
     await this.viewWork;
+    await this.deliveries.idle();
     await this.tasks.idle();
     await this.permissions.idle();
     await this.browserAccess.idle();
     await this.recovery.idle();
     this.recovery.sync();
     this.queue.sync();
+    this.matters.sync();
+    this.launchVisualReview();
     if (!this.publication) this.publication = this.publish()
       .catch(() => console.error('Source publication unavailable; retained intent will be retried'))
       .finally(() => { this.publication = undefined; });
@@ -358,6 +515,7 @@ export class PilotInteractions {
     await this.permissions.publish();
     await this.transport.sync();
     await this.flushControls();
+    this.admission.store.finishTaskReplies();
     await this.transport.sync();
     for (const control of this.admission.store.controls()) this.transport.state.projectControlNotice(control);
     await this.transport.flush();
@@ -365,7 +523,10 @@ export class PilotInteractions {
 
   async recover(): Promise<void> {
     this.personalCodex.recover();
+    this.transport.state.visualReviews.recoverLaunches();
     await this.native.recover();
+    this.matters.sync();
+    this.admission.store.finishTaskReplies();
     await this.transport.sync();
   }
 
@@ -378,15 +539,23 @@ export class PilotInteractions {
     })();
   }
 
+  stopMatterRouting(): void {
+    this.matters.stopRouting();
+  }
+
   close(): Promise<void> {
     this.personalCodex.stop();
     return this.closing ??= (async () => {
       clearInterval(this.timer);
+      await this.matters.close();
       await this.startup?.catch(() => {});
       await this.work;
       await this.publication;
       await this.controlWork;
+      await this.visualWork;
+      this.persistVisualResult();
       await this.viewWork;
+      await this.deliveries.idle();
       await this.tasks.idle();
       await this.personalCodex.idle();
       await this.permissions.idle();
@@ -394,7 +563,7 @@ export class PilotInteractions {
       await this.recovery.idle();
       this.recovery.sync();
       this.queue.sync();
-      if (this.personalCodex.registry.size) await this.transport.flush();
+      this.admission.store.finishTaskReplies();
       await this.transport.close();
     })();
   }

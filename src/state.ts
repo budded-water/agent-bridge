@@ -1,11 +1,16 @@
+import { parseMatterPresentation, redactMatterPresentation, type MatterClick, type MatterPresentation } from './matter-card.js';
 import { readBrowserAccessBlocks, type BrowserAccessBlock } from './browser-access.js';
 import { parseReviewPresentation, type ReviewPresentation, type ReviewClick } from './review-card.js';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Maintenance } from './maintenance.js';
 import { openPrivateDatabase } from './private-database.js';
-import { OWNER_WITHDRAWN, type RequestRecord, type ControlRecord } from './handoff/store.js';
+import { DEFERRED_ANCHOR_CHANGED, DEFERRED_WINDOW_EXPIRED, HUB_ENDED_UNSTARTED, OWNER_WITHDRAWN, QUOTED_CONVERSATION_CHANGED, type RequestRecord, type ControlRecord } from './handoff/store.js';
 import type { JournalProjection } from './handoff/journal.js';
+import type { VisualImage } from './handoff/visual-receipt.js';
+import { VisualReviewStore } from './handoff/visual-review-store.js';
+import type { VisualOperation, VisualOperationResult, VisualReviewBinding } from './handoff/visual-review-workflow.js';
+import type { VisualAttachment } from './visual-review.js';
 import { splitReply } from './reply.js';
 import { approvalCard, approvalText, parseApproval, cardMessage, approvalReplyTarget, APPROVAL_CARD_BYTES, type ApprovalPresentation, type ApprovalClick, type ApprovalView } from './approval.js';
 import { parseTaskPresentation, redactTaskPresentation, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
@@ -18,6 +23,7 @@ export interface Delivery {
   attempts: number;
   next: number;
   replyTo?: string;
+  refundStandalone?: number;
   mentions?: string | null;
   taskId?: string;
   final?: number;
@@ -26,7 +32,16 @@ export interface Delivery {
   approvalView?: ApprovalView;
   taskView?: TaskPresentation;
   reviewCard?: ReviewPresentation;
+  matterCard?: MatterPresentation;
+  visualImages?: VisualImage[];
+  visualExpires?: number;
 }
+
+// Keep automatic retries inside Feishu's one-hour message UUID window.
+const feishuMessageDeliveryWindowMs = 55 * 60_000;
+const refundAttemptNotStarted = -1;
+
+type VisualReceiptFailure = 'target-unavailable' | 'content-rejected' | 'delivery-unconfirmed';
 
 export interface FeedbackRecord {
   task: string; message: string; chat: string; status: string;
@@ -37,12 +52,14 @@ export class State {
   private db: DatabaseSync;
   private secrets: string[];
   readonly maintenance: Maintenance;
+  readonly visualReviews: VisualReviewStore;
 
   constructor(directory: string, secrets: string[] = []) {
     this.secrets = secrets.filter(secret => secret.length > 4).sort((a, b) => b.length - a.length);
     this.db = openPrivateDatabase(directory, 'bridge.db');
     try {
       this.maintenance = new Maintenance(this.db);
+      this.visualReviews = new VisualReviewStore(this.db);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS migration_reconciliations (task TEXT PRIMARY KEY, reference TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS seen (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
@@ -78,8 +95,12 @@ export class State {
         CREATE TABLE IF NOT EXISTS task_views (id TEXT PRIMARY KEY, execution TEXT NOT NULL, delivery TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, message TEXT);
         CREATE TABLE IF NOT EXISTS projected_tasks (execution TEXT PRIMARY KEY, checkpoint TEXT, notified INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS projected_deliveries (id TEXT PRIMARY KEY, execution TEXT NOT NULL, live INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS held_live_deliveries (
+          id TEXT PRIMARY KEY REFERENCES projected_deliveries(id), held_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS relayed_controls (origin TEXT PRIMARY KEY, message TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS review_cards (id TEXT PRIMARY KEY, delivery TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, message TEXT);
+        CREATE TABLE IF NOT EXISTS matter_cards (id TEXT PRIMARY KEY, delivery TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, message TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS review_notices (review TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS native_permission_reviews (id TEXT NOT NULL, generation TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id,generation));
         CREATE TABLE IF NOT EXISTS browser_access_blocks(task TEXT NOT NULL, generation TEXT NOT NULL, item TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,generation,item));
@@ -89,6 +110,16 @@ export class State {
       `);
       if (!(this.db.prepare('PRAGMA table_info(selections)').all() as { name: string }[]).some(column => column.name === 'revision')) this.db.exec('ALTER TABLE selections ADD COLUMN revision INTEGER DEFAULT 0');
       if (!(this.db.prepare('PRAGMA table_info(routing)').all() as { name: string }[]).some(column => column.name === 'source')) this.db.exec('ALTER TABLE routing ADD COLUMN source TEXT');
+      const matterCardColumns = this.db.prepare('PRAGMA table_info(matter_cards)').all() as { name: string }[];
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_error')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_error INTEGER');
+      }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_unconfirmed')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_unconfirmed INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_expired_at')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_expired_at INTEGER');
+      }
       const taskColumns = this.db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
       if (!taskColumns.some(column => column.name === 'source')) this.db.exec('ALTER TABLE tasks ADD COLUMN source TEXT');
       if (!taskColumns.some(column => column.name === 'routed')) this.db.exec('ALTER TABLE tasks ADD COLUMN routed INTEGER DEFAULT 0');
@@ -97,12 +128,31 @@ export class State {
       if (!taskColumns.some(column => column.name === 'routing_origin')) this.db.exec('ALTER TABLE tasks ADD COLUMN routing_origin TEXT');
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
-      for (const [name, definition] of Object.entries({ reply_to: 'TEXT', mentions: 'TEXT', response_task: 'TEXT', final: 'INTEGER DEFAULT 0', prompt_id: 'TEXT', approval: 'TEXT', update_message: 'TEXT', approval_view: 'TEXT', task_view: 'TEXT', review_card: 'TEXT' })) {
+      const hasRefundAttemptWindow = outboxColumns.some(column => column.name === 'refund_attempt_started');
+      this.transaction(() => {
+        // A zero value identifies a card enqueued by a gateway without send-window tracking.
+        if (outboxColumns.some(column => column.name === 'matter_card') &&
+          this.db.prepare(`SELECT 1 FROM outbox WHERE json_extract(matter_card,'$.source')='sls-refund'
+            ${hasRefundAttemptWindow ? 'AND refund_attempt_started=0' : ''} LIMIT 1`).get()) {
+          throw new Error('Drain queued refund cards with the previous gateway before upgrading');
+        }
+        if (!hasRefundAttemptWindow) this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+        if (!outboxColumns.some(column => column.name === 'refund_retry_started')) {
+          this.db.exec(`ALTER TABLE outbox ADD COLUMN refund_retry_started INTEGER NOT NULL DEFAULT 0;
+            UPDATE outbox SET refund_retry_started=refund_attempt_started WHERE refund_attempt_started>0;`);
+        }
+      });
+      if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
+        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
+      }
+      for (const [name, definition] of Object.entries({ reply_to: 'TEXT', mentions: 'TEXT', response_task: 'TEXT', final: 'INTEGER DEFAULT 0', prompt_id: 'TEXT', approval: 'TEXT', update_message: 'TEXT', approval_view: 'TEXT', task_view: 'TEXT', review_card: 'TEXT', matter_card: 'TEXT', visual_images: 'TEXT', visual_expires: 'INTEGER', ordinary_answer: 'INTEGER NOT NULL DEFAULT 0' })) {
         if (!outboxColumns.some(column => column.name === name)) this.db.exec(`ALTER TABLE outbox ADD COLUMN ${name} ${definition}`);
       }
       this.db.exec('CREATE TABLE IF NOT EXISTS task_messages (message TEXT PRIMARY KEY, task TEXT REFERENCES tasks(id), chat TEXT)');
       if (!taskColumns.some(column => column.name === 'trigger_message')) this.db.exec('ALTER TABLE tasks ADD COLUMN trigger_message TEXT');
-      if (!(this.db.prepare('PRAGMA table_info(task_messages)').all() as {name:string}[]).some(column=>column.name==='chat')) this.db.exec('ALTER TABLE task_messages ADD COLUMN chat TEXT');
+      const messageColumns = this.db.prepare('PRAGMA table_info(task_messages)').all() as { name: string }[];
+      if (!messageColumns.some(column => column.name === 'chat')) this.db.exec('ALTER TABLE task_messages ADD COLUMN chat TEXT');
+      if (!messageColumns.some(column => column.name === 'ordinary_answer')) this.db.exec('ALTER TABLE task_messages ADD COLUMN ordinary_answer INTEGER NOT NULL DEFAULT 0');
       for (const field of ['created_at','routing_at','routed_at','execution_at','finished_at','feedback_at','delivered_at']) {
         if (!taskColumns.some(column => column.name === field)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${field} INTEGER`);
       }
@@ -120,7 +170,7 @@ export class State {
       running: count("SELECT COUNT(*) AS n FROM tasks WHERE status='running'"),
       unknown: count("SELECT COUNT(*) AS n FROM tasks WHERE status='unknown' AND NOT EXISTS(SELECT 1 FROM migration_reconciliations WHERE task=tasks.id)"),
       prompts: count("SELECT COUNT(*) AS n FROM approvals WHERE status='pending'"),
-      outbox: count('SELECT COUNT(*) AS n FROM outbox') + this.cardChanges(Date.now()).length,
+      outbox: count('SELECT COUNT(*) AS n FROM outbox WHERE NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=outbox.id)') + this.cardChanges(Date.now()).length + this.visualReviews.outstanding(),
       reactions: count('SELECT COUNT(*) AS n FROM feedback'),
       clarifications: count('SELECT COUNT(*) AS n FROM routing WHERE pending IS NOT NULL'),
       personalQueue: count('SELECT COUNT(*) AS n FROM pending_personal_queue'),
@@ -144,7 +194,8 @@ export class State {
     }
   }
 
-  projectAssignedTask(request: RequestRecord, project: string, directory: string, status: string): void {
+  projectAssignedTask(request: RequestRecord, project: string, directory: string, status: string,
+    receipt?: { matter: string; followup: boolean; routing: 'opened' | 'continued' | 'accepted' }): void {
     this.transaction(() => {
       this.db.prepare('INSERT OR IGNORE INTO sessions(id,owner,tenant,user,chat,project,directory) VALUES (?,?,?,?,?,?,?)')
         .run(request.conversation, ownerKey(request.message), request.message.tenant, request.message.user, request.message.chat, project, directory);
@@ -153,14 +204,30 @@ export class State {
         .run(request.execution, request.conversation, request.input, status, request.message.id, Date.now(), JSON.stringify(request.message));
       this.taskStatus(request.execution, status);
       if (!['queued', 'running'].includes(status)) this.db.prepare("UPDATE approvals SET status='invalidated' WHERE task=? AND status='pending'").run(request.execution);
-      if (fresh && request.blocked !== OWNER_WITHDRAWN) {
+      if (fresh && request.blocked !== OWNER_WITHDRAWN && request.blocked !== QUOTED_CONVERSATION_CHANGED &&
+        request.blocked !== HUB_ENDED_UNSTARTED && request.blocked !== DEFERRED_ANCHOR_CHANGED && request.blocked !== DEFERRED_WINDOW_EXPIRED) {
         if (request.blocked) this.send(request.message.chat, '前一个任务的结果尚未确认，当前请求没有开始。请先核对实际结果。', { replyTo: request.message.id });
-        else this.db.prepare('INSERT INTO feedback(task,message) VALUES (?,?)').run(request.execution, this.replyTarget(request.execution)!);
+        else {
+          this.db.prepare('INSERT INTO feedback(task,message,fallback) VALUES (?,?,?)')
+            .run(request.execution, this.replyTarget(request.execution)!, receipt ? 1 : 0);
+          if (receipt && !receipt.followup) {
+            const label = { opened: '已新建', continued: '已续接', accepted: '已收到' }[receipt.routing];
+            this.send(request.message.chat, label + ' · ' + receipt.matter, { replyTo: request.message.id });
+          }
+        }
+      }
+      if (request.blocked === HUB_ENDED_UNSTARTED) {
+        const id = randomUUID();
+        if (this.db.prepare('INSERT OR IGNORE INTO projected_control_notices VALUES (?,?,?)').run(request.execution, HUB_ENDED_UNSTARTED, id).changes) {
+          this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to) VALUES (?,?,?,?)').run(id, request.message.chat,
+            'Auto Loop 已结束这次调度。该任务没有取得执行授权，本轮 Codex 未启动。', request.message.id);
+        }
       }
     });
   }
 
-  projectNativeMessages(request: RequestRecord, projection: JournalProjection & { sealed: boolean; checkpoint: string | null }, verification?: string, browserNotice?: string): void {
+  projectNativeMessages(request: RequestRecord, projection: JournalProjection & { sealed: boolean; checkpoint: string | null }, verification?: string,
+    browserNotice?: string, ordinaryAnswer = false, admissionNotice?: string): void {
     this.transaction(() => {
       for (const prompt of projection.prompts) {
         this.db.prepare(`INSERT INTO approvals(id,task,method,status,created,expires,actor) VALUES (?,?,'native-projection',?,?,?,?)
@@ -169,12 +236,16 @@ export class State {
       }
       for (const row of projection.messages) {
         if (!this.db.prepare('INSERT OR IGNORE INTO projected_deliveries VALUES (?,?,?)').run(row.id, request.execution, projection.sealed ? 0 : 1).changes) {
-          if (projection.sealed) this.db.prepare('UPDATE projected_deliveries SET live=0 WHERE id=?').run(row.id);
+          if (projection.sealed) {
+            this.db.prepare('UPDATE projected_deliveries SET live=0 WHERE id=?').run(row.id);
+            if (!row.prompt_id && !row.transient) this.db.prepare('DELETE FROM held_live_deliveries WHERE id=?').run(row.id);
+          }
           continue;
         }
-        this.db.prepare(`INSERT INTO outbox(id,chat,body,reply_to,mentions,response_task,final,prompt_id,task)
-          VALUES (?,?,?,?,?,?,?,?,?)`).run(row.id, row.chat, this.redact(row.body), row.reply_to, row.mentions,
-          request.execution, row.final, row.prompt_id ? request.execution + ':' + row.prompt_id : null, row.transient ? request.execution : null);
+        this.db.prepare(`INSERT INTO outbox(id,chat,body,reply_to,mentions,response_task,final,prompt_id,task,ordinary_answer)
+          VALUES (?,?,?,?,?,?,?,?,?,?)`).run(row.id, row.chat, this.redact(row.body), row.reply_to, row.mentions,
+          request.execution, row.final, row.prompt_id ? request.execution + ':' + row.prompt_id : null, row.transient ? request.execution : null,
+          ordinaryAnswer && row.final && row.ordinary_answer && row.chat === request.message.chat ? 1 : 0);
         if (row.approval) {
           const p = this.redactApproval(row.approval);
           this.db.prepare('UPDATE outbox SET approval=? WHERE id=?').run(JSON.stringify(p), row.id);
@@ -192,6 +263,10 @@ export class State {
           .run('browser-access/' + request.execution, 'observed', randomUUID()).changes) {
           this.send(request.message.chat, browserNotice, { taskId: request.execution, replyTo: this.replyTarget(request.execution) });
         }
+        if (admissionNotice && this.db.prepare('INSERT OR IGNORE INTO projected_control_notices VALUES (?,?,?)')
+          .run('native-prestart/' + request.execution, 'interrupted', randomUUID()).changes) {
+          this.send(request.message.chat, admissionNotice, { replyTo: request.message.id });
+        }
         this.db.prepare('UPDATE projected_tasks SET checkpoint=? WHERE execution=?').run(projection.checkpoint, request.execution);
       }
     });
@@ -201,7 +276,7 @@ export class State {
     return Boolean(this.db.prepare("SELECT 1 FROM projected_control_notices WHERE origin=? AND status='observed'").get('verification/' + execution));
   }
 
-  projectControlNotice(control: ControlRecord): void {
+  projectControlNotice(control: Pick<ControlRecord, 'origin' | 'message' | 'result'> & { status: string }): void {
     this.transaction(() => {
       if (!control.result || !['unknown', 'dispatching'].includes(control.status)) {
         this.db.prepare(`DELETE FROM outbox WHERE id IN (SELECT id FROM projected_control_notices WHERE origin=? AND status IN ('unknown','dispatching'))`).run(control.origin);
@@ -246,6 +321,85 @@ export class State {
     return Boolean(this.db.prepare('SELECT 1 FROM projected_tasks WHERE execution=? AND checkpoint IS NOT NULL').get(execution));
   }
 
+  visualReceipt(execution: string, evidence: string): { delivery: string; status: 'registered' | VisualReceiptFailure } | undefined {
+    const origin = 'visual-receipt/' + execution + '/' + evidence;
+    const prior = this.db.prepare('SELECT id,status FROM projected_control_notices WHERE origin=?').get(origin);
+    if (prior) return { delivery: String(prior.id), status: prior.status === 'observed' ? 'registered' : prior.status as VisualReceiptFailure };
+  }
+
+  projectVisualReceipt(request: RequestRecord, receipt: { evidence: string; body: string; images: VisualImage[]; binding?: VisualReviewBinding }): NonNullable<ReturnType<State['visualReceipt']>> {
+    return this.transaction(() => {
+      const origin = 'visual-receipt/' + request.execution + '/' + receipt.evidence;
+      const prior = this.visualReceipt(request.execution, receipt.evidence);
+      if (prior) return prior;
+      const id = randomUUID();
+      const images = receipt.images.map(image => ({ ...image, caption: this.redact(image.caption) }));
+      this.db.prepare('INSERT INTO projected_control_notices VALUES (?,?,?)').run(origin, 'observed', id);
+      this.db.prepare('INSERT INTO projected_deliveries VALUES (?,?,0)').run(id, request.execution);
+      if (receipt.binding) this.visualReviews.register(id, request.message, this.redact(receipt.body), receipt.binding);
+      const deadline = Date.now() + feishuMessageDeliveryWindowMs;
+      this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_images,visual_expires) VALUES (?,?,?,?,?,1,?,?)')
+        .run(id, request.message.chat, this.redact(receipt.body), request.message.id, request.execution, JSON.stringify(images), deadline);
+      return { delivery: id, status: 'registered' };
+    });
+  }
+
+  finishVisualOperation(operation: VisualOperation, result?: VisualOperationResult): void {
+    this.transaction(() => {
+      if (this.visualReviews.finish(operation, result) === 'merged') this.projectVisualMergeNotice(operation.id);
+    });
+  }
+
+  reconcileVisualOperation(id: string, inspection: Record<string, unknown>) {
+    return this.transaction(() => {
+      const result = this.visualReviews.reconcile(id, inspection);
+      if (result.phase === 'merged') this.projectVisualMergeNotice(id);
+      return result;
+    });
+  }
+
+  private projectVisualMergeNotice(card: string): void {
+    const source = this.projectedDelivery(card);
+    if (!source) return;
+    const id = randomUUID();
+    const notice = this.visualReviews.registerMergeNotice(card, id);
+    if (!notice) return;
+    this.db.prepare('INSERT INTO projected_deliveries VALUES (?,?,0)').run(id, source.execution);
+    this.db.prepare('INSERT INTO projected_control_notices VALUES (?,?,?)').run('visual-merge-notice/' + card, 'observed', id);
+    this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_expires) VALUES (?,?,?,?,?,1,?)')
+      .run(id, notice.chat, `已合并 · ${notice.repository} PR #${notice.pullRequest} · ${notice.mergeCommit.slice(0, 12)}
+接下来要部署或发版吗？`,
+        notice.message, source.execution, Date.now() + feishuMessageDeliveryWindowMs);
+  }
+
+  saveVisualImages(delivery: string, images: VisualImage[]): void {
+    this.db.exec('PRAGMA secure_delete=ON');
+    this.db.prepare('UPDATE outbox SET visual_images=? WHERE id=?').run(JSON.stringify(images), delivery);
+  }
+
+  visualReceiptFailed(delivery: string, status: VisualReceiptFailure): void {
+    this.db.exec('PRAGMA secure_delete=ON');
+    this.transaction(() => {
+      this.db.prepare("UPDATE projected_control_notices SET status=? WHERE id=? AND status='observed'").run(status, delivery);
+      this.db.prepare('DELETE FROM outbox WHERE id=?').run(delivery);
+    });
+  }
+
+  private expireVisualDeliveries(now: number): void {
+    const expired = 'SELECT id FROM outbox WHERE (visual_images IS NOT NULL OR visual_expires IS NOT NULL) AND COALESCE(visual_expires,0)<=?';
+    if (!this.db.prepare(expired + ' LIMIT 1').get(now)) return;
+    this.db.exec('PRAGMA secure_delete=ON');
+    this.transaction(() => {
+      this.db.prepare("UPDATE projected_control_notices SET status='delivery-unconfirmed' WHERE id IN (" + expired + ')').run(now);
+      this.db.prepare('DELETE FROM outbox WHERE id IN (' + expired + ')').run(now);
+    });
+  }
+
+  hubTerminalNoticeProjected(execution: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM projected_control_notices WHERE origin=? AND status=?')
+      .get(execution, HUB_ENDED_UNSTARTED));
+  }
+
   projectAdmissionNotice(request: RequestRecord, body: string): void {
     this.transaction(() => {
       if (this.db.prepare('UPDATE projected_tasks SET notified=1 WHERE execution=? AND notified=0').run(request.execution).changes) {
@@ -256,6 +410,11 @@ export class State {
 
   projectedDelivery(id: string): { execution: string; live: number } | undefined {
     return this.db.prepare('SELECT execution,live FROM projected_deliveries WHERE id=?').get(id) as { execution: string; live: number } | undefined;
+  }
+
+  holdLiveDelivery(id: string): void {
+    this.db.prepare(`INSERT OR IGNORE INTO held_live_deliveries
+      SELECT p.id,? FROM projected_deliveries p JOIN outbox o ON o.id=p.id WHERE p.id=? AND p.live=1`).run(Date.now(), id);
   }
 
   beginRelayedControl(message: IncomingMessage, target: NativeControlTarget): { fresh: boolean; status: ControlDisposition } {
@@ -273,6 +432,10 @@ export class State {
 
   relayedControlResult(message: IncomingMessage, status: ControlDisposition): void {
     this.db.prepare('UPDATE relayed_controls SET status=? WHERE origin=?').run(status, JSON.stringify([message.tenant, message.id]));
+  }
+
+  hasSeen(message: Pick<IncomingMessage, 'tenant' | 'id'>): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM seen WHERE tenant=? AND id=?').get(message.tenant, message.id));
   }
 
   remember(message: IncomingMessage): boolean {
@@ -446,6 +609,13 @@ export class State {
       WHERE sessions.owner=? AND (tasks.trigger_message=? OR feedback.message=? OR (task_messages.message=? AND task_messages.chat=sessions.chat)) LIMIT 1`).get(owner,message,message,message) as {id:string}|undefined)?.id;
   }
 
+  confirmedAnswer(message: IncomingMessage): string | undefined {
+    if (!message.parentId || message.chatType !== 'p2p') return;
+    return (this.db.prepare(`SELECT m.task FROM task_messages m JOIN tasks t ON t.id=m.task JOIN sessions s ON s.id=t.session
+      WHERE m.message=? AND m.ordinary_answer=1 AND m.chat=? AND s.owner=?`)
+      .get(message.parentId, message.chat, ownerKey(message)) as { task: string } | undefined)?.task;
+  }
+
   latest(session: string): { status: string; input: string } | undefined {
     return this.db.prepare(`SELECT status,input FROM tasks WHERE ((routing_origin IS NULL OR routed=1) AND session=?) OR (routed=0 AND routing_origin=?) ORDER BY sequence DESC LIMIT 1`).get(session,session) as {status:string;input:string}|undefined;
   }
@@ -494,6 +664,18 @@ export class State {
   }
 
   send(chat: string, body: string, options: DeliveryOptions = {}): void {
+    if (options.matterCard) {
+      const p = parseMatterPresentation(redactMatterPresentation(options.matterCard, text => this.redact(text)));
+      if (p.chat !== chat) throw Error('Matter presentation target differs');
+      const insert = () => {
+        const id = randomUUID();
+        this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,matter_card,refund_attempt_started) VALUES (?,?,?,?,?,?)')
+          .run(id, chat, p.text, options.replyTo ?? null, JSON.stringify(p), p.source === 'sls-refund' ? refundAttemptNotStarted : 0);
+        this.db.prepare('INSERT INTO matter_cards(id,delivery,payload) VALUES (?,?,?)').run(p.id, id, JSON.stringify(p));
+      };
+      if (this.db.isTransaction) insert(); else this.transaction(insert);
+      return;
+    }
     if (options.reviewCard) {
       const p = parseReviewPresentation({ ...options.reviewCard, text: this.redact(options.reviewCard.text) }), id = randomUUID();
       if (p.chat !== chat) throw Error('Review presentation target differs');
@@ -533,13 +715,55 @@ export class State {
     }
     // Split before persistence so each part retains its UUID across delivery retries.
     for (const part of splitReply(this.redact(body))) {
-      this.db.prepare('INSERT INTO outbox (id, chat, body, reply_to, mentions, response_task, final, prompt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(randomUUID(), chat, part, options.replyTo ?? null, options.mentions?.length ? JSON.stringify(options.mentions) : null, options.taskId ?? null, options.final ? 1 : 0, options.promptId ?? null);
+      this.db.prepare(`INSERT INTO outbox(id,chat,body,reply_to,mentions,response_task,final,prompt_id,ordinary_answer)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(randomUUID(), chat, part, options.replyTo ?? null, options.mentions?.length ? JSON.stringify(options.mentions) : null,
+        options.taskId ?? null, options.final ? 1 : 0, options.promptId ?? null, options.final && options.answer ? 1 : 0);
     }
   }
 
   redact(body: string): string {
     for (const secret of this.secrets) body = body.split(secret).join('[redacted]');
     return body;
+  }
+
+  private confirmedMatter(message: string, actor: Pick<MatterClick, 'tenant' | 'user' | 'chat'>): MatterPresentation | undefined {
+    const row = this.db.prepare('SELECT payload FROM matter_cards WHERE message=?').get(message) as { payload: string } | undefined;
+    if (!row) return;
+    const p = parseMatterPresentation(JSON.parse(row.payload));
+    return p.tenant === actor.tenant && p.user === actor.user && p.chat === actor.chat ? p : undefined;
+  }
+
+  matterCard(click: MatterClick): MatterPresentation | undefined {
+    const p = this.confirmedMatter(click.message, click);
+    return p?.id === click.id && p.choices.some(c => c.id === click.choice) ? p : undefined;
+  }
+
+  enqueueRefundMatter(card: MatterPresentation, replyTo?: string): void {
+    if (card.source !== 'sls-refund') throw Error('Expected refund incident card');
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT payload FROM matter_cards WHERE id=?').get(card.id) as { payload: string } | undefined;
+      if (!row) return this.send(card.chat, card.text, { matterCard: card, replyTo });
+      const previous = parseMatterPresentation(JSON.parse(row.payload));
+      if (previous.source !== card.source || previous.anchor !== card.anchor || previous.tenant !== card.tenant ||
+        previous.user !== card.user || previous.chat !== card.chat) throw Error('Refund card identity conflicts');
+    });
+  }
+
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    if (!message.parentId || this.hasSeen({ tenant: message.tenant, id: message.parentId }) ||
+      this.confirmedMatter(message.parentId, message)) return;
+    const row = this.db.prepare(`SELECT CASE WHEN o.id IS NULL THEN 'settled' ELSE 'pending' END AS status
+      FROM matter_cards m LEFT JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
+      AND (m.refund_delivery_unconfirmed=1 OR o.refund_attempt_started>0)
+      AND json_extract(m.payload,'$.source')='sls-refund' AND json_extract(m.payload,'$.tenant')=?
+      AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=?
+      ORDER BY o.id IS NULL LIMIT 1`).get(message.tenant, message.user, message.chat) as { status: 'pending' | 'settled' } | undefined;
+    return row?.status;
+  }
+
+  matterReference(message: IncomingMessage): MatterPresentation | undefined {
+    const card = message.parentId ? this.confirmedMatter(message.parentId, message) : undefined;
+    return card?.anchor ? card : undefined;
   }
 
   taskView(click: TaskRefreshClick): TaskPresentation | undefined {
@@ -602,32 +826,82 @@ export class State {
     });
   }
 
-  pending(now = Date.now()): Delivery[] {
+  pending(now = Date.now(), visual = false): Delivery[] {
+    if (visual) this.expireVisualDeliveries(now);
+    else this.expireRefundDeliveries(now);
     this.queueCardUpdates(Date.now());
     // A delayed status must never appear after its task has finished.
     this.db.prepare(`DELETE FROM outbox WHERE task IS NOT NULL AND task IN
       (SELECT id FROM tasks WHERE status NOT IN ('queued','running'))`).run();
     this.db.prepare(`DELETE FROM outbox WHERE prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?))`).run(Date.now());
-    // Preserve message ordering within each chat, even if its first message is backing off.
-    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo, mentions, response_task AS taskId, final, approval,
-      update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard FROM outbox AS current WHERE next<=?
-      AND NOT EXISTS (SELECT 1 FROM outbox AS previous WHERE previous.chat=current.chat AND previous.sequence<current.sequence)
-      ORDER BY sequence LIMIT 20`).all(now) as unknown as (Omit<Delivery, 'approval' | 'taskView'> & { approval: string | null; taskView: string | null })[];
+    // Refund cards preserve incident order while ordinary chat delivery can proceed.
+    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo,
+      refund_reply_standalone AS refundStandalone, mentions, response_task AS taskId, final, approval,
+      update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard, matter_card AS matterCard,
+      visual_images AS visualImages, visual_expires AS visualExpires FROM outbox AS current WHERE next<=?
+      AND (current.visual_images IS NOT NULL OR current.visual_expires IS NOT NULL)=?
+      AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=current.id)
+      AND NOT EXISTS (SELECT 1 FROM outbox AS previous WHERE previous.chat=current.chat AND previous.sequence<current.sequence
+        AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=previous.id)
+        AND ((previous.visual_images IS NULL AND previous.visual_expires IS NULL
+          AND (json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'
+            OR (json_extract(current.matter_card,'$.source')='sls-refund'
+              AND json_extract(previous.matter_card,'$.anchor')=json_extract(current.matter_card,'$.anchor'))))
+          OR (? AND previous.next<=?)))
+      ORDER BY sequence LIMIT 20`).all(now, Number(visual), Number(visual), now) as unknown as (Omit<Delivery, 'approval' | 'taskView' | 'visualImages'> & { approval: string | null; taskView: string | null; visualImages: string | null })[];
     return rows.map(row => ({ ...row, approval: row.approval ? parseApproval(JSON.parse(row.approval)) : undefined,
-      reviewCard: row.reviewCard ? parseReviewPresentation(JSON.parse(row.reviewCard as unknown as string)) : undefined, taskView: row.taskView ? parseTaskPresentation(JSON.parse(row.taskView)) : undefined }));
+      reviewCard: row.reviewCard ? parseReviewPresentation(JSON.parse(row.reviewCard as unknown as string)) : undefined, taskView: row.taskView ? parseTaskPresentation(JSON.parse(row.taskView)) : undefined,
+      matterCard: row.matterCard ? parseMatterPresentation(JSON.parse(row.matterCard as unknown as string)) : undefined,
+      visualImages: row.visualImages ? JSON.parse(row.visualImages) as VisualImage[] : undefined }));
   }
 
   deliveryReady(id: string): boolean {
+    if (this.db.prepare('SELECT 1 FROM held_live_deliveries WHERE id=?').get(id)) return false;
     // Recheck each selected status just before HTTP; another chat may have
     // blocked delivery while this task finished. In-flight requests cannot be recalled.
-    const current = this.db.prepare(`SELECT 1 FROM outbox WHERE id=? AND (task IS NULL OR EXISTS
-      (SELECT 1 FROM tasks WHERE tasks.id=outbox.task AND tasks.status IN ('queued','running'))) AND (prompt_id IS NULL OR EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?)))`).get(id,Date.now());
+    const now = Date.now();
+    const current = this.db.prepare(`SELECT visual_expires FROM outbox WHERE id=? AND (task IS NULL OR EXISTS
+      (SELECT 1 FROM tasks WHERE tasks.id=outbox.task AND tasks.status IN ('queued','running'))) AND (prompt_id IS NULL OR EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?)))`).get(id,now) as { visual_expires: number | null } | undefined;
+    if (current?.visual_expires != null && current.visual_expires <= now) {
+      this.visualReceiptFailed(id, 'delivery-unconfirmed');
+      return false;
+    }
     if (!current) this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
     return Boolean(current);
   }
 
-  delivered(id: string, message?: string): void {
-    const card = this.db.prepare('SELECT update_message,approval_view,task_view,review_card FROM outbox WHERE id=?').get(id) as { update_message: string | null; approval_view: string | null; task_view: string | null; review_card: string | null } | undefined;
+  delivered(id: string, message?: string, visualImages?: VisualAttachment[]): void {
+    const card = this.db.prepare(`SELECT update_message,approval_view,task_view,review_card,matter_card,response_task,chat,
+      ordinary_answer AND EXISTS(SELECT 1 FROM projected_deliveries WHERE projected_deliveries.id=outbox.id) AS ordinary_answer
+      FROM outbox WHERE id=?`).get(id) as {
+      update_message: string | null; approval_view: string | null; task_view: string | null; review_card: string | null; matter_card: string | null;
+      ordinary_answer: number; response_task: string | null; chat: string;
+    } | undefined;
+    if (card?.ordinary_answer && card.response_task) {
+      if (!message) throw new Error('Answer delivery has no confirmed message ID');
+      this.transaction(() => {
+        const saved = this.db.prepare(`INSERT INTO task_messages(message,task,chat,ordinary_answer) VALUES (?,?,?,1)
+          ON CONFLICT(message) DO UPDATE SET ordinary_answer=1
+          WHERE task=excluded.task AND chat=excluded.chat AND ordinary_answer=1`)
+          .run(message, card.response_task, card.chat);
+        if (!saved.changes) throw new Error('Answer delivery identity changed');
+        if (visualImages) this.visualReviews.delivered(id, message, visualImages);
+        else this.visualReviews.mergeNoticeDelivered(id, message);
+        this.db.prepare('UPDATE tasks SET delivered_at=COALESCE(delivered_at,?) WHERE id=?').run(Date.now(), card.response_task);
+        this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
+      });
+      return;
+    }
+    if (card?.matter_card) {
+      if (!message) throw new Error('Matter card delivery has no confirmed message ID');
+      this.transaction(() => {
+        const updated = this.db.prepare(`UPDATE matter_cards SET message=? WHERE delivery=? AND (message IS NULL OR message=?)`)
+          .run(message, id, message);
+        if (!updated.changes) throw new Error('Matter card delivery identity changed');
+        this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
+      });
+      return;
+    }
     if (card?.review_card) {
       if (message) this.db.prepare('UPDATE review_cards SET message=COALESCE(message,?) WHERE delivery=?').run(message, id);
     }
@@ -699,11 +973,62 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  retry(delivery: Delivery): void {
+  prepareRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore?: number } {
+    const row = this.db.prepare('SELECT refund_attempt_started AS attempt,refund_retry_started AS started FROM outbox WHERE id=?')
+      .get(delivery) as { attempt: number; started: number } | undefined;
+    if (!row) throw new Error('Refund card delivery is no longer queued');
+    return { earlierUnconfirmed: row.attempt > 0, deliverBefore: row.started ? row.started + feishuMessageDeliveryWindowMs : undefined };
+  }
+
+  recordRefundDeliveryDispatch(delivery: string): void {
+    const now = Date.now();
+    const marked = this.db.prepare(`UPDATE outbox SET
+      refund_attempt_started=CASE WHEN refund_attempt_started>0 THEN refund_attempt_started ELSE ? END,
+      refund_retry_started=CASE WHEN refund_retry_started>0 THEN refund_retry_started ELSE ? END WHERE id=?`).run(now, now, delivery);
+    if (!marked.changes) throw new Error('Refund card delivery is no longer queued');
+  }
+
+  switchRefundReplyToStandalone(delivery: string, providerCode: number): void {
+    this.transaction(() => {
+      const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=? WHERE id=?')
+        .run(refundAttemptNotStarted, delivery);
+      if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL').run(providerCode, delivery);
+    });
+  }
+
+  settleRefundDeliveryRefusal(delivery: string, providerCode: number, earlierUnconfirmed: boolean): void {
+    this.transaction(() => {
+      const recorded = this.db.prepare(`UPDATE matter_cards SET refund_delivery_error=?, refund_delivery_unconfirmed=?
+        WHERE delivery=? AND message IS NULL`).run(providerCode, Number(earlierUnconfirmed), delivery);
+      if (!recorded.changes) throw new Error('Refund recheck card is no longer queued');
+      this.db.prepare('DELETE FROM outbox WHERE id=?').run(delivery);
+    });
+  }
+
+  private expireRefundDeliveries(now: number): void {
+    const cutoff = now - feishuMessageDeliveryWindowMs;
+    const expired = 'SELECT id FROM outbox WHERE refund_retry_started>0 AND refund_retry_started<=?';
+    this.transaction(() => {
+      this.db.prepare(`UPDATE matter_cards SET refund_delivery_expired_at=?,
+        refund_delivery_unconfirmed=(SELECT refund_attempt_started>0 FROM outbox WHERE id=matter_cards.delivery)
+        WHERE delivery IN (${expired}) AND message IS NULL`).run(now, cutoff);
+      this.db.prepare(`DELETE FROM outbox WHERE id IN (${expired})`).run(cutoff);
+    });
+  }
+
+  retry(delivery: Delivery, refundRefusal?: { code: number; earlierUnconfirmed: boolean }): void {
     const attempts = delivery.attempts + 1;
-    this.db.prepare('UPDATE outbox SET attempts=?, next=? WHERE id=?').run(
-      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), delivery.id,
-    );
+    const postpone = () => this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
+      refund_attempt_started=CASE WHEN ? THEN ? ELSE refund_attempt_started END WHERE id=?`).run(
+      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)),
+      Number(refundRefusal?.earlierUnconfirmed === false), refundAttemptNotStarted, delivery.id);
+    if (!refundRefusal) { postpone(); return; }
+    this.transaction(() => {
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL')
+        .run(refundRefusal.code, delivery.id);
+      postpone();
+    });
   }
 
   reviewCard(click: ReviewClick): ReviewPresentation | undefined {

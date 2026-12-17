@@ -1,12 +1,24 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { matterCard, normalizeMatterClick, refundRecheckMinutes, type MatterClick } from './matter-card.js';
+import { mkdtemp, open, rm, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { reviewCard, normalizeReviewClick, type ReviewPresentation, type ReviewHandler } from './review-card.js';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { attachImages, contextText, mentionText, postRows } from './chat-images.js';
-import { MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
+import { MAX_CONTEXT_IMAGES, MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
+import { naturalControl } from './ux.js';
 import { RECEIVED_EMOJI, type ReactionPort } from './feedback.js';
-import { markdownPost, notificationPost, safeMentionText } from './reply.js';
-import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions } from './types.js';
+import { markdownPost, notificationPost, RefundCardRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
+import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions, type FileAttachment } from './types.js';
 import { approvalCard, normalizeApprovalClick, type ApprovalPresentation, type ApprovalView, type ApprovalClick, type CardResult } from './approval.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
+import { visualReceiptCard } from './visual-receipt-card.js';
+import { normalizeVisualReviewClick, type VisualAttachment, type VisualReviewClick, type VisualReviewView } from './visual-review.js';
+
+function assertDeliveryWindow(deliverBefore?: number): void {
+  if (deliverBefore !== undefined && Date.now() >= deliverBefore) throw Error('Feishu delivery window expired');
+}
 
 function queryPost(body: Record<string, unknown>): string | undefined {
   const { title, rows } = postRows(body);
@@ -26,6 +38,35 @@ function queryPost(body: Record<string, unknown>): string | undefined {
   return /^\/(?:tasks(?:\s+[1-9][0-9]{0,5})?|rules|reviews|(?:task|review)\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(text) ? text : undefined;
 }
 
+function imageTaskPost(body: Record<string, unknown>, messageId: string): { text: string; imageKeys: string[] } | undefined {
+  const { title, rows } = postRows(body);
+  if (!/^om_[\w-]{1,200}$/.test(messageId) || rows.length > 100) return;
+  const lines: string[] = [];
+  const keys = new Set<string>();
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length > 100) return;
+    let line = '';
+    for (const value of row) {
+      const part = record(value);
+      if (part.tag === 'img') {
+        const key = string(part.image_key);
+        if (!/^img_[\w-]{1,200}$/.test(key)) return;
+        keys.add(key);
+        if (keys.size > MAX_CONTEXT_IMAGES) return;
+      } else if (['text', 'md', 'code_block'].includes(string(part.tag)) && typeof part.text === 'string') line += part.text;
+      else if (part.tag === 'a' && typeof part.text === 'string' && /^https?:\/\/[^\s]{1,2048}$/i.test(string(part.href))) {
+        line += part.text === part.href ? part.text : part.text + ' (' + part.href + ')';
+      } else return;
+    }
+    lines.push(line);
+  }
+  const prose = lines.join('\n').trim();
+  const text = [title.trim(), prose].filter(Boolean).join('\n');
+  if (!prose || !keys.size || text.length > 30_000 || prose.startsWith('/') || text.startsWith('/') ||
+    naturalControl(prose) === 'stop' || naturalControl(text) === 'stop') return;
+  return { text, imageKeys: [...keys] };
+}
+
 export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMessage | undefined {
   // EventDispatcher flattens the v2 header and event into its callback argument.
   const event = record(value);
@@ -36,8 +77,14 @@ export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMe
   try { content = record(JSON.parse(string(message.content))); }
   catch { return; }
   const progress = message.message_type === 'post' && message.chat_type === 'p2p' ? queryPost(content) : undefined;
-  const unsupported = message.message_type !== 'text' && !progress ? string(message.message_type) || '未知格式' : undefined;
-  let text = unsupported ? '不支持的消息格式' : progress ?? string(content.text);
+  const imageTask = message.message_type === 'post' && message.chat_type === 'p2p' ? imageTaskPost(content, string(message.message_id)) : undefined;
+  const fileKey = string(content.file_key);
+  const fileName = string(content.file_name).replace(/[\p{C}]/gu, '').trim().slice(0, 240);
+  const messageId = string(message.message_id);
+  const attachment = message.message_type === 'file' && message.chat_type === 'p2p' && /^om_[\w-]{1,200}$/.test(messageId) &&
+    /^file_[\w-]{1,200}$/.test(fileKey) ? { messageId, key: fileKey, name: fileName || 'attachment' } : undefined;
+  const unsupported = message.message_type !== 'text' && !progress && !imageTask && !attachment ? string(message.message_type) || '未知格式' : undefined;
+  let text = unsupported ? '不支持的消息格式' : progress ?? imageTask?.text ?? (attachment ? '[文件附件]' : string(content.text));
   if (message.chat_type === 'group') {
     if (!botOpenId || !Array.isArray(message.mentions)) return;
     const mentions = message.mentions.map(record).filter(mention =>
@@ -58,6 +105,8 @@ export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMe
     chat: string(message.chat_id), id: string(message.message_id), text,
     chatType: message.chat_type as 'p2p' | 'group',
     ...(members.length ? { mentions: members } : {}),
+    ...(imageTask ? { imageKeys: imageTask.imageKeys } : {}),
+    ...(attachment ? { attachment } : {}),
     ...(unsupported ? { unsupported } : {}),
     ...(message.create_time ? { createTime: string(message.create_time) } : {}),
     ...(message.parent_id ? { parentId: string(message.parent_id) } : {}),
@@ -69,17 +118,28 @@ export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMe
 
 function reactionGone(value: unknown): boolean {
   const error = record(value);
-  const code = error.code ?? record(record(error.response).data).code;
+  const code = record(record(error.response).data).code ?? error.code;
   return [230110, 231003, 231011].includes(Number(code));
 }
 
 export const FEISHU_START_TIMEOUT_MS = 30_000;
 export const FEISHU_HANDSHAKE_TIMEOUT_MS = 10_000;
 
+// Documented IM send/reply refusals and platform request limits. A missing
+// source and an in-progress reply take separate paths.
+const rejectedRefundReplies = new Set([
+  230001, 230002, 230006, 230013, 230015, 230017, 230018, 230019, 230020,
+  230022, 230025, 230027, 230028, 230029, 230034, 230035, 230036, 230038,
+  230050, 230053, 230054, 230055, 230071, 230072, 230075, 230099, 230111, 232009,
+  99991400, 99991401, 99991403,
+]);
+const rejectedRefundPayloads = new Set([230001, 230002, 230022, 230025, 230028, 230054, 230055, 230099]);
+
 const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
 export class Feishu implements ContextPort, ReactionPort {
   private client: lark.Client;
+  private readonly deliveryWindow = new AsyncLocalStorage<{ deadline?: number; recordRefundDispatch?: () => void }>();
   private socket: lark.WSClient;
   private enableGroups: boolean;
   private imageLimit: number;
@@ -93,7 +153,23 @@ export class Feishu implements ContextPort, ReactionPort {
     this.imageLimit = imageLimit;
     this.enableGroups = enableGroups;
     lark.defaultHttpInstance.defaults.timeout = 10_000;
-    this.client = new lark.Client({ ...credentials, domain: lark.Domain.Feishu, logger: silentLogger });
+    type SdkHttpInstance = NonNullable<ConstructorParameters<typeof lark.Client>[0]['httpInstance']>;
+    // The SDK's default Axios interceptor unwraps the response type.
+    const sdkHttp = lark.defaultHttpInstance as unknown as SdkHttpInstance;
+    const httpInstance: SdkHttpInstance = Object.create(sdkHttp);
+    httpInstance.request = request => {
+      const tracking = this.deliveryWindow.getStore();
+      if (!tracking || (tracking.deadline === undefined && !tracking.recordRefundDispatch)) return sdkHttp.request(request);
+      // The SDK awaits tenant authentication before dispatch. Redirects would
+      // allow the HTTP client to issue a second POST after this check.
+      assertDeliveryWindow(tracking.deadline);
+      if (request.method === 'POST' && /\/open-apis\/im\/v1\/messages(?:\/[^/]+\/reply)?$/.test(request.url ?? '')) {
+        tracking.recordRefundDispatch?.();
+      }
+      const bounded = { ...request, maxRedirects: 0 };
+      return sdkHttp.request(bounded);
+    };
+    this.client = new lark.Client({ ...credentials, domain: lark.Domain.Feishu, logger: silentLogger, httpInstance });
     this.socket = new lark.WSClient({
       ...credentials, domain: lark.Domain.Feishu, logger: silentLogger,
       handshakeTimeoutMs: FEISHU_HANDSHAKE_TIMEOUT_MS,
@@ -118,7 +194,8 @@ export class Feishu implements ContextPort, ReactionPort {
   }
 
   async start(receive: (message: IncomingMessage) => void, cardAction?: (click: ApprovalClick) => CardResult,
-    taskAction?: (click: TaskRefreshClick) => CardResult, reviewAction?: ReviewHandler): Promise<void> {
+    taskAction?: (click: TaskRefreshClick) => CardResult, reviewAction?: ReviewHandler, matterAction?: (click: MatterClick) => CardResult,
+    visualAction?: (click: VisualReviewClick) => CardResult): Promise<void> {
     if (this.closed || this.startup) throw new Error('Feishu connection cannot be started');
     let botOpenId: string | undefined;
     if (this.enableGroups) {
@@ -138,16 +215,25 @@ export class Feishu implements ContextPort, ReactionPort {
             let result: CardResult = 'rejected';
             const review = normalizeReviewClick(data, this.appId);
             const refresh = normalizeTaskRefresh(data, this.appId);
+            const matter = normalizeMatterClick(data, this.appId);
+            const visual = normalizeVisualReviewClick(data, this.appId);
             try {
-              if (review && reviewAction && !this.closed) result = reviewAction(review);
+              if (visual && visualAction && !this.closed) result = visualAction(visual);
+              else if (matter && matterAction && !this.closed) result = matterAction(matter);
+              else if (review && reviewAction && !this.closed) result = reviewAction(review);
               else if (refresh && taskAction && !this.closed) result = taskAction(refresh);
               else {
                 const click = normalizeApprovalClick(data, this.appId);
                 if (click && cardAction && !this.closed) result = cardAction(click);
               }
             } catch { console.error('Card decision could not be confirmed'); }
+            if (matter?.recheck) return { toast: { type: result === 'rejected' ? 'warning' : 'info', content:
+              result === 'accepted' ? '已预约约 ' + refundRecheckMinutes + ' 分钟后复查。'
+                : result === 'duplicate' ? '这张卡片已预约过复查。' : '当前无法预约，请核对卡片或稍后再试。' } };
             return { toast: { type: result === 'rejected' ? 'warning' : 'info', content: result === 'rejected'
-              ? '请求可能已处理、过期或尚未核实，请查看任务状态。' : refresh ? '正在读取任务进度。' : '已收到本次确认，正在核对请求状态。' } };
+              ? '请求可能已处理、过期或尚未核实，请查看任务状态。' : visual ?
+                (result === 'duplicate' ? '此决定已记录，请查看卡片状态。' : '已记录本次决定，请查看卡片进度。')
+                : refresh ? '正在读取任务进度。' : matter ? '已确认事项选择。' : '已收到本次确认，正在核对请求状态。' } };
           },
         }),
       }).catch(() => this.connectionFailed());
@@ -171,22 +257,85 @@ export class Feishu implements ContextPort, ReactionPort {
   }
 
   async send(chat: string, text: string, idempotencyKey: string, options: DeliveryOptions = {}): Promise<string | void> {
+    if (options.visualImages && !options.replyTo) throw new ReplyTargetUnavailable('Visual receipt requires the original message');
     const styled = markdownPost(safeMentionText(text)).zh_cn.content[0]![0]!.text;
-    const content = JSON.stringify(options.reviewCard ? reviewCard(options.reviewCard) : options.taskView ? taskCard(options.taskView) : options.approval ? approvalCard(options.approval) : notificationPost(styled,options.mentions ?? []));
-    const msg_type = options.approval || options.taskView || options.reviewCard ? 'interactive' : 'post';
-    if (options.replyTo) {
-      const response = await this.client.im.v1.message.reply({ path: { message_id: options.replyTo }, data: { msg_type, content, uuid: idempotencyKey } }).catch(error => {
+    const card = options.matterCard ? matterCard(options.matterCard)
+      : options.reviewCard ? reviewCard(options.reviewCard)
+      : options.taskView ? taskCard(options.taskView)
+      : options.approval ? approvalCard(options.approval)
+      : options.visualImages ? visualReceiptCard(text, options.visualImages, options.visualReview) : undefined;
+    let content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
+    const msg_type = card ? 'interactive' : 'post';
+    const { replyTo, deliverBefore } = options;
+    const refundCard = options.matterCard?.source === 'sls-refund';
+    const refundRecheck = Boolean(replyTo && refundCard);
+    const checkRefundRejection = (code?: number) => {
+      // Explicit provider refusals prove that this attempt did not deliver a card.
+      if (refundCard && code !== undefined && rejectedRefundReplies.has(code)) {
+        throw new RefundCardRejected(code, rejectedRefundPayloads.has(code));
+      }
+    };
+    if (replyTo && !(refundRecheck && options.refundStandalone)) {
+      const attempt = options.prepareRefundDeliveryAttempt?.();
+      const deadline = attempt?.deliverBefore ?? deliverBefore;
+      assertDeliveryWindow(deadline);
+      const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
+        this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
-        if ([230011,230110].includes(code)) return {code,data:undefined};
+        checkRefundRejection(code);
+        if ([230011,230110].includes(code) || (options.visualImages && code === 230028)) return {code,data:undefined};
         throw error;
       });
-      if (response.code === 0) return response.data?.message_id;
+      if (response.code === 0) {
+        if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
+        return response.data?.message_id;
+      }
+      checkRefundRejection(response.code);
+      if (options.visualImages && response.code === 230028) throw new VisualReplyRejected('Feishu explicitly denied visual receipt content');
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
-      if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
+      if (response.code !== 230011 && response.code !== 230110) throw new Error('Feishu rejected message delivery');
+      if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
+      if (options.matterCard?.source === 'sls-refund') {
+        if (attempt?.earlierUnconfirmed) throw new RefundCardRejected(response.code, true);
+        options.persistRefundStandalone?.(response.code);
+      }
     }
-    const response = await this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } });
+    if (refundRecheck && options.matterCard) {
+      content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
+    }
+    const deadline = options.prepareRefundDeliveryAttempt?.().deliverBefore ?? deliverBefore;
+    assertDeliveryWindow(deadline);
+    const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
+      this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
+      .catch(error => {
+        checkRefundRejection(Number(record(record(record(error).response).data).code ?? record(error).code));
+        throw error;
+      });
+    checkRefundRejection(response.code);
     if (response.code !== 0) throw new Error('Feishu rejected message delivery');
+    if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
     return response.data?.message_id;
+  }
+
+  async uploadImage(png: Buffer): Promise<string> {
+    const directory = await mkdtemp(join(tmpdir(), 'feishu-receipt-'));
+    const path = join(directory, 'screenshot.png');
+    try {
+      const file = await open(path, 'wx+', 0o600);
+      try {
+        // Unlink before writing so a crash cannot leave a named screenshot.
+        // The multipart encoder gets the filename and length from the stream.
+        await unlink(path);
+        await file.writeFile(png);
+        const image = Object.assign(file.createReadStream({ start: 0, end: png.length - 1, autoClose: false }), { name: 'screenshot.png' });
+        try {
+          const response = await this.client.im.v1.image.create({ data: { image_type: 'message', image } });
+          const key = response?.image_key;
+          if (!key || !/^[a-zA-Z0-9_-]{1,200}$/.test(key)) throw Error('Feishu rejected visual receipt upload');
+          return key;
+        } finally { image.destroy(); }
+      } finally { await file.close(); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
   async updateApproval(message: string, approval: ApprovalPresentation, view: ApprovalView): Promise<void> {
@@ -206,6 +355,16 @@ export class Feishu implements ContextPort, ReactionPort {
       .catch(error => { const code = Number(record(record(record(error).response).data).code ?? record(error).code);
         if ([230011, 230110].includes(code)) return { code }; throw error; });
     if (result.code !== 0 && ![230011, 230110].includes(result.code ?? -1)) throw new Error('Task card update unconfirmed');
+  }
+
+  async updateVisualReview(message: string, body: string, images: VisualAttachment[], review: VisualReviewView): Promise<void> {
+    const result = await this.client.im.v1.message.patch({ path: { message_id: message },
+      data: { content: JSON.stringify(visualReceiptCard(body, images, review)) } }).catch(error => {
+      const code = Number(record(record(record(error).response).data).code ?? record(error).code);
+      if ([230011, 230110].includes(code)) return { code };
+      throw error;
+    });
+    if (result.code !== 0 && ![230011, 230110].includes(result.code ?? -1)) throw Error('Visual card update unconfirmed');
   }
 
   async addReaction(message: string): Promise<string> {
@@ -247,6 +406,21 @@ export class Feishu implements ContextPort, ReactionPort {
       if (response.code!==0 || !item) return {};
       return {name:item.sender?.sender_name?.slice(0,80),link:item.message_app_link && /^https:\/\/(?:applink\.)?feishu\.cn\//.test(item.message_app_link) ? item.message_app_link : undefined};
     } catch { return {}; }
+  }
+
+  async openAttachment({ messageId, key }: FileAttachment) {
+    const resource = await this.client.im.v1.messageResource.get({ path: { message_id: messageId, file_key: key }, params: { type: 'file' } });
+    return resource.getReadableStream();
+  }
+
+  async attachedImages(message: IncomingMessage): Promise<ChatContext> {
+    const imageKeys = message.imageKeys ?? [];
+    const item = { message_id: message.id, msg_type: 'post', sender: { sender_type: 'user', sender_name: '本人' },
+      body: { content: JSON.stringify({ content: [imageKeys.map(image_key => ({ tag: 'img', image_key }))] }) } };
+    const context = formatItems([item]);
+    context.note = '图片来自本条任务消息。';
+    return attachImages(context, [item], MAX_CONTEXT_IMAGES, (message_id, file_key) =>
+      this.client.im.v1.messageResource.get({ path: { message_id, file_key }, params: { type: 'image' } }), '本次附图');
   }
 
   async context(session: Session, source: NonNullable<Task['source']>, limit: number): Promise<ChatContext> {

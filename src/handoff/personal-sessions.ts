@@ -57,7 +57,7 @@ export class OwnerCodexSessions {
   }
 
   receive(message: IncomingMessage) {
-    if (!isMaintenanceOwner(this.admission.scope, this.config, message) || message.unsupported || message.text.length > 30_000) return { status: 'rejected' as const };
+    if (!isMaintenanceOwner(this.admission.scope, this.config, message) || message.unsupported || message.imageKeys?.length || message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
     this.work = this.work.then(() => this.handle(message)).catch(() => {
       console.error('Personal Codex request could not retain its reply');
     });
@@ -88,7 +88,7 @@ export class OwnerCodexSessions {
   }
 
   private async handle(message: IncomingMessage): Promise<void> {
-    if (this.stopping || this.state.seen(message)) return;
+    if (this.stopping || this.state.hasSeen(message)) return;
     if (message.text.trim() === '/codex-sessions') {
       const aliases = Array.from(this.registry.keys()).sort().join('、');
       this.once(message, aliases ? `已登记的 Codex 会话 · ${aliases}\n${usage}` : '还没有登记可从飞书访问的 Codex 会话。');

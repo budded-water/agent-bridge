@@ -26,9 +26,11 @@
     "verify:project-handoff": "npm run build && node scripts/verify-project-handoff.mjs",
     "verify:bounded-repair": "npm run build && node scripts/verify-bounded-repair.mjs",
     "metrics": "node --env-file-if-exists=.env --import tsx scripts/metrics.ts",
+    "sls:refund": "node --import tsx src/sls-refund/cli.ts",
     "handoff": "node --import tsx src/handoff/migrate-cli.ts"
   },
   "dependencies": {
+    "@alicloud/mns": "1.2.0",
     "@larksuiteoapi/node-sdk": "1.74.0",
     "proper-lockfile": "4.1.2"
   },
@@ -37,5 +39,10 @@
     "@types/proper-lockfile": "4.1.4",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@alicloud/mns": {
+      "xml2js": "0.6.2"
+    }
   }
 }

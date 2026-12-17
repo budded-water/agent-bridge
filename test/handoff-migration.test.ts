@@ -12,7 +12,9 @@ import { OwnerCodexSessions } from '../src/handoff/personal-sessions.js';
 import { PilotAdmission } from '../src/handoff/gateway.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
+import { pilotMaintenance } from '../src/handoff/maintenance.js';
 import { loadMigrationPlan, stageHandoff, rollbackHandoff } from '../src/handoff/migration.js';
+import { RefundObserver } from '../src/sls-refund/observer.js';
 import { acquireRoot, manageRuntime, openRuntimeControl, readFence, writePrivate, controllerFile, fenceFile } from '../src/handoff/ownership.js';
 import { CODEX_VERSION } from '../src/codex/generated/version.js';
 import { FakeCodex, until } from './helpers.js';
@@ -94,6 +96,114 @@ test('closed import and rollback before traffic preserve native ownership and ol
   assert.equal((await rollbackHandoff(h.plan)).repeated, true);
   assert.equal((await stageHandoff(h.plan)).staged, false);
   assert.equal(readFence(h.plan.legacyDirectory)!.role, 'legacy');
+});
+
+test('rollback treats empty additive tables as compatible with an older staged baseline', async t => {
+  const h = await fixture(t);
+  const original = readFileSync(join(h.plan.legacyDirectory, 'bridge.db'));
+  await stageHandoff(h.plan);
+
+  const canonical = (value: unknown) => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+  const legacyFacts = (path: string, remove: string) => {
+    const db = new DatabaseSync(join(h.plan.pilotDirectory, path));
+    try {
+      db.exec(remove);
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
+      const oldFacts = tables.map(({ name }) => ({
+        name, rows: db.prepare('SELECT * FROM "' + name + '"').all().map(canonical).sort(),
+      }));
+      return createHash('sha256').update(canonical(oldFacts)).digest('hex');
+    } finally { db.close(); }
+  };
+  const bundle = join(h.plan.bundleDirectory, 'handoff-bundle.json');
+  const metadata = JSON.parse(readFileSync(bundle, 'utf8'));
+  metadata.pilotFacts = legacyFacts('handoff.db', 'DROP TABLE delivery_checkpoints; DROP TABLE inbound_attachments; DROP TABLE deferred_followups');
+  metadata.transportFacts = legacyFacts('transport/bridge.db', 'DROP TABLE held_live_deliveries');
+  writeFileSync(bundle, JSON.stringify(metadata));
+
+  assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
+  assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
+});
+
+test('a gateway upgrade requires the old refund delivery queue to drain before starting a new retry window', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const directory = join(h.plan.pilotDirectory, 'transport');
+  const transport = new State(directory);
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '退款告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  transport.close();
+  const legacy = new DatabaseSync(join(directory, 'bridge.db'));
+  try {
+    legacy.exec('ALTER TABLE outbox DROP COLUMN refund_attempt_started');
+    assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
+    assert.ok(legacy.prepare('SELECT id FROM outbox').get());
+    legacy.prepare('UPDATE matter_cards SET message=?').run('om_delivered_by_old_gateway');
+    legacy.exec('DELETE FROM outbox');
+  } finally { legacy.close(); }
+  const upgraded = new State(directory);
+  assert.equal(upgraded.drainStatus().outbox, 0);
+  upgraded.enqueueRefundMatter({ id: randomUUID(), tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '回退后收到的告警', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] });
+  upgraded.close();
+  const downgraded = new DatabaseSync(join(directory, 'bridge.db'));
+  try { downgraded.exec('UPDATE outbox SET refund_attempt_started=0'); } finally { downgraded.close(); }
+  assert.throws(() => new State(directory), /Drain queued refund cards with the previous gateway/);
+});
+
+test('rollback drains accepted refund rechecks and archives an unconfirmed delivery when its target disappears', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const observer = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  observer.acceptWindow(100, 120, [{ id: 'fire', at: 110, status: 'firing' }], 121);
+  const notice = observer.pendingNotices()[0]!;
+  assert.equal(observer.scheduleRecheck(notice.card, notice.incident, 'om_fixture', 421), 'accepted');
+  observer.close();
+  await assert.rejects(rollbackHandoff(h.plan), /drain accepted refund rechecks/);
+  assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
+
+  const resumed = new RefundObserver(join(h.plan.pilotDirectory, 'sls-refund'), {
+    mode: 'replay', region: 'fixture', project: 'fixture', rule: 'refund', start: 100,
+  });
+  const recheck = resumed.nextRecheck(421)!;
+  resumed.recordRecheck(recheck, 421, 240, 421, { backlog: [] });
+  const transport = new State(join(h.plan.pilotDirectory, 'transport'));
+  const { tenant, user, chat } = h.message;
+  const anchor = randomUUID();
+  transport.enqueueRefundMatter({ id: recheck.card, tenant, user, chat, source: 'sls-refund', anchor,
+    action: 'switch', title: '复查结果', text: '测试样本', choices: [{ id: anchor, label: '切到此事项' }] }, 'om_fixture');
+  resumed.recheckProjected(recheck.card); resumed.close();
+  const delivery = transport.pending()[0]!;
+  assert.equal(transport.prepareRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, false);
+  transport.recordRefundDeliveryDispatch(delivery.id);
+  transport.close();
+  await assert.rejects(rollbackHandoff(h.plan), /delivery or uncertainty has not drained/);
+
+  const retry = new State(join(h.plan.pilotDirectory, 'transport'));
+  assert.equal(retry.prepareRefundDeliveryAttempt(delivery.id).earlierUnconfirmed, true);
+  retry.settleRefundDeliveryRefusal(delivery.id, 230110, true); retry.close();
+  assert.equal((await rollbackHandoff(h.plan)).restored, true);
+  const operation = JSON.parse(readFileSync(join(h.plan.bundleDirectory, 'handoff-operation.json'), 'utf8'));
+  const receipt = read(join(h.plan.bundleDirectory, operation.archive, 'transport.db'), db =>
+    db.prepare('SELECT refund_delivery_error,refund_delivery_unconfirmed,message FROM matter_cards WHERE id=?').get(recheck.card));
+  assert.deepEqual({ ...receipt }, { refund_delivery_error: 230110, refund_delivery_unconfirmed: 1, message: null });
+});
+
+test('rollback requires a committed attachment registration to be projected before downgrading', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  const id = 'om_fixture_file';
+  assert.equal(admission.store.registerAttachment({ ...h.message, id, chatType: 'p2p', text: '[文件附件]',
+    attachment: { messageId: id, key: 'file_fixture', name: 'fixture.pdf' } }), true);
+  admission.close();
+  await assert.rejects(rollbackHandoff(h.plan), /Committed file receipt has not been projected/);
+  assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
 });
 
 test('post-traffic rollback imports deduplication, native continuation and delivered reply associations', async t => {
@@ -448,6 +558,213 @@ test('rollback requires withdrawn-request notice delivery and preserves skipped 
   assert.deepEqual({ ...verification }, { profile: 'withdrawn-fixture', phase: 'skipped', observation: null });
   const retainedCard = read(join(h.plan.bundleDirectory, operation.archive, 'transport.db'), db => db.prepare('SELECT id,execution,message FROM task_views').get());
   assert.deepEqual({ ...retainedCard }, { id: card.id, execution: card.execution, message: 'task-card-before-rollback' });
+});
+
+test('rollback waits for a committed quoted reply receipt after a gateway crash and recovery projects it once', async t => {
+  const h = await fixture(t); await stageHandoff(h.plan);
+  const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  const codex = new ManagedFake();
+  const native = new NativeExecutions(admission, h.plan.config, () => codex);
+  const delivered: string[] = [];
+  const gateway = () => new PilotInteractions(admission, h.plan.config, { flush: async () => {}, diagnose: async () => ({ status: 'unavailable' }) },
+    native, { send: async (_chat, _text, id, options) => {
+      if (options?.replyTo) delivered.push(options.replyTo);
+      return 'delivered-' + id;
+    } }, { addReaction: async () => 'reaction', findReaction: async () => undefined, removeReaction: async () => {} });
+  let interactions = gateway();
+  admission.store.maintenance.resume();
+  const original = { ...h.message, chatType: 'p2p' as const, id: 'pilot-quoted-task', text: 'Read the task' };
+  const accepted = interactions.receive(original); assert.ok('request' in accepted);
+  admission.store.routed(accepted.request.id, true);
+  const grant = admission.store.reserve(accepted.request.id, 1);
+  assert.equal(grant.kind, 'start');
+  if (grant.kind !== 'start') throw Error('Expected reservation');
+  const running = native.run(grant.permit);
+  await until(() => codex.calls.some(call => call.method === 'turn/start'));
+  const liveReply = { ...original, id: 'quoted-live-reply-before-rollback', text: 'Also check CI', parentId: original.id };
+  assert.equal(interactions.receive(liveReply).status, 'task-reply');
+  codex.complete('retained-native-thread', 'turn-1');
+  await running;
+  // Deliver the original result, then simulate stopping before the gateway reconciles the live reply.
+  await interactions.transport.sync();
+  await interactions.transport.flush();
+  await interactions.transport.close();
+  assert.equal(admission.store.control(liveReply)?.status, 'received');
+  admission.store.maintenance.quiesce();
+  const reply = { ...original, id: 'quoted-reply-before-rollback', text: 'What about CI?', parentId: original.id };
+  // Commit only the ingress transaction to exercise the crash before transport projection.
+  assert.equal(admission.store.acceptTaskReply(reply, admission.project)?.status, 'task-reply');
+  const transport = new State(join(h.plan.pilotDirectory, 'transport'));
+  try {
+    assert.equal(transport.drainStatus().outbox, 0);
+    const status = await pilotMaintenance(admission, native, transport, { command: 'status' });
+    assert.equal(status.outbox, 1);
+    assert.equal(status.controls, 1);
+    assert.equal(status.guards, 0);
+  } finally { transport.close(); }
+  const lease = await acquireRoot(h.plan.legacyDirectory, 'pilot', h.plan.pilotDirectory);
+  const controller = await openRuntimeControl(lease, () => ({})); await controller.close(true); await lease.release();
+  await assert.rejects(rollbackHandoff(h.plan), /drained/);
+  admission.store.finishTaskReplies();
+  await assert.rejects(rollbackHandoff(h.plan), /task reply notice.*projected/);
+  interactions = gateway();
+  await interactions.recover();
+  assert.equal(interactions.receive(reply).status, 'ignored');
+  await assert.rejects(rollbackHandoff(h.plan), /drained/);
+  for (let i = 0; i < 5; i++) await interactions.flush();
+  assert.equal(delivered.filter(id => id === reply.id).length, 1);
+  assert.equal(delivered.filter(id => id === liveReply.id).length, 1);
+
+  admission.store.maintenance.resume();
+  const followupMessage = { ...reply, id: 'queued-quoted-reply-before-thread-change' };
+  assert.equal(interactions.receive(followupMessage).status, 'task-reply');
+  const followup = admission.store.requests().at(-1)!;
+  admission.store.routed(followup.id, true);
+  await interactions.flush();
+  assert.equal(delivered.filter(id => id === followupMessage.id).length, 1);
+  await interactions.close();
+  const fixtureDb = new DatabaseSync(join(h.plan.pilotDirectory, 'handoff.db'));
+  try { fixtureDb.prepare('UPDATE conversations SET thread=? WHERE id=?').run('fixture-replacement-thread', followup.conversation); }
+  finally { fixtureDb.close(); }
+  assert.equal(admission.store.reserve(followup.id, 2).kind, 'blocked');
+  admission.store.maintenance.quiesce();
+  const interruptedGateway = gateway();
+  const projected = interruptedGateway.transport.state;
+  try {
+    projected.projectAssignedTask(admission.store.request(followup.id)!, 'pilot', admission.directory, 'unknown');
+    await interruptedGateway.transport.flush();
+    assert.equal(projected.drainStatus().outbox, 0);
+    assert.equal(projected.drainStatus().reactions, 0);
+    assert.equal((await pilotMaintenance(admission, native, projected, { command: 'status' })).outbox, 1);
+  } finally { projected.close(); }
+  await assert.rejects(rollbackHandoff(h.plan), /task reply notice.*projected/);
+  interactions = gateway();
+  await interactions.recover();
+  await assert.rejects(rollbackHandoff(h.plan), /drained/);
+  for (let i = 0; i < 5; i++) await interactions.flush();
+  assert.equal(delivered.filter(id => id === followupMessage.id).length, 2);
+  assert.equal(admission.store.execution(followup.execution), undefined);
+  await interactions.close();
+  admission.close();
+  assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
+  const restored = new State(h.plan.legacyDirectory);
+  assert.equal(restored.remember(reply), false);
+  assert.equal(restored.remember(followupMessage), false);
+  restored.close();
+});
+
+test('closed rollback retains named work and restores the legacy default thread', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  admission.store.maintenance.resume();
+  const codex = new ManagedFake(), native = new NativeExecutions(admission, h.plan.config, () => codex);
+  const interactions = new PilotInteractions(admission, h.plan.config, { flush: async () => {}, diagnose: async () => ({ status: 'unavailable' }) }, native,
+    { send: async (_chat, _text, id) => 'matter-answer-' + id },
+    { addReaction: async () => 'reaction', findReaction: async () => 'reaction', removeReaction: async () => {} });
+  const named = { ...h.message, chatType: 'p2p' as const, id: 'named-command', text: '/matter-new Release' };
+  interactions.receive(named);
+  const work = interactions.receive({ ...named, id: 'named-task', text: 'Check release' });
+  assert.ok('request' in work);
+  admission.store.rememberEvent(work.request.id, 1);
+  admission.store.routed(work.request.id, true);
+  const grant = admission.store.reserve(work.request.id, 1);
+  assert.equal(grant.kind, 'start');
+  if (grant.kind !== 'start') throw Error('Expected named assignment');
+  const running = native.run(grant.permit);
+  await until(() => codex.calls.some(call => call.method === 'turn/start'));
+  codex.complete('thread-1', 'turn-2'); await running;
+  for (let i = 0; i < 6; i++) await interactions.flush();
+  const unprojected = { ...named, id: 'unprojected-command' };
+  admission.store.matters.retainNotice(unprojected, () => ({ text: 'Retained response' }));
+  admission.store.maintenance.quiesce();
+  await interactions.close(); admission.close();
+  const lease = await acquireRoot(h.plan.legacyDirectory, 'pilot', h.plan.pilotDirectory);
+  const controller = await openRuntimeControl(lease, () => ({})); await controller.close(true); await lease.release();
+  await assert.rejects(rollbackHandoff(h.plan), /matter response has not been projected/);
+  assert.equal(readFence(h.plan.legacyDirectory)!.role, 'pilot');
+  const reopened = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  const recovery = new PilotInteractions(reopened, h.plan.config, { flush: async () => {}, diagnose: async () => ({ status: 'unavailable' }) },
+    new NativeExecutions(reopened, h.plan.config, () => new ManagedFake()),
+    { send: async (_chat, _text, id) => 'matter-answer-' + id },
+    { addReaction: async () => 'reaction', findReaction: async () => 'reaction', removeReaction: async () => {} });
+  await recovery.recover();
+  for (let i = 0; i < 6; i++) await recovery.flush();
+  await recovery.close(); reopened.close();
+  assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
+  const restored = new State(h.plan.legacyDirectory);
+  try {
+    assert.equal(restored.selected(h.message)?.thread, 'retained-native-thread');
+    assert.equal(restored.session(work.request.conversation).thread, 'thread-1');
+    assert.equal(restored.remember(named), false);
+  } finally { restored.close(); }
+});
+
+test('rollback requires the exact terminal notice and archives cancelled or expired repairs with no attempts', async t => {
+  const h = await fixture(t);
+  await stageHandoff(h.plan);
+  const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  admission.store.maintenance.resume();
+  const input = '/verify-repair fixture Review the fixture';
+  const selection = { profile: 'fixture', repair: true as const,
+    definition: { projectRoot: h.session.directory, projectId: 'fixture', suite: 'smoke', engineRoot: h.session.directory,
+      engineRevision: 'a'.repeat(40), cliHash: 'b'.repeat(64), libraryHash: 'c'.repeat(64), timeoutMs: 50_000,
+      policyFiles: {}, repair: { scenarios: ['home'], timeoutMs: 60_000 } },
+  };
+  const admitted = admission.receiveVerification({ ...h.message, id: 'queued-repair', text: input, chatType: 'p2p' }, 'Review the fixture', selection);
+  assert.ok('request' in admitted);
+  const store = admission.store;
+  store.rememberEvent(admitted.request.id, 5);
+  store.routed(admitted.request.id, true);
+  store.settleUnstartedSource(admitted.request.id, 5, 8, 'cancelled');
+  const request = store.request(admitted.request.id)!;
+  const repair = store.repairs.get(request.execution)!;
+  assert.equal(repair.status, 'incomplete');
+  assert.equal(repair.attempts.length, 0);
+  const expired = admission.receiveVerification({ ...h.message, id: 'unpublished-repair', text: input, chatType: 'p2p' }, 'Review the fixture', selection);
+  assert.ok('request' in expired);
+  store.rememberEvent(expired.request.id, 6);
+  store.routed(expired.request.id, true);
+  const grant = store.reserve(expired.request.id, 9);
+  if (grant.kind !== 'start') throw new Error('Expected a repair grant');
+  const codex = new ManagedFake();
+  const native = new NativeExecutions(admission, h.plan.config, () => codex);
+  await native.poll(Date.now() + 30_000);
+  await assert.rejects(native.run(grant.permit), /launch authority/);
+  assert.equal(codex.calls.length, 0);
+  assert.equal(store.execution(grant.permit.execution)?.status, 'unknown');
+  assert.equal(store.drainStatus().guards, 1);
+  const abandoned = store.repairs.get(grant.permit.execution)!;
+  assert.equal(abandoned.status, 'incomplete');
+  assert.equal(abandoned.attempts.length, 0);
+  store.reconcileLocal('inspect-unpublished-repair', grant.permit.execution, 'Verified fixture process and project effects');
+  assert.equal(store.drainStatus().guards, 0);
+  store.maintenance.quiesce();
+
+  const path = join(h.plan.pilotDirectory, 'transport');
+  const partial = new State(path);
+  partial.projectAssignedTask(admitted.request, 'pilot', h.session.directory, 'interrupted');
+  partial.projectAdmissionNotice(admitted.request, 'A generic admission notice has already been delivered');
+  partial.projectAssignedTask(expired.request, 'pilot', h.session.directory, 'unknown');
+  for (const pending of partial.pending()) partial.delivered(pending.id);
+  partial.feedbackFinished(request.execution);
+  partial.feedbackFinished(expired.request.execution);
+  partial.close(); admission.close();
+  await assert.rejects(rollbackHandoff(h.plan), /Committed Hub terminal notice has not been projected/);
+
+  const reopened = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  const interactions = new PilotInteractions(reopened, h.plan.config, {
+    flush: async () => {}, diagnose: async () => ({ status: 'unavailable' }),
+  }, new NativeExecutions(reopened, h.plan.config), { send: async (_chat, _body, id) => 'fixture-' + id },
+    { addReaction: async () => 'reaction', findReaction: async () => undefined, removeReaction: async () => {} });
+  await interactions.transport.sync();
+  const notice = interactions.transport.state.pending().find(row => row.replyTo === request.message.id);
+  assert.ok(notice?.body.includes('没有取得执行授权'));
+  await interactions.flush();
+  await interactions.flush();
+  assert.equal(interactions.transport.state.drainStatus().outbox, 0);
+  await interactions.close(); reopened.close();
+  assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
 });
 
 test('rollback waits for interrupted personal Codex queue receipts to be reported and delivered', async t => {

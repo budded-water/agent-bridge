@@ -6,10 +6,12 @@ import { loadConfig, type Config } from '../config.js';
 import { State } from '../state.js';
 import { ownerKey, record } from '../types.js';
 import { CODEX_VERSION } from '../codex/generated/version.js';
+import { HUB_ENDED_UNSTARTED } from './store.js';
 import { PilotAdmission, type PilotScope } from './gateway.js';
 import { NativeExecutions } from './native.js';
 import { recoveryNoticeTarget } from './recovery.js';
 import { withdrawalNoticeTarget } from './queue.js';
+import { pendingAttachmentRetirements, openHandoffReader, unprojectedAttachmentReceipts, unprojectedTaskReplyNotices } from './read-only.js';
 import { acquireRoot, controllerFile, fenceFile, privateRecord, readFence, requireClosed, writePrivate, verifyImportedState } from './ownership.js';
 
 type Row = Record<string, string | number | null>;
@@ -93,7 +95,9 @@ const count = (db: DatabaseSync, sql: string) => Number((db.prepare(sql).get() a
 function facts(path: string): string {
   return database(path, false, db => {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
-    return fingerprint(canonical(tables.map(({ name }) => ({ name, rows: rows(db, '"' + name.replaceAll('"', '""') + '"').map(canonical).sort() }))));
+    const data = tables.map(({ name }) => ({ name, rows: rows(db, '"' + name.replaceAll('"', '""') + '"').map(canonical).sort() }));
+    const additiveTables = new Set(['delivery_checkpoints', 'inbound_attachments', 'deferred_followups', 'held_live_deliveries']);
+    return fingerprint(canonical(data.filter(table => table.rows.length > 0 || !additiveTables.has(table.name))));
   });
 }
 
@@ -217,6 +221,13 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
   const admission = new PilotAdmission(plan.pilotDirectory, plan.scope, plan.config.projectRouting);
   const transport = new State(join(plan.pilotDirectory, 'transport'));
   try {
+    if (admission.store.hasPendingFollowups()) throw new Error('Revoke pending owner follow-ups before rollback');
+    const refundPath = join(plan.pilotDirectory, 'sls-refund', 'refund-observer.db');
+    if (existsSync(refundPath) && database(refundPath, false, db =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='refund_rechecks'").get() &&
+      db.prepare("SELECT 1 FROM refund_rechecks WHERE projected=0 LIMIT 1").get())) {
+      throw new Error('Resume the pilot and drain accepted refund rechecks before rollback');
+    }
     const status = admission.store.drainStatus();
     const delivery = transport.drainStatus();
     if (!status.paused || Object.entries(status).some(([key, value]) => key !== 'paused' && value !== 0) ||
@@ -227,12 +238,24 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
     for (const withdrawal of admission.store.withdrawals()) {
       if (withdrawalNoticeTarget(admission, withdrawal) && !transport.withdrawalNoticeProjected(withdrawal.origin)) throw new Error('Committed withdrawal notice has not been projected');
     }
+    const reader = openHandoffReader(join(plan.pilotDirectory, 'handoff.db'), join(plan.pilotDirectory, 'transport/bridge.db'));
+    try {
+      if (unprojectedTaskReplyNotices(reader).length) throw new Error('Committed task reply notice has not been projected');
+      if (unprojectedAttachmentReceipts(reader).length) throw new Error('Committed file receipt has not been projected');
+      if (pendingAttachmentRetirements(reader).length) throw new Error('File attachment cleanup has not finished');
+    } finally { reader.close(); }
+    if (admission.store.matters.unprojected().length || admission.store.matters.unprojectedNotices().length) {
+      throw new Error('Committed matter response has not been projected');
+    }
     const native = new NativeExecutions(admission, plan.config);
     for (const request of admission.store.requests()) {
       const verification = admission.store.verification(request.execution);
       if (verification && ['planned', 'running'].includes(verification.phase)) throw new Error('Selected verification is unsettled');
       const repair = admission.store.repairs.get(request.execution);
       if (repair && !repair.status) throw new Error('Repair goal requires terminal attempt/process inspection before rollback');
+      if (request.blocked === HUB_ENDED_UNSTARTED && !transport.hubTerminalNoticeProjected(request.execution)) {
+        throw new Error('Committed Hub terminal notice has not been projected');
+      }
     }
     const checkpoints = database(join(plan.pilotDirectory, 'transport/bridge.db'), false, db => new Map(rows(db, 'projected_tasks')
       .map(row => [column(row, 'execution'), column(row, 'checkpoint')])));
@@ -281,7 +304,9 @@ function mergePilot(plan: MigrationPlan, source: string, transportPath: string, 
       const insertSeen = (tenant: string, id: string) => legacy.prepare('INSERT OR IGNORE INTO seen VALUES (?,?)').run(tenant, id);
       for (const row of rows(pilot, 'retained_receipts')) insertSeen(String(row.tenant), String(column(row, 'message')));
       for (const row of rows(transport, 'seen')) insertSeen(String(row.tenant), String(column(row, 'id')));
-      for (const table of ['controls', 'recoveries']) for (const row of rows(pilot, table)) {
+      const receiptTables = ['controls', 'recoveries', ...['matter_inputs', 'matter_decisions', 'matter_notices'].filter(name =>
+        pilot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))];
+      for (const table of receiptTables) for (const row of rows(pilot, table)) {
         const origin: unknown = JSON.parse(String(row.origin));
         if (!Array.isArray(origin) || origin.length !== 2 || origin.some(item => typeof item !== 'string')) throw new Error('Invalid retained control identity');
         insertSeen(origin[0], origin[1]);
@@ -311,6 +336,11 @@ function mergePilot(plan: MigrationPlan, source: string, transportPath: string, 
           const proof = pilot.prepare('SELECT evidence FROM recoveries WHERE execution=? ORDER BY created DESC LIMIT 1').get(column(execution, 'id')) as Row;
           legacy.prepare('INSERT INTO migration_reconciliations VALUES (?,?)').run(column(request, 'execution'), column(proof, 'evidence'));
         }
+      }
+      for (const conversation of conversations.values()) {
+        if (conversation.title != null) continue;
+        legacy.prepare('INSERT OR IGNORE INTO sessions VALUES (?,?,?,?,?,?,?,?)').run(column(conversation, 'id'), column(conversation, 'owner'),
+          plan.scope.tenant, plan.scope.operator, plan.scope.chat, plan.scope.pilot, plan.scope.projects[plan.scope.pilot]!, column(conversation, 'thread'));
         legacy.prepare(`INSERT INTO selections(owner,session,revision) VALUES (?,?,1)
           ON CONFLICT(owner) DO UPDATE SET session=excluded.session,revision=selections.revision+1`).run(column(conversation, 'owner'), column(conversation, 'id'));
         legacy.prepare(`INSERT INTO migration_conversations(owner,directory,session) VALUES (?,?,?)
@@ -392,6 +422,14 @@ export function inspectLegacy(plan: MigrationPlan) {
 // Archive only closed, admission-bound native artifacts; UI-eval report assets remain project-owned.
 export function archiveNativeEvidence(pilotDirectory: string, archive: string): Record<string, string> {
   const nativeFiles: Record<string, string> = {};
+  const refunds = join(pilotDirectory, 'sls-refund');
+  if (existsSync(refunds)) {
+    const file = 'refund-observer.db';
+    if (!lstatSync(refunds).isDirectory() || readdirSync(refunds).some(n => n !== file) ||
+      !lstatSync(join(refunds, file)).isFile()) throw Error('Unsettled SLS refund observer state');
+    mkdirSync(join(archive, 'sls-refund'), { mode: 0o700 });
+    nativeFiles['sls-refund/' + file] = copyClosed(join(refunds, file), join(archive, 'sls-refund', file));
+  }
   const permissions = join(pilotDirectory, 'permissions');
   if (existsSync(permissions)) {
     if (!lstatSync(permissions).isDirectory() || lstatSync(permissions).isSymbolicLink() || readdirSync(permissions).some(n => n !== 'bridge.db')) throw Error('Unsettled permission audit state');

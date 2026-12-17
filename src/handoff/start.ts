@@ -4,14 +4,20 @@ import { isAbsolute } from 'node:path';
 import type { Config } from '../config.js';
 import { Feishu } from '../feishu.js';
 import { record } from '../types.js';
-import { acquireRoot, openRuntimeControl, readFence, verifyImportedState } from './ownership.js';
+import { acquireRoot, openRuntimeControl, readFence, verifyImportedState, visualReceiptValidationMs } from './ownership.js';
 import { PilotAdmission, type PilotScope } from './gateway.js';
 import { NativeExecutions } from './native.js';
 import { AutoloopSource, SourceOutbox } from './source.js';
 import { PilotInteractions } from './interactions.js';
+import { matterIntentClassifier } from './matter-intent.js';
 import { pilotMaintenance } from './maintenance.js';
 import { personalSessions } from './personal-sessions.js';
+import { queueVisualReceipt } from './visual-receipt.js';
+import { readVisualInspection, visualWorkflows } from './visual-review-workflow.js';
 import { verificationProfiles } from './verification-profile.js';
+import { managedRefundObserver, type ManagedRefundObserver } from './refund-monitor.js';
+import { parseObserverConfig } from '../sls-refund/sls-source.js';
+import { parseRefundQueueSettings, refundQueue } from '../sls-refund/smq.js';
 
 export async function startPilot(config: Config, auth: { appId: string; appSecret: string }, configPath: string): Promise<void> {
   process.umask(0o077);
@@ -24,6 +30,14 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   const sourceKey = process.env.HANDOFF_SOURCE_KEY;
   const profiles = verificationProfiles(value.verificationProfiles);
   const codexSessions = personalSessions(value.personalCodexSessions);
+  const workflows = visualWorkflows(value.visualReviewWorkflows);
+  const deferredFollowups = value.deferredFollowups === true;
+  if (value.ownerMatterIntent !== undefined && typeof value.ownerMatterIntent !== 'boolean') throw Error('Invalid owner matter intent setting');
+  const classifyMatter = value.ownerMatterIntent === true ? matterIntentClassifier(config.codexExecutable) : undefined;
+  const refund = value.slsRefundObserver === undefined ? undefined : parseObserverConfig(value.slsRefundObserver, 'live');
+  const queueSettings = refund && parseRefundQueueSettings(record(value.slsRefundObserver).smq, refund.binding.region);
+  const queue = queueSettings && refund?.aliyun && refundQueue(queueSettings, refund.binding, refund.aliyun.executable);
+  let observer: ManagedRefundObserver | undefined;
   let shutdown: (() => Promise<void>) | undefined;
   let compromised = false;
   const lease = await acquireRoot(config.stateDirectory, 'pilot', directory, () => { compromised = true; void shutdown?.(); });
@@ -37,7 +51,9 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   let opening: Promise<void> | undefined;
   shutdown = () => closing ??= (async () => {
     stopping = true;
+    interactions?.stopMatterRouting();
     feishu.close();
+    await observer?.close();
     await opening?.catch(() => {});
     await interactions?.close();
     native?.closePermissions();
@@ -52,14 +68,43 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
     opening = (async () => {
       control = await openRuntimeControl(lease, request => {
         if (!admission || !interactions || !native) throw new Error('Pilot is opening');
+        if (request.command === 'followup-tick') {
+          if (stopping || request.task !== undefined || request.reference !== undefined) throw Error('Invalid follow-up wakeup');
+          lease.assertHeld();
+          return interactions.followupTick();
+        }
+        if (request.command === 'visual-receipt') {
+          const deadline = performance.now() + visualReceiptValidationMs;
+          if (stopping) throw Error('Pilot is closing');
+          return queueVisualReceipt(admission, interactions.transport.state, request.task, request.reference, () => {
+            if (stopping || performance.now() >= deadline) throw Error('Visual receipt validation window closed');
+            lease.assertHeld();
+          }, workflows);
+        }
+        if (request.command === 'visual-reconcile') {
+          if (stopping) throw Error('Pilot is closing');
+          const { task, reference } = request;
+          if (typeof task !== 'string' || typeof reference !== 'string') throw Error('Visual inspection requires a card and private plan');
+          const inspection = readVisualInspection(reference);
+          lease.assertHeld();
+          const state = interactions.transport.state;
+          return state.reconcileVisualOperation(task, inspection);
+        }
         return pilotMaintenance(admission, native, interactions.transport.state, request);
       });
       if (stopping) return;
       verifyImportedState(directory, readFence(lease.root)!.operation);
       admission = new PilotAdmission(directory, record(value.scope) as unknown as PilotScope, config.projectRouting);
-      native = new NativeExecutions(admission, config, undefined, profiles, { nativePermissions: nativePermissions(value.nativePermissions) });
+      native = new NativeExecutions(admission, config, undefined, profiles, { nativePermissions: nativePermissions(value.nativePermissions), deferredFollowups });
       const source = new SourceOutbox(admission, new AutoloopSource(hubUrl, sourceKey));
-      interactions = new PilotInteractions(admission, config, source, native, feishu, feishu, [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, { registry: codexSessions, assertOwnership: lease.assertHeld });
+      interactions = new PilotInteractions(admission, config, source, native, feishu, feishu,
+        [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, {
+           registry: codexSessions,
+           assertOwnership: () => {
+             if (stopping) throw new Error('Gateway is stopping');
+             lease.assertHeld();
+           },
+         });
       admission.store.bindChannel('feishu', await feishu.botIdentity());
       await interactions.start();
     })();
@@ -67,8 +112,23 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
     if (stopping) return;
     if (compromised) throw new Error('Consumer ownership unavailable');
     lease.assertHeld();
-    await feishu.start(message => { interactions!.receive(message); void interactions!.flush().catch(() => {}); },
-      click => interactions!.cardAction(click), click => interactions!.taskRefresh(click), click => interactions!.reviewAction(click));
+    await feishu.start(message => {
+      if (stopping) return;
+      if (refund) admission!.confirmOwnerPrivateChat(message);
+      interactions!.receive(message);
+      void interactions!.flush().catch(() => {});
+    },
+      click => interactions!.cardAction(click), click => interactions!.taskRefresh(click), click => interactions!.reviewAction(click),
+      click => {
+        if (stopping) return 'rejected';
+        return click.recheck ? observer?.scheduleRecheck(click) ?? 'rejected' : interactions!.matterAction(click);
+      }, click => stopping ? 'rejected' : interactions!.visualReviewAction(click));
+    if (stopping) return;
+    if (refund) {
+      lease.assertHeld();
+      observer = managedRefundObserver(refund, admission!, interactions!.transport.state, () => lease.assertHeld(), queue);
+      observer.start();
+    }
     console.log('Pilot gateway connected under managed ownership');
   } catch (error) {
     const intentionalStop = stopping;

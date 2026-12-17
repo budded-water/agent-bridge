@@ -20,9 +20,11 @@ The initial scope is one persistent macOS execution host, one Feishu bot, an ope
 | Mobile publication | Optional release-kit integration | Publication authority, operation journals and external outcome reconciliation |
 | Discovery | Optional follow-up collection, monitoring and scheduled checks | Evidence-backed candidate work; discovery does not itself authorize execution |
 
-This repository is the integration home. Autoloop is an external dependency, not a second product fork. Project-specific checks and release adapters stay with their existing owners. Protocol, transport and scheduling do not embed a new permanent model-backed manager.
+This repository is the integration home. Autoloop is an external dependency, not a second product fork. Project-specific checks and release adapters stay with their existing owners. Feishu's single-action review requires a project adapter that keeps merging separate from publishing. Protocol, transport and scheduling do not embed a new permanent model-backed manager.
 
 The first integration must work through documented extension boundaries. If it needs a kernel change, record the precise missing contract and assess it before expanding scope; do not silently fork Autoloop.
+
+The first proactive slice uses one owner-deferred follow-up at a time per matter, with a fixed Auto Loop cron wakeup and the existing native assignment path. Monitoring-driven task creation remains a separately scoped policy and admission problem. [Deferred follow-ups](deferred-followups.md)
 
 ## Target responsibility boundaries
 
@@ -55,6 +57,7 @@ The default entry retains its legacy queue; the authorized M6 pilot uses the del
 ## Execution and interaction rules
 
 - Correlate an operator task with its Autoloop round, native thread/turn, interactions and evidence. A continuing task must not accidentally move to another conversation, project or owner.
+- Resolve owner-private [matter routing](owner-matters.md) before dispatch. The retained selection and admitted ordinary work identify candidates for short continuations. Ask the owner when trusted destinations disagree.
 - Only acknowledge durable acceptance as accepted work. Socket readiness, received reactions and a successful submission response do not establish completion.
 - Keep task execution and answer delivery independent. Retrying an answer must not rerun Codex.
 - Business questions can finish a round and become subsequent events. A native approval belongs to a live protocol request and may keep its turn active; it cannot be replaced with an unrelated later approval.
@@ -62,6 +65,8 @@ The default entry retains its legacy queue; the authorized M6 pilot uses the del
 - Reconcile uncertain execution and external effects before considering another attempt. A missing lease alone does not prove the original process is gone.
 - Initially serialize writes to a project. Worktrees isolate source; shared ports, browsers, simulators and backends require their own admission policy.
 - Preserve existing tenant/user, chat, mention, administrator and project-directory checks. Scheduling cannot confer new authority.
+
+Owner delivery checkpoints provide a bounded cross-round wait. The owner records a version-bound reference against a completed ordinary task, then confirms that exact reference and supplies the next task. The shared state stores the reference and one linked continuation. Each project tool still owns its evidence and detailed stage.
 
 ## Completion and autonomy
 
@@ -93,7 +98,9 @@ The first change is [verify-codex-autoloop-execution-boundary](../openspec/chang
 
 ## Alternatives and deferred work
 
-The first bounded P4 discovery slice is the delivered [verification findings change](../openspec/changes/archive/2026-11-16-add-verification-findings/proposal.md): an owner-requested read-only view over retained verification records, with exact historical references and evidence/applicability limits. M6 activation and the genuine owner-private latest-fixture query with unchanged execution/evidence records are verified in the dated acceptance record. It does not add a mutable backlog or infer that an observation authorizes a task. Scheduled discovery, external monitoring and automatic candidate acceptance/execution policies remain deferred.
+The first bounded P4 discovery slice is the delivered [verification findings change](../openspec/changes/archive/2026-11-16-add-verification-findings/proposal.md): an owner-requested read-only view over retained verification records, with exact historical references and evidence/applicability limits. M6 activation and the genuine owner-private latest-fixture query with unchanged execution/evidence records are verified in the dated acceptance record. It does not add a mutable backlog or infer that an observation authorizes a task. The [SLS refund observer](sls-refund-observer.md) provides a bounded external read and incident replay, plus optional managed scheduling, SMQ-based SLS notification intake and owner-private matter notices. M6 verified dedicated queue intake, owner-private delivery and genuine replies through ordinary admission. Machine-triggered Codex requests remain a separate design decision. [Live evidence](live-acceptance.md#2026-11-19-m6-sls-refund-subscription)
+
+The [refund card recheck](../openspec/changes/add-refund-card-recheck/proposal.md) gives the owner the current evidence and one scheduled aggregate recheck from the incident notice. The observer owns the read-only follow-up, and an ordinary quoted task uses the existing Auto Loop admission. Source and live acceptance are recorded in the change.
 
 | Candidate | Decision for this plan | Reason |
 | --- | --- | --- |
@@ -123,7 +130,7 @@ OpenSpec format validation does not establish implementation, protocol compatibi
 
 ## Primary references
 
-- [Autoloop protocol](https://github.com/KKKKhazix/agent-autoloop/blob/c9ec4a187cab49627947e7e33db265ec143db3b8/docs/protocol.md) and [state machines](https://github.com/KKKKhazix/agent-autoloop/blob/c9ec4a187cab49627947e7e33db265ec143db3b8/docs/state-machines.md).
+- [Autoloop protocol](https://github.com/KKKKhazix/agent-autoloop/blob/bfa6d79d09ab60c410337ffe579de8475edb721d/docs/protocol.md) and [state machines](https://github.com/KKKKhazix/agent-autoloop/blob/bfa6d79d09ab60c410337ffe579de8475edb721d/docs/state-machines.md).
 - [Codex app-server](https://learn.chatgpt.com/docs/app-server) and [interface maturity notice](https://learn.chatgpt.com/docs/mcp-server).
 - [Hatchet execution guarantees](https://docs.hatchet.run/v1/architecture-and-guarantees).
 - [Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md).

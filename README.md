@@ -1,8 +1,12 @@
-# Codex Feishu Bridge
+# Agent Bridge
+
+把聊天渠道接到你的 Agent 工作流。当前支持通过飞书向本机 Codex 派单、审批和续接任务。你或同事可通过私聊或在群内 `@机器人` 提交工作。
+
+P1 网关支持可选的私聊定时续接。操作者可以指定已完成的任务和后续指令，由 Auto Loop 到时唤醒，沿用原 Codex 会话。 [定时续接](docs/deferred-followups.md)
 
 The opt-in [owner native-permissions feature](docs/native-permissions.md) is merged and deployed on the managed owner-private pilot with native Auto-review policy, proposal-bound Remember, rule inspection/revocation and explicit denied-command retry. Owner-private rule/review queries and one real read-only network command approved by native Auto-review without human intervention are accepted. Native Remember/save and approval-free reuse of one disclosed GitHub read prefix are also accepted; the temporary user-reviewer window is closed and Auto-review restored. Its [change](openspec/changes/enable-owner-native-permissions/tasks.md) remains active for owned revocation/renewed review and genuine Auto-review denial/retry acceptance.
 
-把安装在你电脑上的 Codex 接到飞书，让你或同事通过私聊、群内 `@机器人` 提交工作。
+P1 会核对 Auto Loop 已结束但尚未取得执行授权的请求，并保留任务历史。原生执行器未能在启动窗口内登记时，任务进入待检查状态。 [排队查看与恢复](docs/usage.md#p1-排队查看与撤回)
 
 它可以作为本地 Codex 的工作分身入口：在已登记的项目中分析问题、实现功能、修复 Bug、review 代码；GitHub、资料搜索、飞书工具等工作由本机 Codex 已配置的工具完成。模型推理仍使用 Codex 的模型服务，可通过 `codexReasoningEffort` 单独设置 bot 的推理强度，本地文件操作在运行桥接程序的电脑上执行。
 
@@ -41,9 +45,11 @@ npm start
 
 ## 功能与实际边界
 
+部署者可按实际运行入口查看 [默认队列或 P1 Autoloop 的本机只读指标](docs/operation.md#metrics-after-live-setup)。
+
 | 功能 | 当前行为 |
 | --- | --- |
-| 私聊 / 群聊入口 | 接收人类发送的文本；群里必须真实 `@` 此机器人，普通群消息不触发工作 |
+| 私聊 / 群聊入口 | 接收人类发送的文本。P1 本人私聊可在普通任务中附截图，也可回复文件消息交办工作，见 [用法](docs/usage.md#本人私聊的截图与文件p1-网关)。群里需要真实 `@` 此机器人 |
 | 通用工作区（可选） | workspace 模式直接交办任务，Codex 根据当次需求确认操作目标，沿用本机权限与审批 |
 | 普通讨论 | 普通聊天直接回答；明确项目任务由 Codex 选择已登记项目，有歧义时提问；`/project` 可手动指定 |
 | 功能开发 / Bug 修复 / Review | Codex 在登记的本地目录执行，沿用本机配置、工具和授权策略 |
@@ -53,19 +59,24 @@ npm start
 | 会话与排队 | 按租户、用户、聊天、项目分会话；同一真实目录串行，不同目录可以独立执行 |
 | 接收反馈 | 原消息添加 `OnIt` 表情；排队有说明；等待期间保持安静，只有需要确认时提问；最终答案单独发送 |
 | 运行控制 | `/status`、`/steer`、`/stop`、`/clear`、`/new` |
+| P1 事项会话 | 本人私聊可说「换个话题」并直接交办，明确的 PR 查询按对象分流，引用 Bot 答案可续接。启用语义判断后，直接发送的普通文字也可新开、续接或先确认归属。见 [飞书事项](docs/owner-matters.md)。 |
+| P1 引用回复 | 在登记的本人私聊回复自己发送的原任务。排队时合并输入，执行时补进当前轮，原任务收尾后在原会话排入追问。见 [引用回复](docs/usage.md#用飞书回复补充或追问p1-本人私聊)。 |
 | P1 逐任务进度 | 本人兼审批人可用 `/tasks` 看当前概览、`/tasks 1` 查完整记录、`/task 完整编号` 看详情并刷新；支持复制的纯文字富文本查询，见 [任务进度](docs/task-progress.md)；M6 本人私聊的概览、历史详情及同卡片刷新已验收 |
 | 本机 Codex 手动会话（可选） | 管理网关的本人私聊可在私有配置登记指定会话，查询已保存进度或向原会话排队。参考 [使用范围](docs/usage.md#本机-codex-会话)。真实桌面和飞书验收待完成。 |
 | P1 检查后恢复 | 已登记本人兼审批人可在私聊用 `/recover` 查看并确认检查；诊断版本补充进程、队列和 Hub 事实，范围见 [恢复边界](docs/usage.md#p2检查后恢复p1-网关) |
 | P1 排队管理 | 已登记本人兼审批人可用 `/queue` 查看未开始的请求，并用 `/withdraw 完整请求编号` 或引用原任务发送 `/withdraw`；已取得执行授权的任务不能撤回 |
 | P1 可选项目验证 | 私有配置登记 profile 后，本人可用 `/verify profile 任务` 显式选择 UI-eval 验证；原生任务、验证、review、发布分开，部署和验收见 [项目验证](docs/project-verification.md) |
+| 微信 UI 图文证据 | 本机操作者可把已生成的微信 UI-eval 报告和主图关联到已完成的本人私聊任务，在飞书卡片并排查看截图并记录验收。登记项目流程后可申请合并。启用独立发布授权的项目使用单按钮，见 [图文回执](docs/project-verification.md#wechat-visual-receipts) |
 | P1 有界修复 | repair-enabled profile 支持 `/verify-repair profile 任务`，明确功能断言失败后最多追加一轮修复；M6 本人 fixture 的两轮闭环、审批按钮与历史查询已验收，[使用与边界](docs/bounded-repair.md) |
+| P1 截图验收 | 本机操作员可把候选 Web 截图上传到原任务的飞书验收卡，可仅记录视觉验收，或由已登记的独立发布流程提供「通过并合并 PR」。见 [Web 截图验收](docs/project-verification.md#web-screenshot-review-receipts) |
+| P1 交付等待 | 本人审批私聊可用 `/delivery-wait` 登记普通任务的引用或绑定通过的 Web 验证报告，`/delivery` 查看，`/delivery-confirm` 确认后在原会话续接，见 [交付等待](docs/usage.md#交付等待p1-网关) |
 | P1 验证线索 | 本人兼审批人可在登记私聊用 `/findings` 只读汇总最近验证任务的非通过线索；按 profile 取最新记录，不启动模型或自动修复，见 [查询范围](docs/usage.md#验证线索p1-网关)；M6 本人 fixture 查询及记录/证据未变已验收，见 [实际记录](docs/live-acceptance.md) |
 | 浏览器权限阻塞 | 本人私聊可查看结构化拒绝与本机处理指引；处理后用 `/browser-retry 编号 local-change-confirmed` 请求一次关联续接，权限仍由浏览器实际校验；M6 本人历史拒绝查看与一次关联续接已验收，见 [边界](docs/browser-access.md) |
 | Codex 审批 / 提问 | 支持命令与文件请求审批、单个非敏感问题；同一审批人私聊可点击批准本次 / 拒绝；原生提供有效前缀建议时，“批准并记住”独占一行并先展示用户级范围；其他范围保留英文命令 |
 | 结果发送 | 统一飞书富文本排版；系统结果按结论、状态与可复制详情分区，持久化重试；重试结果不会重跑任务 |
 | 以本人身份主动发消息 | 可通过另行配置的飞书 CLI 用户授权实现；不是 bridge 的内置发送模式，见 [工具与身份](docs/integrations.md) |
 
-图片是**参考上下文**，直接发送图片不会启动任务。文件、音频、视频、交互卡片、置顶文档、会议纪要链接等不会自动展开。支持的图片格式、数量、字节和下载时间限制以 [context-limits.ts](src/context-limits.ts) 为准。
+单独发送图片或文件时不会启动任务。原生音频、视频、交互卡片、置顶文档和会议纪要链接等不会自动展开。图片和文件的使用范围见 [附件说明](docs/usage.md#本人私聊的截图与文件p1-网关)。
 
 ## 系统关系
 
@@ -98,6 +109,7 @@ flowchart LR
 | [Agent 系统方案](docs/agent-system-plan.md) / [P0 执行探针](docs/autoloop-p0.md) / [OpenSpec 工作流](openspec/README.md) | 维护者：阶段规划、隔离验证与一个 M6 实例的 owner 私聊验收及恢复边界 |
 | [P1 交接方案与组件](openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/README.md) | 维护者：持久化接单、原生执行、控制转发和结果投递组件；迁移与回滚工具已通过临时数据演练，已完成限定范围的 owner 私聊验收 |
 | [实施状态](docs/implementation-plan.md) / [真实验收记录](docs/live-acceptance.md) | 维护者：已实现、已观察、待验收的区别 |
+| [SLS 商家退款只读观测](docs/sls-refund-observer.md) | 本人私聊卡片汇总事件、折叠证据并支持预约一次只读复查。SLS 订阅、投递和引用续接的 M6 验收见 [实际记录](docs/live-acceptance.md#2026-11-19-m6-sls-refund-subscription)。新卡片操作的现场验收另行记录。 |
 
 ## 配置与授权
 

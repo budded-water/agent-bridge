@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
@@ -8,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { Worker } from 'node:worker_threads';
 import { FeishuAdmission } from '../src/channels/feishu-admission.js';
 import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/gateway.js';
+import { ownerKey } from '../src/types.js';
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 
 function event(id: string, text = 'Inspect the project', changes: { user?: string; tenant?: string; chat?: string; type?: string } = {}) {
@@ -63,6 +65,41 @@ test('verified input, immutable identity and source intent persist through reope
   const titled = h.accept('titled', 'Note: inspect the pilot');
   assert.equal(titled.input, 'Note: inspect the pilot');
   assert.throws(() => new PilotAdmission(h.state, { ...h.scope, hubInstance: 'another-hub' }), /another installation/);
+});
+
+test('upgrading matter routing preserves existing cards and already confirmed focus', t => {
+  const h = setup(t);
+  const original = h.accept('first');
+  const scope = { owner: ownerKey(original.message), project: original.project };
+  const matters = h.gateway.store.matters;
+  const named = matters.create(scope, { ...original.message, id: 'create-matter' }, 'Release');
+  const message = { ...original.message, id: 'held-before-upgrade', text: 'Continue' };
+  h.accept('off-focus-before-confirmation');
+  const held = matters.hold(scope, message, [named.id, 'default']);
+  matters.projected(held.id);
+  const old = new DatabaseSync(join(h.state, 'handoff.db'));
+  try {
+    old.exec(`ALTER TABLE matter_inputs DROP COLUMN answer_execution;
+      UPDATE matter_focus SET previous_choice=NULL, switch_after=(SELECT rowid FROM requests ORDER BY rowid LIMIT 1)`);
+  }
+  finally { old.close(); }
+
+  const store = h.reopen().store;
+  assert.deepEqual(store.matters.held(message, scope.project), held);
+  assert.equal(store.matters.unprojected().length, 0);
+  assert.equal(store.matters.focus(scope), named.id);
+  assert.equal(store.matters.alternateFocusForFollowup(scope), undefined);
+  store.accept({ ...original.message, id: 'off-focus-after-upgrade' }, 'New context', scope.project);
+  assert.equal(store.matters.alternateFocusForFollowup(scope), 'default');
+  const chosen = store.matters.consume(scope, held.id, named.id, (input, text, answerExecution) => {
+    assert.equal(answerExecution, undefined);
+    const result = store.accept(input, text ?? input.text, scope.project, undefined, named.id);
+    assert.ok('request' in result);
+    return 'admitted';
+  });
+  assert.equal(chosen, 'admitted');
+  assert.equal(store.requestForMessage(message)?.conversation, named.id);
+  assert.equal(store.request(original.id)?.conversation, original.conversation);
 });
 
 test('assignment fields and mixed event contexts cannot change admitted authority', t => {
@@ -270,4 +307,48 @@ for (const phase of ['POST', 'GET']) for (const outcome of ['success', 'unavaila
   assert.equal(h.gateway.store.execution(request.execution), undefined); assert.equal(h.gateway.store.pending().length, 0);
   const expectedMethods = phase === 'POST' && outcome === 'unavailable' ? ['POST'] : ['POST', 'GET'];
   await outbox.flush(); assert.deepEqual(methods, expectedMethods); assert.equal(h.gateway.store.withdrawals().length, 1);
+});
+
+test('source reconciliation closes only exact terminal runs with no execution grant', async t => {
+  const h = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const first = h.accept('hub-cancelled');
+  const racing = h.accept('worker-racing');
+  let publishes = 0, inspections = 0;
+  const source = new AutoloopSource('http://127.0.0.1', 'fixture-key');
+  source.publish = async () => ({ event: ++publishes, routed: ['pilot'], paused: [] });
+  let phase = 'queued';
+  source.inspect = async event => {
+    inspections++;
+    if (phase === 'terminal' && event === 2) assert.equal(h.gateway.store.reserve(racing.id, 12).kind, 'start');
+    return { event, routed: phase === 'wrong-route' ? ['other'] : ['pilot'], paused: [],
+      runs: [{ run: event + 10, rule: 'pilot', state: phase === 'queued' ? 'queued' : 'cancelled' }] };
+  };
+  const outbox = new SourceOutbox(h.gateway, source);
+  await outbox.flush();
+  assert.equal(inspections, 2);
+  await outbox.flush();
+  assert.equal(inspections, 2);
+  assert.equal(h.gateway.store.drainStatus().queued, 2);
+  t.mock.timers.tick(15_000);
+  phase = 'wrong-route';
+  await outbox.flush();
+  assert.equal(h.gateway.store.submission(first.id)?.status, 'scheduled');
+  t.mock.timers.tick(15_000);
+  phase = 'terminal';
+  await assert.rejects(outbox.claim(h.job(first.id, 22)), /retained terminal Hub run/);
+  assert.equal(h.gateway.store.submission(first.id)?.terminal_state, 'cancelled');
+  assert.deepEqual(h.gateway.store.assignmentRuns(first.id), [11]);
+  const terminalInspections = inspections;
+  await assert.rejects(outbox.claim(h.job(first.id, 22)), /retained terminal Hub run/);
+  assert.throws(() => h.gateway.store.reserve(first.id, 22), /retained terminal Hub run/);
+  assert.equal((await outbox.claim(h.job(first.id, 11))).kind, 'hub-ended');
+  assert.deepEqual(h.gateway.store.assignmentRuns(first.id), [11]);
+  assert.equal(h.gateway.store.execution(first.execution), undefined);
+  assert.equal(inspections, terminalInspections);
+  await outbox.flush();
+  assert.equal(h.gateway.store.submission(racing.id)?.status, 'scheduled');
+  assert.equal(h.gateway.store.execution(racing.execution)?.status, 'active');
+  assert.equal(h.gateway.store.drainStatus().queued, 0);
+  assert.equal(publishes, 2);
 });

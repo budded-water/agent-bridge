@@ -1,20 +1,23 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { Feishu, normalizeMessage } from '../src/feishu.js';
-import { record } from '../src/types.js';
+import { ownerKey, record } from '../src/types.js';
 import { PilotAdmission, type PilotScope } from '../src/handoff/gateway.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
+import { MAX_ATTACHMENT_BYTES, materializeAttachment } from '../src/handoff/attachments.js';
+import { pilotMaintenance } from '../src/handoff/maintenance.js';
 import { OwnerTasks } from '../src/handoff/tasks.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from '../src/task-card.js';
 import type { Config } from '../src/config.js';
-import type { DeliveryOptions } from '../src/types.js';
+import type { ContextPort, DeliveryOptions } from '../src/types.js';
 import { FakeCodex, message, until } from './helpers.js';
 
 class ManagedFake extends FakeCodex implements ManagedCodex {
@@ -23,7 +26,7 @@ class ManagedFake extends FakeCodex implements ManagedCodex {
   async close() { this.exit(); }
 }
 
-function setup(t: TestContext, secrets: string[] = []) {
+function setup(t: TestContext, secrets: string[] = [], context?: ContextPort) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'owner-tasks-'))), workspace = join(root, 'workspace'); mkdirSync(workspace);
   const scope: PilotScope = { installation: 'fixture', tenant: 'tenant', operator: 'ou_owner', chat: 'chat', projects: { pilot: workspace },
     pilot: 'pilot', hubInstance: 'hub', source: 'fixture', rule: 'pilot', agent: 'native', agentUse: 'bridge-native' };
@@ -37,7 +40,7 @@ function setup(t: TestContext, secrets: string[] = []) {
   const sender = { send: async (_chat: string, body: string, id: string, options?: DeliveryOptions) => { sent.push({ body, id, options }); return 'om_' + id; },
     updateTask: async (message: string, p: TaskPresentation) => { updates.push({ message, p }); if (failUpdate) throw Error('Uncertain patch acknowledgement'); } };
   const reactions = { addReaction: async () => 'reaction', findReaction: async () => undefined, removeReaction: async () => {} };
-  let interactions = new PilotInteractions(admission, config, { flush: async () => {}, diagnose: async () => ({ status: 'missing' }) }, native, sender, reactions, secrets);
+  let interactions = new PilotInteractions(admission, config, { flush: async () => {}, diagnose: async () => ({ status: 'missing' }) }, native, sender, reactions, secrets, context);
   const views = () => new OwnerTasks(admission, config, native, interactions.transport.state, {});
   const pending: Promise<unknown>[] = []; let run = 0;
   const admit = (text = 'Inspect the project') => { const r = interactions.receive(message(text, { chatType: 'p2p' })); assert.ok('request' in r); return r.request; };
@@ -52,7 +55,7 @@ function setup(t: TestContext, secrets: string[] = []) {
   };
   const drain = async () => { for (let i = 0; i < 5; i++) await interactions.flush(); };
   const restart = async () => { await interactions.close(); interactions = new PilotInteractions(admission, config,
-    { flush: async () => {}, diagnose: async () => ({ status: 'missing' }) }, native, sender, reactions, secrets); await interactions.start(); };
+    { flush: async () => {}, diagnose: async () => ({ status: 'missing' }) }, native, sender, reactions, secrets, context); await interactions.start(); };
   t.after(async () => { await native.stop(); await Promise.allSettled(pending); await interactions.close(); admission.close(); rmSync(root, { recursive: true, force: true }); });
   return { root, config, admission, native, codexes, sent, updates, views, admit, start, drain, restart,
     fail: (value: boolean) => { failUpdate = value; }, get interactions() { return interactions; } };
@@ -232,15 +235,234 @@ test('copied text-only rich-post progress commands enter read-only query exactly
   assert.equal(h.sent.filter(s => s.options?.taskView).length, 3); assert.equal(h.admission.store.requests().length, 1); assert.equal(h.codexes.length, 0);
 });
 
-test('mixed rich posts and write controls stay unsupported with one useful private-owner reply', async t => {
+test('rich controls, image-only posts and unsupported resources do not admit owner tasks', async t => {
   const h = setup(t), command = '/task ' + randomUUID();
   for (const content of [{ title: '', content: [[{ tag: 'text', text: '/stop' }]] }, { title: '', content: [[{ tag: 'text', text: command }, { tag: 'img', image_key: 'img_fixture' }]] },
-    { title: 'Additional instructions', content: [[{ tag: 'text', text: command }]] }, { title: '', content: [[{ tag: 'a', text: command, href: 'https://example.invalid' }]] }]) {
+    { title: 'Additional instructions', content: [[{ tag: 'text', text: command }]] }, { title: '', content: [[{ tag: 'a', text: command, href: 'https://example.invalid' }]] },
+    { content: [[{ tag: 'img', image_key: 'img_fixture' }]] },
+    { content: [[{ tag: 'text', text: '检查截图' }, { tag: 'img', image_key: 'img_../outside' }]] },
+    { content: [[{ tag: 'text', text: '停一下' }, { tag: 'img', image_key: 'img_fixture' }]] }]) {
     const incoming = normalizeMessage({ tenant_key: 'tenant', sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
-      message: { message_id: randomUUID(), chat_id: 'chat', chat_type: 'p2p', message_type: 'post', content: JSON.stringify(content) } })!;
+      message: { message_id: 'om_' + randomUUID(), chat_id: 'chat', chat_type: 'p2p', message_type: 'post', content: JSON.stringify(content) } })!;
     assert.equal(incoming.unsupported, 'post'); h.interactions.receive(incoming); h.interactions.receive(incoming); await h.drain();
   }
-  assert.equal(h.sent.filter(s => s.body.includes('暂不支持这类消息')).length, 4); assert.equal(h.admission.store.requests().length, 0); assert.equal(h.codexes.length, 0);
+  assert.equal(h.sent.filter(s => s.body.includes('暂不支持这类消息')).length, 7); assert.equal(h.admission.store.requests().length, 0); assert.equal(h.codexes.length, 0);
+});
+
+function imagePost(text: string, overrides: { chat?: string; parent?: string } = {}) {
+  const images = ['img_first', 'img_second'].map(image_key => ({ tag: 'img', image_key }));
+  return normalizeMessage({ tenant_key: 'tenant', sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+    message: { message_id: 'om_' + randomUUID(), chat_id: overrides.chat ?? 'chat', chat_type: 'p2p',
+      message_type: 'post', parent_id: overrides.parent, content: JSON.stringify({ content: [[{ tag: 'text', text }], images] }) } })!;
+}
+
+test('a private screenshot post opens a topic, downloads only its own resources and passes real images to Codex', async t => {
+  const adapter = new Feishu({ appId: 'test-app', appSecret: 'test-secret' });
+  t.after(() => adapter.close());
+  const downloads: { path: { message_id: string; file_key: string }; params: unknown }[] = [];
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAO+a6YkAAAAASUVORK5CYII=';
+  Object.assign(adapter, { client: { im: { v1: { messageResource: { get: async (request: typeof downloads[number]) => {
+    downloads.push(request);
+    return { getReadableStream: () => Readable.from([Buffer.from(png, 'base64')]) };
+  } } } } } });
+  const h = setup(t, [], adapter);
+  const original = h.admit();
+  const text = '把帮助入口放到设置下面。';
+  assert.equal(h.interactions.receive(imagePost(text, { chat: 'unregistered' })).status, 'ignored');
+  const incoming = imagePost('换个话题。' + text);
+  const result = h.interactions.receive(incoming);
+  assert.ok('request' in result);
+  assert.equal(result.request.input, text);
+  assert.notEqual(result.request.conversation, original.conversation);
+  assert.equal(h.interactions.receive(incoming).status, 'duplicate');
+  await h.drain();
+  await until(() => Boolean(h.admission.store.reference(result.request.execution, incoming)));
+  assert.deepEqual(downloads, ['img_first', 'img_second'].map(file_key =>
+    ({ path: { message_id: incoming.id, file_key }, params: { type: 'image' } })));
+  const running = await h.start(result.request);
+  const input = running.c.calls.find(call => call.method === 'turn/start')!.params.input as { type: string; text?: string; url?: string }[];
+  assert.match(input[0]!.text!, /把帮助入口放到设置下面/);
+  assert.doesNotMatch(input[0]!.text!, /img_first|base64/);
+  assert.deepEqual(input.filter(part => part.type === 'image').map(part => part.url), Array(2).fill('data:image/png;base64,' + Buffer.from(png, 'base64').toString('base64')));
+  running.complete();
+  await running.running;
+  await h.drain();
+  assert.equal(h.admission.store.reference(result.request.execution, incoming)?.context, null);
+
+  const followup = imagePost('请核对这两张新的截图。', { parent: incoming.id });
+  assert.equal(h.interactions.receive(followup).status, 'task-reply');
+  await h.drain();
+  const next = h.admission.store.requestForMessage(followup)!;
+  await until(() => Boolean(h.admission.store.reference(next.execution, followup)));
+  assert.equal(next.conversation, result.request.conversation);
+  assert.deepEqual(downloads.slice(2).map(download => download.path.message_id), [followup.id, followup.id]);
+  h.admission.store.withdraw(message('/withdraw ' + next.execution, { chatType: 'p2p' }), next.execution, h.admission.project);
+  await h.drain();
+  assert.equal(h.admission.store.reference(next.execution, followup)?.context, null);
+});
+
+test('an unread screenshot stops before thread or turn start and a quoted queued task keeps its original input', async t => {
+  const h = setup(t);
+  const queued = h.admit('Original task');
+  const reply = imagePost('补充：请按图片检查侧栏。', { parent: queued.message.id });
+  assert.equal(h.interactions.receive(reply).status, 'task-reply');
+  assert.equal(h.admission.store.request(queued.id)?.input, 'Original task');
+  const incoming = imagePost('按照截图修改导航。');
+  const task = h.interactions.receive(incoming);
+  assert.ok('request' in task);
+  await h.drain();
+  await until(() => Boolean(h.admission.store.reference(task.request.execution, incoming)));
+  const grant = h.admission.store.reserve(task.request.id, 1);
+  assert.equal(grant.kind, 'start');
+  if (grant.kind !== 'start') throw Error('missing grant');
+  const report = await h.native.run(grant.permit);
+  assert.equal(report.outcome.status, 'interrupted');
+  assert.equal(h.codexes[0]!.calls.filter(call => /^(?:thread|turn)\//.test(call.method)).length, 0);
+  await h.drain();
+  assert.ok(h.sent.some(sent => sent.options?.replyTo === incoming.id && sent.body.includes('截图未能全部读取')));
+  assert.ok(h.sent.some(sent => sent.options?.replyTo === reply.id && sent.body.includes('支持文字补充')));
+});
+
+function fileMessage(name: string, parent?: string, chat = 'chat') {
+  return normalizeMessage({ tenant_key: 'tenant', sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+    message: { message_id: 'om_' + randomUUID(), chat_id: chat, chat_type: 'p2p', parent_id: parent,
+      message_type: 'file', content: JSON.stringify({ file_key: 'file_v2_' + randomUUID(), file_name: name }) } })!;
+}
+
+test('a quoted file reply uses its exact bytes and resumes the original topic after gateway restart', async t => {
+  const adapter = new Feishu({ appId: 'test-app', appSecret: 'test-secret' });
+  t.after(() => adapter.close());
+  const downloads: { path: { message_id: string; file_key: string }; params: unknown }[] = [];
+  const files = new Map<string, Buffer>();
+  Object.assign(adapter, { client: { im: { v1: { messageResource: { get: async (request: typeof downloads[number]) => {
+    downloads.push(request);
+    return { getReadableStream: () => Readable.from([files.get(request.path.message_id)!]) };
+  } } } } } });
+  const h = setup(t, [], adapter);
+  const original = await h.start(h.admit('换个话题。记录后台菜单的验收要求。'));
+  const activeUpload = fileMessage('active.pdf', original.request.message.id);
+  h.interactions.receive(activeUpload);
+  assert.equal(h.interactions.receive(message('换个话题。读取这个文件。', { chatType: 'p2p', parentId: activeUpload.id })).status, 'rejected');
+  assert.equal(h.admission.store.requests().length, 1);
+  original.complete();
+  await original.running;
+  await h.drain();
+  const other = h.admit('换个话题。核对另一应用的发版进度。');
+  assert.notEqual(other.conversation, original.request.conversation);
+
+  const uploads = [
+    { name: 'notes.pdf', bytes: Buffer.from('%PDF-1.4\ntransport fixture\n') },
+    { name: '../../notes.docx', bytes: Buffer.from([0x50, 0x4b, 3, 4, 1, 0, 2]) },
+    { name: 'notes.custom', bytes: Buffer.from('ordinary file with an unfamiliar extension') },
+  ].map(entry => ({ ...entry, message: fileMessage(entry.name, original.request.message.id) }));
+  assert.equal(h.interactions.receive(fileMessage('foreign.pdf', original.request.message.id, 'foreign')).status, 'ignored');
+  for (const entry of uploads) {
+    files.set(entry.message.id, entry.bytes);
+    assert.equal(h.interactions.receive(entry.message).status, 'file-registered');
+    h.interactions.receive(entry.message);
+  }
+  await h.drain();
+  assert.equal(h.admission.store.requests().length, 2);
+  assert.equal(h.sent.filter(sent => sent.body.includes('已登记文件')).length, uploads.length + 1);
+  assert.deepEqual(downloads, []);
+  const answer = h.sent.find(sent => sent.options?.replyTo === original.request.message.id && sent.body === 'Done')!;
+  const answerId = 'om_' + answer.id;
+  assert.equal(h.interactions.transport.state.confirmedAnswer({ ...original.request.message, parentId: answerId }), original.request.execution);
+  const answerFile = fileMessage('bound-to-answer.pdf', answerId);
+  h.interactions.receive(answerFile);
+  const otherMatter = h.admission.store.matters.owned({ owner: ownerKey(other.message), project: other.project }, other.conversation)!;
+  const conflicting = message(otherMatter.title + '：读取这个文件。', { chatType: 'p2p', parentId: answerFile.id });
+  assert.equal(h.interactions.receive(conflicting).status, 'rejected');
+  assert.equal(h.admission.store.requests().length, 2);
+  // Simulate interruption after durable registration and before acknowledgment.
+  const recoveredUpload = fileMessage('pending.pdf');
+  assert.equal(h.admission.store.registerAttachment(recoveredUpload), true);
+  await h.restart();
+  await h.drain();
+  assert.equal(h.sent.filter(sent => sent.options?.replyTo === recoveredUpload.id && sent.body.includes('已登记文件')).length, 1);
+  assert.equal(h.interactions.receive(message('换个话题。读取这个文件。', { chatType: 'p2p', parentId: uploads[0]!.message.id })).status, 'rejected');
+  assert.equal(h.admission.store.requests().length, 2);
+  for (const entry of uploads.slice().reverse()) {
+    const followup = message('请读取这份附件。', { chatType: 'p2p', parentId: entry.message.id });
+    assert.equal(h.interactions.receive(followup).status, 'task-reply');
+    h.interactions.receive(followup);
+    await h.drain();
+    const request = h.admission.store.requestForMessage(followup)!;
+    assert.equal(request.conversation, original.request.conversation);
+    await until(() => Boolean(h.admission.store.reference(request.execution, followup)));
+    const download = downloads.at(-1);
+    assert.deepEqual(download, { path: { message_id: entry.message.id, file_key: entry.message.attachment!.key }, params: { type: 'file' } });
+    const running = await h.start(request);
+    assert.equal(running.c.calls.find(call => call.method === 'thread/resume')?.params.threadId, original.current.threadId);
+    const input = running.c.calls.find(call => call.method === 'turn/start')!.params.input as { text: string }[];
+    const ref = JSON.parse(input[0]!.text.split('\n')[1]!) as { file: { path: string; name: string; bytes: number } };
+    assert.equal(ref.file.name, entry.name);
+    assert.equal(ref.file.bytes, entry.bytes.length);
+    assert.ok(ref.file.path.startsWith(join(h.admission.stateDirectory, 'inbound-attachments', request.execution) + '/'));
+    assert.match(basename(ref.file.path), /^attachment\.(pdf|docx|custom)$/);
+    assert.deepEqual(readFileSync(ref.file.path), entry.bytes);
+    assert.equal(lstatSync(ref.file.path).mode & 0o777, 0o400);
+    assert.doesNotMatch(input[0]!.text, /attachmentBytes|file_v2_/);
+    running.complete();
+    await running.running;
+    await h.drain();
+    assert.equal(existsSync(ref.file.path), false);
+    assert.equal(h.admission.store.reference(request.execution, followup)?.context, null);
+  }
+  assert.equal(downloads.length, uploads.length);
+});
+
+test('inspected recovery retires a staged file only after the guard is released', async t => {
+  const h = setup(t, [], {
+    async context() { throw Error('unexpected context lookup'); },
+    async openAttachment() { return Readable.from([Buffer.from('test file')]); },
+  });
+  const upload = fileMessage('notes.txt');
+  h.interactions.receive(upload);
+  const followup = message('请检查这个文件。', { chatType: 'p2p', parentId: upload.id });
+  const result = h.interactions.receive(followup);
+  assert.ok('request' in result);
+  const { execution, id } = result.request;
+  await h.drain();
+  await until(() => Boolean(h.admission.store.reference(execution, followup)));
+  assert.equal(h.admission.store.reserve(id, 1).kind, 'start');
+  const { path } = materializeAttachment(h.admission.stateDirectory, execution, upload.attachment!, Buffer.from('test file').toString('base64'));
+  h.admission.store.ownerUnconfirmed(execution);
+  await h.drain();
+  assert.equal(existsSync(path), true);
+  h.admission.store.reconcile(message('已检查', { chatType: 'p2p' }), execution, 'Synthetic inspection');
+  const status = await pilotMaintenance(h.admission, h.native, h.interactions.transport.state, { command: 'status' });
+  assert.equal(status.attachmentCleanup, 1);
+  await h.interactions.close();
+  assert.equal(h.admission.store.execution(execution)?.status, 'unknown');
+  assert.equal(existsSync(path), false);
+  assert.equal(h.admission.store.reference(execution, followup)?.context, null);
+});
+
+test('an oversized file cannot start a model turn, and an unknown file anchor cannot silently route to another matter', async t => {
+  const h = setup(t, [], {
+    async context() { throw Error('This test cannot read chat history'); },
+    async openAttachment() { return Readable.from([Buffer.alloc(MAX_ATTACHMENT_BYTES + 1)]); },
+  });
+  const unknown = fileMessage('notes.pdf', 'om_unverified');
+  h.interactions.receive(unknown);
+  assert.equal(h.interactions.receive(message('请检查文件。', { chatType: 'p2p', parentId: unknown.id })).status, 'rejected');
+  assert.equal(h.admission.store.requests().length, 0);
+  const unquoted = fileMessage('notes.pdf');
+  h.interactions.receive(unquoted);
+  const followup = message('换个话题。请读取这个文件。', { chatType: 'p2p', parentId: unquoted.id });
+  const result = h.interactions.receive(followup);
+  assert.ok('request' in result);
+  await h.drain();
+  await until(() => Boolean(h.admission.store.reference(result.request.execution, followup)));
+  const grant = h.admission.store.reserve(result.request.id, 1);
+  assert.equal(grant.kind, 'start');
+  if (grant.kind !== 'start') throw Error('missing grant');
+  const report = await h.native.run(grant.permit);
+  assert.equal(report.outcome.status, 'interrupted');
+  assert.equal(h.codexes[0]!.calls.filter(call => /^(?:thread|turn)\//.test(call.method)).length, 0);
+  await h.drain();
+  assert.ok(h.sent.some(sent => sent.options?.replyTo === followup.id && sent.body.includes('未能读取这条任务的附件')));
 });
 
 test('default task overview separates current work from at most three recent historical records', async t => {
@@ -297,7 +519,15 @@ test('verbal browser consent is scoped guidance and cannot mutate policy or crea
 });
 
 test('owner-attested browser continuation admits one linked fresh ordinary request under normal native policy', async t => {
-  const { h, task } = await blockedBrowserTask(t); task.complete(); await task.running; await h.drain(); const bytes = journalBytes(h, task.request.execution);
+  const h = setup(t);
+  h.interactions.receive(message('/matter-new Original investigation', { chatType: 'p2p' }));
+  const issued = h.interactions.receive(message('Contact support about the pending review', { chatType: 'p2p' }));
+  assert.ok('request' in issued);
+  const task = await h.start(issued.request);
+  task.c.notify('item/completed', { ...task.current, item: browserDenial() });
+  task.complete(); await task.running;
+  h.interactions.receive(message('/matter-new Unrelated release', { chatType: 'p2p' }));
+  await h.drain(); const bytes = journalBytes(h, task.request.execution);
   h.interactions.receive(message('/browser-retry ' + task.request.execution, { chatType: 'p2p' })); await h.drain(); assert.equal(h.admission.store.requests().length, 1);
   h.interactions.receive(message(browserContinue(task.request.execution), { user: 'other', chatType: 'p2p' })); await h.drain(); assert.equal(h.admission.store.requests().length, 1);
   const intent = message(browserContinue(task.request.execution), { chatType: 'p2p' }); h.interactions.receive(intent); await h.drain();

@@ -72,6 +72,187 @@ Initial verification uncertainty requires local CLI/descendant/effect inspection
 
 `/verification` reads history. Profile drift, changed registered policy bytes (including Git-ignored files), changed Git HEAD or modified report hashes are stale; dirty source has unverified applicability. Unchanged source/reports do not revalidate environment, fixtures or release eligibility. Release Kit retains separately authorized publication and its own revalidation.
 
+A passing Web observation can be registered through [delivery waiting](usage.md#交付等待p1-网关) when strict Git observations before and after the run match its clean commit. Historical reports without these observations remain available through `/verification`. The reference includes the commit and a SHA-256 over the two retained report hashes. Exact owner confirmation admits one ordinary same-thread request. The gateway and Worker reuse the recorded profile, source and report checks before admission and launch. Validation still owns the underlying run and observations.
+
+## WeChat visual receipts
+
+The local operator can queue a separate screenshot receipt for a completed
+owner-private ordinary task. The operator reviews the destination execution,
+candidate worktree and selected screenshots before invoking the managed command.
+The gateway checks the task's sealed projection and private chat, then reads
+the selected reports and screenshot bytes under the named candidate root.
+This imports evidence from a finished run. Automated WeChat execution,
+recording a human pass and publication use separate workflows.
+
+The operator prepares an owner-only (`0600`) local JSON file with:
+
+| Field | Meaning |
+| --- | --- |
+| `projectRoot` | Canonical absolute path to the clean candidate Git worktree with an HTTPS origin. The normalized origin contributes to the source digest. |
+| `projectId`, `commit` | Exact project ID and full candidate commit recorded in each planned report. |
+| `reviewFocus` | Brief text describing what the reviewer should inspect in the pictures. |
+| `scenes` | One to three entries, each with the WeChat run UUID in `run`, exact `report.json` SHA-256 (hex, no prefix) in `reportSha256`, and a declared `checkpoint` and readable `label`. |
+| `pullRequest` | Optional positive integer. The GitHub repository comes from the clean candidate's HTTPS origin. Displayed with the candidate and base when a delivery workflow is configured. |
+
+Invoke `npm run handoff -- visual-receipt <consumer-state-root> <execution-id> <absolute-private-plan>` against the running pilot. The state root identifies the managed consumer. The command returns the delivery ID and registration status. The Feishu app needs image upload and existing message permissions. A confirmed reply becomes another quotation anchor for the same task. A recalled or deleted original message produces terminal `target-unavailable`, visible when the same plan is submitted again.
+
+The Feishu reply separates the automated result, candidate and pending human
+review. The first two screenshots appear side by side with their scene names
+and assertion counts. A single screenshot or a third screenshot has its own
+row. Tap a screenshot to open the original.
+The receipt uses Card JSON 2.0 and needs Feishu client 7.20 or later.
+Check the reviewing device's version during mobile acceptance.
+See [Feishu client compatibility](https://open.feishu.cn/document/feishu-cards/card-json-v2-breaking-changes-release-notes).
+
+## Web screenshot review receipts
+
+The local operator can use the same private `visual-receipt` command to
+send candidate screenshots from a completed ordinary task as native Feishu
+images. Use the clean candidate worktree, verify that the displayed PR still
+points to its recorded commit, and review the screenshots before sending.
+Place one to three PNGs (up to 2 MiB each) in the worktree's ignored
+`.ui-eval/visual-review/` directory. The `0600` plan keeps the same candidate,
+project, review focus and optional PR fields. Set `format` to `web-screenshot`
+and replace `scenes` with `screenshots` entries containing a bare PNG `file`,
+its exact lowercase hex `sha256`, and a short `label`.
+
+The gateway verifies the candidate, PNG chunk integrity and screenshot hashes,
+then sends the images through the existing persistent card outbox. The default
+button is **仅确认验收**. Set `merge: true` with a `pullRequest` to request
+the single merge button. This requires the repository to have a workflow
+registered with `manualRelease: true`. Project checks are evaluated by that
+workflow. The operator binds this plan to the original task and verifies its
+scope before queueing. Quote the delivered card in the registered owner-private
+chat to report problems or request a follow-up.
+
+### Review actions on new receipts
+
+The enrolled private owner and approver can record visual acceptance in the
+card. This updates the original message without starting Codex. A quoted reply
+continues the original task and includes the card's observed review state.
+Existing delivered cards retain their original display and quotation behavior.
+
+With `manualRelease: true`, an eligible card offers one button,
+**通过并合并 PR**. Eligibility is an explicitly merge-bound Web plan or an
+existing WeChat plan with passing selected scenes and a bound PR. The click
+accepts and authorizes the displayed candidate. A conflict is shown on the
+same card. Candidate changes require fresh evidence and a new receipt.
+After a provider-confirmed merge, the gateway updates the card and queues one
+reply asking about deployment or release. Quoting the card or that reply
+continues the original task. The question retries within the same 55-minute
+Feishu UUID window as visual receipts. On expiry the gateway retains the
+unconfirmed delivery separately from the verified merge. A reply asking to
+release is a new request under the project's existing publication rules.
+
+Legacy WeChat workflows can offer a separate acceptance choice and a separate
+post-merge upload for a configured developer target. Duplicate clicks consult
+the retained result. Inspect the provider after an uncertain write before
+making a new delivery decision.
+
+Configure the repository workflow in private `HANDOFF_CONFIG`. These are
+deployment-owned programs outside the candidate checkout.
+
+```json
+{
+  "visualReviewWorkflows": {
+    "owner/repository": {
+      "executable": "/private/workflows/project-delivery",
+      "sha256": "<64 lowercase hex digits>",
+      "base": "main",
+      "manualRelease": true
+    }
+  }
+}
+```
+
+The enrolled runtime owner owns the executable, which must be a regular file
+at its canonical absolute path with owner-only write mode. The gateway reads
+the bytes once, checks their registered digest and runs a private snapshot from
+the protected system temporary directory. Use absolute paths for any adapter
+dependencies. The snapshot preserves the executable name and content.
+`manualRelease: true` is an operator assertion about the verified project
+workflow. Register it only when merge can be performed without a deployment,
+store submission or release triggered by the merge itself. Check repository
+push workflows and other release integrations before enrollment. The legacy
+`uploadTarget` identifies a separately approved developer app.
+The gateway also rechecks the recorded approver against the current owner
+scope and approval configuration before launch, including after restart.
+The program receives a single JSON argument with `id`, `action` (`merge` or
+`upload`), `repository`, `commit` (full reviewed commit), `pullRequest` and
+`base`. A single-button adapter must require `action: "merge"` and
+`manualRelease: true` before writing, and echo `manualRelease: true` in its
+receipt. This also rejects calls from a gateway version without the
+single-button contract. Legacy upload includes the recorded `mergeCommit`
+and `target`. The program returns one JSON result. Standard output is reserved for the result. Use
+the pair of `id` and `action` to correlate provider effects and evidence.
+
+The workflow owns repository checks and authorization, exact-head and base
+checks, and provider verification. Before each single-button merge, verify that
+merging the exact candidate into the current target cannot trigger release.
+Account for the resulting workflows and current provider-side automation.
+Use a merge mechanism that keeps this guarantee through the write. Return
+`blocked/release-policy` if separation cannot be established. For GitHub,
+enforce the expected head at the merge write and read back the actual merge commit. For upload, verify
+the source and release artifact, developer app, version and applicable
+checks using the project's release tooling. Keep any provider-specific
+observations and uncertain effects in that tool's own ledger. Stdout must
+echo the request identity and report one of these outcomes:
+
+| Status | Additional fields and meaning |
+| --- | --- |
+| `blocked` | `reason` is one of `stale-source`, `conflict` (merge only), `release-policy` (single-button merge only), `checks`, `authorization`, `target-unavailable`. Use only when the requested effect is confirmed absent. |
+| `merged` | `mergeCommit` is the provider-confirmed full merge SHA. |
+| `uploaded` | `version` and `receipt` are the verified developer version and receipt identifier. Echo the exact `mergeCommit` and `target`. |
+
+An error, timeout or unusable result after starting the program leaves the
+effect unknown. A gateway restart retains that distinction and never
+automatically repeats a started action. After confirming the previous workflow
+and its provider operations have settled, the local operator can inspect the
+provider and record the result through the authenticated gateway:
+
+```sh
+npm run handoff -- visual-reconcile <consumer-state-root> <delivery-id> <absolute-private-inspection>
+```
+
+The owner-only JSON file names the original adapter `id` (delivery ID) and the exact `action`, `repository`, `commit`,
+`pullRequest` and `base`, plus an `evidence` reference to the inspection.
+Upload observations also include the original `mergeCommit` and `target`.
+Use `status: "absent"` if the provider confirms no effect, `status: "merged"`
+with the verified `mergeCommit`, or `status: "uploaded"` with the verified
+`version` and `receipt`. The command retains the prior unknown state and
+inspection record, then updates the existing card. A confirmed absence
+releases the corresponding guard. Any later write requires a separate click
+on an eligible card. An exact repeat of the inspection records one outcome.
+
+Drain queued actions and pending
+card updates before replacing the gateway. Preserve its visual review
+ledger during backup and rollback.
+
+The gateway reads only the selected checkpoint PNGs with verified digests, the
+same clean captured source and runtime across scenes, and a matching origin and
+HEAD before and after the read. Passed or failed scenarios with settled capture
+can provide evidence. Inconclusive reports stay in UI-eval. The outbox holds temporary private image bytes until upload returns
+an `image_key`. It reuses the confirmed keys and message UUID for message
+retry. Image upload and delivery run separately from ordinary replies and
+native prompts. SQLite overwrites the staged bytes during key replacement.
+Exact duplicate plans look up the same receipt before inspecting the worktree,
+so retained delivery can be checked after the original files move.
+Explicit content denial returns `content-rejected`. At the 55-minute receipt
+deadline, an outstanding delivery becomes `delivery-unconfirmed`. That bound
+keeps automatic sends inside Feishu's one-hour UUID deduplication window.
+Apply the same privacy controls to the transport database and its snapshots
+as to the source screenshots. Uploading sends the selected image bytes to
+Feishu. The original validation and its scope remain in UI-eval.
+
+For an unconfirmed local command, retry the same execution and plan. A
+confirmed queue ID means the receipt was recorded for delivery. Before a
+gateway upgrade or downgrade, quiesce the current gateway to stop new visual
+receipt admission and drain its outbox with that version. This keeps any
+outstanding retry on its original message format and UUID. Keep the current
+gateway running if its outbox cannot drain.
+
+Older pinned Web engines can emit an integration source digest without the source object. The runner uses the pinned engine's digest function to match a canonical adapter report and its embedded source to the digests in the integration summary before retaining its commit.
+
 ## Upgrade and isolated probe
 
 Drain tasks, controls, prompts and delivery before coordinated gateway/Worker replacement. Do not activate a mixed-version pair for selected tasks. The compatible rollback converter requires terminal selections, inspected guarded unknowns and drained final projections; it archives the additive ledger and original native reports. Retain project report files separately. Never restore an old database over new receipts.
