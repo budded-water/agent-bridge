@@ -4899,7 +4899,7 @@ test('owner Codex discovery limits title listing and direct progress to configur
       { ...row, id: child, source: 'appServer', parentThreadId: first, name: 'child thread' },
     ];
     return {
-      registry: personalSessions(undefined), projects: personalCodexProjects({ ride: directory }),
+      registry: personalSessions({ [first]: { threadId: second, directory } }), projects: personalCodexProjects({ ride: directory }),
       connect: () => ({
         async start() {}, async close() {},
         async request<T>(method: string, input: unknown): Promise<T> {
@@ -4915,8 +4915,9 @@ test('owner Codex discovery limits title listing and direct progress to configur
             return { thread: threads.find(thread => thread.id === params.threadId) } as T;
           }
           assert.equal(method, 'thread/turns/list');
-          assert.deepEqual(params, { threadId: first, limit: 1, itemsView: 'notLoaded' });
-          return { data: [{ status: 'interrupted' }] } as T;
+          assert.deepEqual(params, { threadId: params.threadId, limit: 1, itemsView: 'notLoaded' });
+          assert.ok(params.threadId === first || params.threadId === second);
+          return { data: [{ status: params.threadId === first ? 'interrupted' : 'completed' }] } as T;
         },
       }),
     };
@@ -4944,11 +4945,12 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.equal(list.match(/Review 打车需求/gu)?.length, 2);
   assert.ok(list.includes(first) && list.includes(second));
   assert.doesNotMatch(list, /private transcript|outside project|child thread/u);
-  assert.match(await query('/codex-session '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
-  assert.match(await query('/codex-session '+outside), /无法核对/u);
-  assert.match(await query('/codex-session '+child), /无法核对/u);
-  assert.match(await query('/codex-queue '+first+' no grant'), /已登记/u);
-  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.match(await query('/codex-session-id '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
+  assert.match(await query('/codex-session '+first), /最近一轮 · 已结束/u);
+  assert.match(await query('/codex-session-id '+outside), /无法核对/u);
+  assert.match(await query('/codex-session-id '+child), /无法核对/u);
+  assert.match(await query('/codex-queue '+second+' no grant'), /已登记/u);
+  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
   assert.equal(h.codex.calls.length, 0);
   assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });

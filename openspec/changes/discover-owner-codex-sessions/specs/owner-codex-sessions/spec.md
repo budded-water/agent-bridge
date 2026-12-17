@@ -12,7 +12,8 @@ A managed gateway SHALL offer Codex session discovery only to the enrolled owner
 
 #### Scenario: The owner requests a discovered thread by ID
 
-- **WHEN** the owner asks for progress using a full thread ID
+- **WHEN** the owner asks for progress using the full thread ID command
+- **AND** an identically spelled registered alias may refer to another session
 - **THEN** the gateway verifies the returned thread identity and its membership in a configured discovery directory before reading the latest turn status
 - **AND** it reports saved status and qualifies real-time activity when the server cannot observe it
 

@@ -28,7 +28,7 @@ const turnLabels = new Map([
 const unknownQueue = (alias: string) => `Codex 会话 · ${alias}\n入队结果尚未确认，请先核对原会话队列。Zhe 不会自动重试。`;
 const usage = '发送 /codex-sessions 查看已登记会话，/codex-session 别名 查看进度，/codex-queue 别名 指令 排入下一轮。';
 
-const discoveryUsage = '发送 /codex-sessions 项目 [标题] 查找会话，/codex-session 完整ID 查看进度。';
+const discoveryUsage = '发送 /codex-sessions 项目 [标题] 查找会话，/codex-session-id 完整ID 查看进度。';
 
 type Binding = { threadId: string; directory: string };
 export type PersonalSessions = ReadonlyMap<string, Binding>;
@@ -106,7 +106,7 @@ export class OwnerCodexSessions {
   help(): string[] {
     return [
       '- `/codex-sessions` 查看可查询项目和已登记别名',
-      ...(this.projects.size ? ['- `/codex-sessions 项目 [标题]` 查找会话', '- `/codex-session 完整ID` 查看进度'] : []),
+      ...(this.projects.size ? ['- `/codex-sessions 项目 [标题]` 查找会话', '- `/codex-session-id 完整ID` 查看进度'] : []),
       ...(this.registry.size ? ['- `/codex-session 别名` 查看进度', '- `/codex-queue 别名 指令` 向已登记会话排队'] : []),
     ];
   }
@@ -178,7 +178,7 @@ export class OwnerCodexSessions {
     }
     if (!rows.length) return `项目 ${project} 中没有找到符合条件的会话。`;
     return [`项目 ${project} 的近期 Codex 会话（北京时间）`, fencedPreview(rows.join('\n\n')),
-      '复制完整 ID 后发送 /codex-session 完整ID 查看进度。'].join('\n\n');
+      '复制完整 ID 后发送 /codex-session-id 完整ID 查看进度。'].join('\n\n');
   }
 
   private async progress(client: Client, label: string, thread: Record<string, unknown>, threadId: string): Promise<string> {
@@ -212,11 +212,12 @@ export class OwnerCodexSessions {
     }
     const list = /^\/codex-sessions[ \t]+([a-z0-9][a-z0-9_-]{0,39})(?:[ \t]+([^\r\n]{1,120}))?$/u.exec(command);
     const project = showDiscovery && list ? this.projects.get(list[1]!) : undefined;
-    const detail = /^\/codex-session\s+([a-z0-9][a-z0-9_-]{0,39})$/iu.exec(command);
+    const detail = /^\/codex-session\s+([a-z0-9][a-z0-9_-]{0,39})$/u.exec(command);
+    const idDetail = /^\/codex-session-id[ \t]+([0-9a-f-]{36})$/iu.exec(command);
     const queue = /^\/codex-queue[ \t]+([a-z0-9][a-z0-9_-]{0,39})\s+([\s\S]+)$/u.exec(command);
     const alias = detail?.[1] ?? queue?.[1];
     const binding = alias && this.registry.get(alias);
-    const discoveredId = !binding && showDiscovery && detail?.[1] && uuid.test(detail[1]) ? detail[1].toLowerCase() : undefined;
+    const discoveredId = showDiscovery && idDetail?.[1] && uuid.test(idDetail[1]) ? idDetail[1].toLowerCase() : undefined;
     const threadId = (binding && binding.threadId) || discoveredId;
     const text = queue?.[2];
     if ((!project && !threadId) || (queue && (!text || text.length > 4000))) {
@@ -253,8 +254,8 @@ export class OwnerCodexSessions {
       } else {
         verifyDirectory(thread.cwd);
       }
-      if (detail) {
-        const progress = await this.progress(client, alias!, thread, threadId);
+      if (detail || discoveredId) {
+        const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId);
         if (this.ownsGateway() && (binding || discoveryAllowed())) {
           if (discoveredId) verifyDirectory(thread.cwd);
           this.once(message, progress);
