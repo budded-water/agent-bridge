@@ -73,9 +73,20 @@ export class OwnerCodexSessions {
   stop(): void { this.stopping = true; }
 
   sync(): void {
+    if (!this.ownsGateway()) return;
     const { tenant, operator: user, chat } = this.admission.scope;
     for (const { id, alias } of this.state.personalQueuePending(tenant, user, chat)) {
       if (id !== this.inFlight) this.state.finishPersonalQueue({ tenant, user, chat, id }, unknownQueue(alias));
+    }
+  }
+
+  private ownsGateway(): boolean {
+    if (this.stopping) return false;
+    try {
+      this.options?.assertOwnership?.();
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -92,7 +103,7 @@ export class OwnerCodexSessions {
   }
 
   private async handle(message: IncomingMessage): Promise<void> {
-    if (this.stopping || this.state.hasSeen(message)) return;
+    if (!this.ownsGateway() || this.state.hasSeen(message)) return;
     if (message.text.trim() === '/codex-sessions') {
       const aliases = Array.from(this.registry.keys()).sort().join('、');
       this.once(message, aliases ? `已登记的 Codex 会话 · ${aliases}\n${usage}` : '还没有登记可从飞书访问的 Codex 会话。');
@@ -132,6 +143,7 @@ export class OwnerCodexSessions {
         const status = record(thread.status).type;
         const activity = status === 'active' ? '正在运行' : status === 'idle' ? '空闲' : '实时状态待核实';
         const updatedAt = typeof thread.updatedAt === 'number' && Number.isFinite(thread.updatedAt) ? new Date(thread.updatedAt * 1000) : undefined;
+        if (!this.ownsGateway()) return;
         this.once(message, [
           `Codex 会话 · ${alias}`,
           `当前活动 · ${activity}`,
@@ -140,12 +152,11 @@ export class OwnerCodexSessions {
         ].join('\n'));
         return;
       }
+      if (!this.ownsGateway()) return;
       if (this.admission.store.maintenance.paused) {
         this.once(message, '网关正在维护，未提交排队指令。');
         return;
       }
-      this.options?.assertOwnership?.();
-      if (this.stopping) throw new Error('Gateway is stopping');
       if (!this.state.reservePersonalQueue(message, alias!)) return;
       this.inFlight = message.id;
       const clientUserMessageId = createHash('sha256').update(JSON.stringify([message.tenant, message.id])).digest('hex');
@@ -155,8 +166,10 @@ export class OwnerCodexSessions {
       if (!uuid.test(result?.queuedSubmission?.id ?? '') || result.queuedSubmission.clientUserMessageId !== clientUserMessageId) {
         throw new Error('Codex queue acknowledgement does not match');
       }
+      if (!this.ownsGateway()) return;
       this.state.finishPersonalQueue(message, `Codex 会话 · ${alias}\nCodex 已确认入队，等待原会话处理。\n队列编号 · ${result.queuedSubmission.id}`);
     } catch {
+      if (!this.ownsGateway()) return;
       if (this.inFlight === message.id) this.state.finishPersonalQueue(message, unknownQueue(alias!));
       else this.once(message, '暂时无法核对已登记的 Codex 会话，本次没有提交指令。');
     } finally {

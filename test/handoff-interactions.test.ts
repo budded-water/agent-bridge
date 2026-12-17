@@ -4724,7 +4724,9 @@ test('owner Codex commands validate binding, report stored progress and queue on
   loseLeaseDuringRead = true;
   const fenced = h.actor('/codex-queue login should not outlive the lease');
   h.interactions.receive(fenced);
-  await flushUntil(fenced.id, /没有提交指令/u);
+  await until(() => !ownsGateway);
+  await drain(h);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === fenced.id));
   assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
   ownsGateway = true;
   loseLeaseDuringRead = false;
@@ -4744,6 +4746,11 @@ test('owner Codex commands validate binding, report stored progress and queue on
   // Persist exactly the state left if the gateway crashes before recording the native acknowledgement.
   const interrupted = h.actor('/codex-queue login interrupted before writing the final notice');
   assert.ok(h.interactions.transport.state.reservePersonalQueue(interrupted, 'login'));
+  ownsGateway = false;
+  await drain(h);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 1);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === interrupted.id && row.text.includes('入队结果尚未确认')));
+  ownsGateway = true;
   await h.restart();
   await flushUntil(interrupted.id, /入队结果尚未确认/u);
   h.interactions.receive(first);
