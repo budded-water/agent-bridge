@@ -14,7 +14,7 @@ import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/g
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
-import { personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
+import { personalCodexProjects, personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
@@ -4885,6 +4885,72 @@ test('owner Codex commands validate binding, report stored progress and queue on
     assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
   }
   assert.equal(h.admission.store.requests().length, 0);
+});
+
+test('owner Codex discovery limits title listing and direct progress to configured directories without granting queue access', async t => {
+  const first = randomUUID(), second = randomUUID(), outside = randomUUID(), child = randomUUID();
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => {
+    const row = { name: 'Review 打车需求', cwd: directory, source: 'vscode', ephemeral: false, parentThreadId: null,
+      updatedAt: 1797504301, status: { type: 'notLoaded' }, preview: 'private transcript' };
+    const threads = [
+      { ...row, id: first }, { ...row, id: second, updatedAt: row.updatedAt - 3_600, source: 'cli' },
+      { ...row, id: outside, cwd: directory + '-outside', name: 'outside project' },
+      { ...row, id: child, source: 'appServer', parentThreadId: first, name: 'child thread' },
+    ];
+    return {
+      registry: personalSessions(undefined), projects: personalCodexProjects({ ride: directory }),
+      connect: () => ({
+        async start() {}, async close() {},
+        async request<T>(method: string, input: unknown): Promise<T> {
+          const params = input as Record<string, unknown>;
+          calls.push({ method, params });
+          if (method === 'thread/list') {
+            assert.deepEqual(params, { cwd: directory, searchTerm: '打车需求', archived: false, sortKey: 'updated_at',
+              sortDirection: 'desc', limit: 10, sourceKinds: ['cli', 'vscode', 'appServer'], useStateDbOnly: true });
+            return { data: threads } as T;
+          }
+          if (method === 'thread/read') {
+            assert.equal(params.includeTurns, false);
+            return { thread: threads.find(thread => thread.id === params.threadId) } as T;
+          }
+          assert.equal(method, 'thread/turns/list');
+          assert.deepEqual(params, { threadId: first, limit: 1, itemsView: 'notLoaded' });
+          return { data: [{ status: 'interrupted' }] } as T;
+        },
+      }),
+    };
+  });
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  async function query(text: string): Promise<string> {
+    const event = h.actor(text);
+    assert.equal(h.interactions.receive(event).status, 'personal-codex');
+    await drain(h);
+    const replies = h.sent.filter(row => row.options?.replyTo === event.id);
+    assert.equal(replies.length, 1);
+    return replies[0]!.text;
+  }
+
+  for (const sender of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }]) {
+    assert.equal(h.interactions.receive(h.actor('/codex-sessions ride 打车需求', sender)).status, 'rejected');
+  }
+  assert.equal(h.admission.ownerPrivateChatConfirmed(), false);
+  assert.match(await query('/codex-sessions'), /可查询的 Codex 项目 · ride/u);
+  assert.match(await query('/codex-sessions arbitrary'), /发送 \/codex-sessions 项目/u);
+  assert.equal(calls.length, 0);
+
+  const list = await query('/codex-sessions ride 打车需求');
+  assert.equal(list.match(/Review 打车需求/gu)?.length, 2);
+  assert.ok(list.includes(first) && list.includes(second));
+  assert.doesNotMatch(list, /private transcript|outside project|child thread/u);
+  assert.match(await query('/codex-session '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
+  assert.match(await query('/codex-session '+outside), /无法核对/u);
+  assert.match(await query('/codex-session '+child), /无法核对/u);
+  assert.match(await query('/codex-queue '+first+' no grant'), /已登记/u);
+  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.equal(h.codex.calls.length, 0);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });
 
 test('personal session registration requires exact unique threads and a local directory', t => {

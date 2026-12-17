@@ -98,7 +98,7 @@ export class PilotInteractions {
     if (/^\/browser-retry(?:\s|$)/.test(message.text.trim()) || browserAllowIntent(message.text)) return this.browserAccess.receive(message);
     if (/^\/(?:matters|matter-new|matter-bind)(?:\s|$)/.test(message.text.trim())) return this.matters.receive(message);
     if (/^\/delivery(?:-wait|-confirm)?(?:\s|$)/.test(message.text.trim())) return this.deliveries.receive(message);
-    if (this.personalCodex.registry.size && /^\/codex-(?:sessions?|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
+    if (this.personalCodex.enabled && /^\/codex-(?:sessions?|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
     if (/^\/(?:tasks|task)(?:\s|$)/.test(message.text.trim())) return this.tasks.receive(message);
     if (/^\/(?:rules|reviews|review|review-retry)(?:\s|$)/.test(message.text.trim())) return this.permissions.receive(message);
     if (/^\/findings(?:\s|$)/.test(message.text.trim())) return this.findingsCommand(message);
@@ -187,8 +187,8 @@ export class PilotInteractions {
           Object.keys(this.profiles).length ? section('项目验证', ['- `/verify profile 任务内容` 新建验证任务',
             ...(Object.values(this.profiles).some(p => p.repair) ? ['- `/verify-repair profile 任务内容` 显式允许一轮修复'] : []),
             '- `/verification 任务编号` 查看历史观测', '- `/findings` 汇总待核对验证线索（只读）']) : undefined,
-          this.personalCodex.registry.size && this.personalCodex.allows(message)
-            ? section('本机 Codex 会话', ['- `/codex-sessions` · `/codex-session 别名` · `/codex-queue 别名 指令`']) : undefined,
+          this.personalCodex.enabled && this.personalCodex.allows(message)
+            ? section('本机 Codex 会话', this.personalCodex.help()) : undefined,
           section('帮助', ['`/help` 查看本说明'])), { replyTo: message.id });
       return { status: 'help' as const };
     }
