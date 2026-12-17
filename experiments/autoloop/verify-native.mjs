@@ -15,17 +15,21 @@ import { CodexClient } from '../../dist/codex/client.js';
 import { normalizeMessage } from '../../dist/feishu.js';
 import { PilotInteractions } from '../../dist/handoff/interactions.js';
 import { loadConfig } from '../../dist/config.js';
+import { acquireRoot, fenceFile, manageRuntime, openRuntimeControl, writePrivate } from '../../dist/handoff/ownership.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const upstream = pinnedSource(process.argv[2] ?? process.env.AUTOLOOP_SOURCE);
 const native = process.argv.includes('--native');
+const deferred = process.argv.includes('--followups');
+assert.ok(!(native && deferred), 'Deferred acceptance uses scripted Codex');
 const scratch = realpathSync(mkdtempSync('/tmp/assigned-native-'));
 const home = join(scratch, 'home'), project = join(scratch, 'project'), state = join(scratch, 'state');
 const auditFile = join(scratch, 'audit.jsonl');
+const ownerRoot = join(scratch, 'owner'), wakeupDirectory = join(scratch, 'wakeup');
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(AGENT_AUTOLOOP_|HANDOFF_|BRIDGE_PROBE_|FEISHU_)/.test(name) && name !== 'NODE_TEST_CONTEXT'));
 Object.assign(env, { AGENT_AUTOLOOP_HOME: home, SHELL: '/bin/sh', HANDOFF_RUNNER: join(root, 'dist/handoff/run-assignment.js') });
 const cli = ['--disable-warning=ExperimentalWarning', join(upstream, 'bin/agent-autoloop.ts')];
-let up, admission, runtime, reservation, interactions;
+let up, admission, runtime, reservation, interactions, lease, controller;
 const deliveries = [];
 const reactions = new Map();
 const socketRoots = new Set();
@@ -42,14 +46,18 @@ async function stopUp(signal = 'SIGTERM') {
 const audit = () => readFileSync(auditFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
 try {
   process.umask(0o077);
-  for (const directory of [home, project]) mkdirSync(directory, { mode: 0o700 });
+  for (const directory of [home, project, ownerRoot, wakeupDirectory]) mkdirSync(directory, { mode: 0o700 });
   writeFileSync(auditFile, '');
   writeFileSync(join(home, 'rules.json'), JSON.stringify({
     sources: { fixture: { name: 'Fixture admission' } },
-    agents: { native: { name: 'Assigned native executor', worker: 'fixture-worker', use: 'bridge-native', access: 'read', timeout: 2 } },
+    agents: { native: { name: 'Assigned native executor', worker: 'fixture-worker', use: 'bridge-native', access: 'read', timeout: 2 },
+      ...(deferred ? { wakeup: { name: 'Deferred follow-up wakeup', worker: 'fixture-worker', use: 'command', access: 'read', timeout: 1,
+        command: [process.execPath, join(root, 'dist/handoff/migrate-cli.js'), 'followup-tick', ownerRoot] } } : {}) },
     channels: { fixture: { name: 'Synthetic human destination' } },
     rules: [{ name: 'pilot', to: 'native', cwd: project, group: 'pilot-project', parallel: 1, resume: false,
-      when: { source: 'fixture', types: [REQUEST_EVENT] }, prompt: 'Dispatch metadata; task content belongs to admission state.', tell: 'always' }],
+      when: { source: 'fixture', types: [REQUEST_EVENT] }, prompt: 'Dispatch metadata; task content belongs to admission state.', tell: 'always' },
+    ...(deferred ? [{ name: 'followup-wakeup', when: { cron: '* * * * *' }, to: 'wakeup', cwd: wakeupDirectory,
+      group: 'wakeup', parallel: 1, resume: false, tell: 'never' }] : [])],
   }));
   const key = (kind, name) => {
     const result = spawnSync(process.execPath, [...cli, 'key', 'new', kind, name], { env, encoding: 'utf8' });
@@ -57,7 +65,7 @@ try {
   };
   const ownerKey = key('owner', 'fixture-owner'), workerKey = key('worker', 'fixture-worker'), sourceKey = key('source', 'fixture');
   const plugin = join(home, 'plugins/bridge-native'); mkdirSync(plugin, { recursive: true });
-  copyFileSync(join(root, 'experiments/autoloop/native-agent.ts'), join(plugin, 'agent.ts'));
+  copyFileSync(join(root, 'integrations/autoloop/bridge-native/agent.ts'), join(plugin, 'agent.ts'));
   reservation = createServer();
   await new Promise((done, fail) => { reservation.once('error', fail); reservation.listen(0, '127.0.0.1', done); });
   const port = reservation.address().port;
@@ -68,15 +76,15 @@ try {
     projects: { pilot: project }, pilot: 'pilot', hubInstance: 'fixture-hub', source: 'fixture', rule: 'pilot', agent: 'native', agentUse: 'bridge-native' };
   const bridgeConfig = join(scratch, 'bridge.config.json');
   writeFileSync(bridgeConfig, JSON.stringify({ allowedUsers: [scope.operator, 'ou_fixture_admin'], allowedTenant: scope.tenant, enableGroups: false,
-    approvalUsers: ['ou_fixture_admin'], approvalChat: 'oc_fixture_admin', codexExecutable: native ? 'codex' : process.execPath,
+    approvalUsers: [deferred ? scope.operator : 'ou_fixture_admin'], approvalChat: deferred ? scope.chat : 'oc_fixture_admin', codexExecutable: native ? 'codex' : process.execPath,
     stateDirectory: state, projects: scope.projects, projectRouting: 'workspace' }));
   const privateConfig = join(scratch, 'handoff.config.json');
-  writeFileSync(privateConfig, JSON.stringify({ scope, stateDirectory: state, bridgeConfig, hubUrl: url }));
+  writeFileSync(privateConfig, JSON.stringify({ scope, stateDirectory: state, bridgeConfig, hubUrl: url, deferredFollowups: deferred }));
   Object.assign(env, { HANDOFF_CONFIG: privateConfig, HANDOFF_SOURCE_KEY: sourceKey,
     HANDOFF_CODEX_PREFIX: native ? '[]' : JSON.stringify([join(root, 'test/fixtures/codex-probe.mjs'), auditFile]) });
   admission = new PilotAdmission(state, scope, loadConfig(bridgeConfig).projectRouting);
   const ingress = new FeishuAdmission(admission, 'ou_fixture_bot');
-  const outbox = new SourceOutbox(admission, new AutoloopSource(url, sourceKey));
+  let outbox = new SourceOutbox(admission, new AutoloopSource(url, sourceKey));
   runtime = new NativeExecutions(admission, loadConfig(bridgeConfig));
   const openInteractions = (config = loadConfig(bridgeConfig)) => new PilotInteractions(admission, config, outbox, runtime, {
     send: async (chat, text, id, options) => { deliveries.push({ chat, text, id, options }); return 'fixture-reply-' + id; },
@@ -84,7 +92,7 @@ try {
     addReaction: async message => { reactions.set(message, 'fixture-reaction-' + message); return reactions.get(message); },
     findReaction: async message => reactions.get(message),
     removeReaction: async message => { reactions.delete(message); },
-  }, [sourceKey]);
+  }, [sourceKey], undefined, undefined, undefined, undefined, deferred);
   interactions = openInteractions();
   await interactions.recover();
   const actor = (text, extra = {}) => ({ tenant: scope.tenant, user: scope.operator, chat: scope.chat, id: randomUUID(), text, ...extra });
@@ -115,7 +123,47 @@ try {
     try { const value = await runtime.inspect(request.execution); return value.turn && value; } catch { return; }
   };
   start(); await ready();
-  if (native) {
+  if (deferred) {
+    writePrivate(join(ownerRoot, fenceFile), { version: 1, root: ownerRoot, role: 'pilot', data: state, operation: 'fixture' });
+    lease = await acquireRoot(ownerRoot, 'pilot', state);
+    const openController = () => openRuntimeControl(lease, request => {
+      assert.equal(request.command, 'followup-tick');
+      lease.assertHeld();
+      return interactions.followupTick();
+    });
+    controller = await openController();
+    const first = await submit('deferred-anchor', 'case-complete');
+    assert.equal((await ended(first)).status, 'completed'); await settledHub();
+    const before = audit().filter(item => item.event === 'turn/start').length;
+    const booking = normalizeMessage(raw('booking', '/follow-up 1 ' + first.execution + ' case-complete'), 'ou_fixture_bot');
+    assert.equal(interactions.receive(booking).status, 'follow-up');
+    assert.deepEqual(await manageRuntime(ownerRoot, 'followup-tick'), { released: false });
+    assert.equal(admission.store.requests().length, 1);
+
+    await controller.close(true); await interactions.close(); admission.close();
+    admission = new PilotAdmission(state, scope, loadConfig(bridgeConfig).projectRouting);
+    outbox = new SourceOutbox(admission, new AutoloopSource(url, sourceKey));
+    runtime = new NativeExecutions(admission, loadConfig(bridgeConfig));
+    interactions = openInteractions(); await interactions.recover();
+    controller = await openController();
+    interactions.receive(booking);
+    const followup = await until('cron releases the durable booking', async () => {
+      await interactions.flush();
+      return admission.store.requestForMessage(booking);
+    }, 130_000);
+    assert.equal((await ended(followup)).status, 'completed'); await settledHub();
+    assert.equal(audit().filter(item => item.event === 'turn/start').length, before + 1);
+    assert.equal(runtime.evidence(followup.execution).outcome.thread, runtime.evidence(first.execution).outcome.thread);
+    assert.equal(admission.store.assignmentRuns(followup.id).length, 1);
+    assert.ok((await hubState()).runs.some(run => run.rule === 'followup-wakeup' && run.state === 'done'));
+    assert.deepEqual(await manageRuntime(ownerRoot, 'followup-tick'), { released: false });
+    assert.equal(admission.store.requests().length, 2);
+    await until('deferred final answer to the original booking', async () => {
+      await interactions.flush();
+      return deliveries.some(item => item.options?.replyTo === booking.id && item.text.includes('model text must never become scheduler instructions'));
+    });
+    console.log('PASS: real Auto Loop cron ran the fixed command and resumed exactly one owner-deferred task after gateway restart');
+  } else if (native) {
     let thread;
     for (const id of ['native-first', 'native-followup']) {
       const request = await submit(id, 'Reply with exactly P1_NATIVE_OK. Do not call tools, read files, edit files, send messages or perform other actions.');
@@ -293,6 +341,34 @@ try {
     assert.ok(audit().filter(item => item.event === 'initialize').every(item => item.schedulerSecrets === false));
     assert.ok(audit().filter(item => ['thread/start', 'thread/resume'].includes(item.event)).every(item => item.workspaceMode === true));
     console.log('PASS: app-server loss, lost native start acknowledgement and owner-process loss retain project guards');
+
+    const currentRunner = env.HANDOFF_RUNNER;
+    await stopUp();
+    env.HANDOFF_RUNNER = join(root, 'test/fixtures/worker-lost-before-owner.mjs');
+    start(); await ready();
+    const beforePublication = audit().filter(item => item.event === 'turn/start').length;
+    const noOwner = await submit('loss-before-owner-publication', 'case-complete');
+    await until('Worker claims a permit without publishing an owner', () => admission.store.execution(noOwner.execution));
+    await settledHub();
+    assert.equal(existsSync(join(state, 'executions', noOwner.execution, 'native-owner.json')), false);
+    assert.equal(admission.store.execution(noOwner.execution).status, 'active');
+    await runtime.poll(Date.now() + 30_000);
+    assert.equal(admission.store.execution(noOwner.execution).status, 'unknown');
+    assert.equal(admission.store.unsettled()[0].id, noOwner.execution);
+    assert.equal(audit().filter(item => item.event === 'turn/start').length, beforePublication);
+    await interactions.flush();
+    ingress.reconcile(raw('inspect-pre-publication-loss', '/reconcile ' + noOwner.execution), {
+      execution: noOwner.execution, processSettled: true, effectsChecked: true,
+      reference: 'The isolated fixture ceased after grant and did not launch a native owner',
+    });
+    await stopUp();
+    env.HANDOFF_RUNNER = currentRunner;
+    start(); await ready();
+    const fresh = await submit('after-inspected-pre-publication-loss', 'case-complete');
+    assert.equal((await ended(fresh)).status, 'completed'); await settledHub();
+    assert.equal(audit().filter(item => item.event === 'turn/start').length, beforePublication + 1);
+    console.log('PASS: real Worker exits before owner publication, startup expiry preserves the guard, and inspected recovery permits one fresh turn');
+
   }
   for (let i = 0; i < 10; i++) await interactions.flush();
   assert.equal(new Set(deliveries.map(item => item.id)).size, deliveries.length, 'Delivered native UUID must not be recreated');
@@ -310,6 +386,8 @@ try {
       if (pid) { try { process.kill(-pid, 'SIGKILL'); } catch {} }
     }
   }
+  await controller?.close(false);
+  await lease?.release();
   await interactions?.close();
   admission?.close();
   for (const path of socketRoots) rmSync(path, { recursive: true, force: true });

@@ -1,5 +1,7 @@
 # Pilot handoff and rollback
 
+When deferred follow-ups are configured, revoke pending bookings and drain admitted follow-up tasks before reverse conversion. The pilot archive retains their history and original ingress receipts. [Deferred follow-ups](deferred-followups.md)
+
 The optional P3 registry adds task-bound verification state and a terminal native-report binding. See [project verification](project-verification.md) for coordinated gateway/Worker upgrade, additive-ledger archival, separate project report retention and uncertainty/recovery boundaries. Do not use an older converter to bypass unfinished verification.
 
 The migration tools prepare one-host pilot state and manage the runtime admission gate. Keep the private plan, compatible bridge artifacts and bundle together throughout the handoff. The [P1 tasks](../openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/tasks.md) track native interactive acceptance, independent review, service inventory and owner-authorized live acceptance.
@@ -7,6 +9,10 @@ The migration tools prepare one-host pilot state and manage the runtime admissio
 Before rollback, drain registered file acknowledgments and any attachment cleanup reported after inspected recovery. File staging is scoped to the original execution. Closing the gateway attempts cleanup for an inspected release and retains the unknown execution outcome.
 
 Managed [SLS refund observation](sls-refund-observer.md) adds an optional SQLite evidence directory to the pilot inventory. The closed-state rollback archive retains its database, along with the handoff and transport ledgers. Keep this evidence private.
+
+Before upgrading to the refund recheck artifact, drain the old gateway's queued refund cards during the normal quiesced cutover. The old queue has no reliable first-attempt timestamp. If a refund card remains queued, the new gateway requires the previous artifact to finish its delivery before opening the new retry schema.
+
+Drain accepted refund rechecks through the active pilot before quiescing for rollback. A permanent payload refusal, disappearance of a reply target after an unconfirmed attempt, or expiry of the 55-minute retry window settles the queued card. The transport archive retains the most recent explicit provider refusal code and any earlier uncertainty. Earlier unconfirmed delivery remains unknown and the bridge sends no replacement for it. The active pilot asks the owner to identify the matter if it cannot match a later quote to a confirmed message.
 
 ## Prepare the private plan
 
@@ -76,6 +82,8 @@ Both runtime entries use the same ownership root. The ordinary entry requires th
 
 The prepared pilot entry uses the existing private HANDOFF_CONFIG format with `stateDirectory`, `bridgeConfig`, `hubUrl` and `scope`. Its `bridgeConfig` must name the active BRIDGE_CONFIG file. Configure HANDOFF_SOURCE_KEY and HANDOFF_RUNNER for the pinned Worker as described in the [P1 entry documentation](../openspec/changes/archive/2026-11-16-integrate-feishu-autoloop-handoff/README.md). During an authorized activation, the pilot startup command is `npm start -- handoff`. It verifies the actual bot identity, reconciles native owners and connects the gateway under the shared root lock. The local maintenance `resume` command opens admission after the approved acceptance.
 
+An optional boolean `ownerMatterIntent` enables [semantic matter routing](owner-matters.md#普通消息的语义判断) for the enrolled owner. The gateway preserves the original choice ledger and uses the usual admission and Worker protocol. Drain pending routing-card projections and transport before rollback, as with other matter choices.
+
 ```bash
 npm run handoff -- resume /absolute/path/to/legacy-state
 ```
@@ -124,3 +132,7 @@ The compatible converter refuses unprojected or undelivered withdrawal notices, 
 ## Owner-native permission compatibility
 
 Compatible conversion archives `permissions/bridge.db`, handoff retry bindings, transport review/card/query receipts and optional native review evidence. Current command/callback identities remain deduplicated in closed archives and converted seen records; the restored legacy role does not provide the new permission UI. Native user rule files are a separately inventoried external dependency: runtime rollback cannot undo or regenerate actual Codex policy. Preserve current files and report their relationship to archived audit state. Drain all review-card updates and tasks before conversion. See [the permission contract](native-permissions.md).
+
+## Personal Codex queue receipts
+
+Managed rollback requires zero unresolved personal Codex queue receipts alongside the existing delivery checks. If the gateway stopped before confirming a native queue request, start the compatible managed gateway to project the unknown-result notice and drain delivery before conversion. Retained Feishu identities continue to deduplicate after conversion. Codex owns its native queue outside the bridge databases.

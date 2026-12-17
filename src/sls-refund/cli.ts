@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { RefundObserver, isSecond } from './observer.js';
+import { evidenceMaxAgeSeconds, RefundObserver, isSecond } from './observer.js';
 import { parseObserverConfig, readEvaluations } from './sls-source.js';
 import { evidenceFrom, pollRefundObserver } from './poll.js';
 import { record } from '../types.js';
@@ -27,7 +27,9 @@ async function main() {
         if (!isSecond(frame.from) || !isSecond(frame.to) || !isSecond(frame.now)) throw new Error('Replay frame times are invalid');
         observer.acceptWindow(frame.from, frame.to, readEvaluations(frame.evaluations, config.binding), frame.now);
         const sample = observer.nextSample(frame.now);
-        if (sample) observer.observe(sample, frame.now, evidenceFrom(frame.evidence));
+        if (sample) observer.observe(sample, frame.now, evidenceFrom(frame.evidence, {
+          from: Math.max(0, frame.now - evidenceMaxAgeSeconds), through: sample.evidenceThrough,
+        }));
       }
     } else {
       await pollRefundObserver(observer, config);

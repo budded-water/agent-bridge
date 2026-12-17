@@ -4,7 +4,7 @@ import type { State } from '../state.js';
 import { ownerKey, type IncomingMessage } from '../types.js';
 import type { PilotAdmission } from './gateway.js';
 import { isMaintenanceOwner } from './owner-access.js';
-import { OWNER_WITHDRAWN, type WithdrawalRecord } from './store.js';
+import { HUB_ENDED_UNSTARTED, unstartedReservation, type WithdrawalRecord } from './store.js';
 
 const LIMIT = 10;
 const usage = '查看 /queue 后发送 /withdraw 完整请求编号，或引用自己原来的任务消息发送 /withdraw。只处理尚未取得执行授权的请求。';
@@ -30,7 +30,7 @@ export class OwnerQueue {
     const owned = this.admission.store.requests().filter(row => row.project === this.admission.project &&
       ownerKey(row.message) === ownerKey(message) && row.message.chatType === 'p2p');
     if (text === '/queue') {
-      const queued = owned.filter(row => row.blocked !== OWNER_WITHDRAWN && !this.admission.store.execution(row.execution));
+      const queued = owned.filter(row => row.blocked !== HUB_ENDED_UNSTARTED && !unstartedReservation(row) && !this.admission.store.execution(row.execution));
       const lines = queued.slice(0, LIMIT).map(row => {
         const stamp = Number(row.message.createTime);
         const received = stamp > 0 && Number.isFinite(new Date(stamp).getTime()) ? new Date(stamp).toISOString() + '（UTC）' : '未记录';

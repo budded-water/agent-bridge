@@ -73,17 +73,26 @@ export class RepairOwner {
       if (incoming.op !== undefined || incoming.message !== undefined) throw new Error('Unrecognized owner operation');
       return this.snapshot();
     });
-    let timer: NodeJS.Timeout | undefined;
     try {
       writeFileSync(join(this.folder, 'native-owner.json'), JSON.stringify({ version: 2, binding: this.binding, permit: this.permit,
         socket: channel.path, pid: process.pid }), { mode: 0o600, flag: 'wx' });
+      this.gateway.store.confirmOwnerPublication(this.permit);
+    } catch (error) {
+      await channel.close();
+      throw error;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
       timer = setInterval(() => {
         if (this.goal().stop || Date.now() >= this.goal().deadline) void this.stop().catch(() => {});
       }, 25);
       const goal = this.goal(), profile = this.profiles[goal.profile];
-      if (!profile || profileDigest(profile) !== goal.digest || !this.outerDeadline || goal.cleanupDeadline >= this.outerDeadline ||
-        Date.now() >= goal.deadline || goal.stop) {
-        this.gateway.store.repairs.finish(this.permit, goal.stop ? 'stopped' : 'incomplete', 'Policy unavailable, work expired or actual Worker budget is insufficient');
+      if (goal.stop || !profile || profileDigest(profile) !== goal.digest || Date.now() >= goal.deadline) {
+        this.gateway.store.repairs.finish(this.permit, goal.stop ? 'stopped' : 'incomplete', goal.stop ? goal.reason : 'Policy unavailable or work expired');
+      } else if (!this.outerDeadline) {
+        this.gateway.store.repairs.finish(this.permit, 'incomplete', 'Actual Worker deadline is unavailable');
+      } else if (goal.cleanupDeadline >= this.outerDeadline) {
+        this.gateway.store.repairs.finish(this.permit, 'incomplete', 'Actual Worker budget is insufficient for cleanup');
       } else {
         for (let round = 1; round <= 2; round++) {
           if (this.abort.signal.aborted || this.goal().stop || Date.now() >= this.goal().deadline) break;
@@ -119,6 +128,8 @@ export class RepairOwner {
             uncertain ? 'Attempt settlement requires inspection; no replay' : goal.stop ? goal.reason : 'Work budget ended or continuation did not complete');
         }
         const final = this.goal(), native = final.attempts.at(-1)?.native;
+        // Admission can close a zero-attempt goal as part of revoking its permit.
+        if (!final.attempts.length) this.gateway.store.startableRequest(this.permit);
         const report: RepairReport = { version: 2, binding: this.binding, permit: this.permit, outcome: native?.outcome ?? this.outcome,
           childSettled: true, databaseHash: native?.databaseHash ?? null, checkpoint: randomUUID(), repair: this.gateway.store.repairs.binding(this.permit.execution) };
         writeFileSync(join(this.folder, 'repair-manifest.json'), JSON.stringify(final), { mode: 0o600, flag: 'wx' });
@@ -146,7 +157,15 @@ export class RepairOwner {
       const session = this.state.select(this.request.message, this.gateway.scope.pilot, this.gateway.directory);
       const thread = previous?.native?.outcome.thread ?? this.gateway.store.conversationThread(this.request.conversation);
       if (thread) this.state.setThread(session.id, thread);
-      this.bridge = new Bridge(config, this.state, this.codex, undefined, this.permissions);
+      this.bridge = new Bridge(config, this.state, this.codex, undefined, this.permissions, {
+        dispatch: send => this.gateway.store.dispatchTurn(this.permit, () => {
+          const goal = this.goal();
+          if (this.abort.signal.aborted || goal.stop || Date.now() >= goal.deadline || goal.attempts.at(-1)?.id !== attempt.id) {
+            throw new Error('Repair attempt no longer holds launch authority');
+          }
+          return send();
+        }),
+      });
       const { id, chatType, createTime, parentId } = this.request.message;
       const source = { id, chatType, createTime, parentId };
       if (previous) {

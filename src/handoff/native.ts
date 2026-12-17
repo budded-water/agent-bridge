@@ -1,6 +1,7 @@
 import { attachmentUnavailable, materializeAttachment } from './attachments.js';
 import { readBrowserAccessBlocks, parseBrowserAccessBlock, type BrowserAccessBlock } from '../browser-access.js';
 import { PermissionSession, PermissionState } from '../permission-state.js';
+import { isDeferredFollowupOwner } from './owner-access.js';
 import type { NativePermissions } from '../permissions.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
@@ -68,7 +69,7 @@ export class NativeExecutions {
   readonly permissions?: PermissionState;
 
   constructor(private gateway: PilotAdmission, private config: Config, private createCodex?: () => ManagedCodex,
-    private profiles: VerificationProfiles = {}, private options: { outerDeadline?: number; nativePermissions?: NativePermissions; codexHome?: string } = {}) {
+    private profiles: VerificationProfiles = {}, private options: { outerDeadline?: number; nativePermissions?: NativePermissions; codexHome?: string; deferredFollowups?: boolean } = {}) {
     if ((config.allowedTenant && config.allowedTenant !== gateway.scope.tenant) ||
       (config.accessMode === 'allowlist' && !config.allowedUsers.includes(gateway.scope.operator)) ||
       config.projects[gateway.scope.pilot] !== gateway.directory) throw new Error('Native configuration does not admit the pilot');
@@ -139,7 +140,8 @@ export class NativeExecutions {
     if (this.gateway.store.verification(execution)?.phase === 'unknown' || this.gateway.store.repairs.get(execution)?.status === 'unknown') {
       this.gateway.uncertain(report.permit, 'verification_unconfirmed');
     } else if (report.outcome.status === 'completed' || report.outcome.status === 'interrupted') {
-      this.gateway.terminal(report.permit, { status: report.outcome.status, processSettled: true, reference });
+      this.gateway.terminal(report.permit, { status: report.outcome.status, processSettled: true, reference,
+        unsubmittedTurn: report.outcome.status === 'interrupted' && report.outcome.turn === null });
     } else this.gateway.uncertain(report.permit, 'completion_unconfirmed');
     return report;
   }
@@ -164,14 +166,16 @@ export class NativeExecutions {
     return recovered;
   }
 
-  async poll(): Promise<void> {
+  async poll(now = Date.now()): Promise<void> {
     for (const execution of this.gateway.store.unsettled()) {
       try { this.apply(execution.id); continue; } catch { /* A running owner has no sealed checkpoint yet. */ }
-      try {
-        lstatSync(join(this.folder(execution.id), ownerFile));
-      } catch (error) {
-        // A newly granted worker may not have published its owner yet. Strict boot recovery remains explicit.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      const ownerMissing = () => {
+        try { lstatSync(join(this.folder(execution.id), ownerFile)); return false; }
+        catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+      };
+      if (ownerMissing()) {
+        this.gateway.store.expireUnpublishedOwner(execution.id, now, ownerMissing);
+        continue;
       }
       try { await this.inspect(execution.id); }
       catch { this.recoverReferences(execution.id); this.gateway.store.ownerUnconfirmed(execution.id); }
@@ -222,7 +226,7 @@ export class NativeExecutions {
         } : undefined;
         this.active = this.gateway.store.repairs.get(request.execution)
           ? new RepairOwner(this.gateway, this.config, request, permit, folder, binding(this.gateway, request), factory, this.profiles, this.options.outerDeadline, permissions)
-          : new NativeOwner(this.gateway, this.config, request, permit, folder, factory(), this.profiles, permissions);
+          : new NativeOwner(this.gateway, this.config, request, permit, folder, factory(), this.profiles, permissions, this.options.deferredFollowups === true);
         if (this.stopping) await this.active.stop();
         try {
           if (this.active instanceof NativeOwner) await this.active.run(checkStart);
@@ -444,7 +448,8 @@ class NativeOwner {
   private verificationAbort = new AbortController();
 
   constructor(private gateway: PilotAdmission, private config: Config, private request: RequestRecord,
-    private permit: Permit, private folder: string, private codex: ManagedCodex, private profiles: VerificationProfiles, private permissions?: PermissionSession) {
+    private permit: Permit, private folder: string, private codex: ManagedCodex, private profiles: VerificationProfiles, private permissions?: PermissionSession,
+    private deferredFollowups = false) {
     this.outcome = { task: null, thread: null, turn: null, status: 'interrupted', generation: '' };
   }
 
@@ -495,6 +500,12 @@ class NativeOwner {
     const marker: Owner = { version: 1, binding: binding(this.gateway, this.request), permit: this.permit, socket: channel.path, pid: process.pid };
     try {
       writeFileSync(join(this.folder, ownerFile), JSON.stringify(marker), { mode: 0o600, flag: 'wx' });
+      this.gateway.store.confirmOwnerPublication(this.permit);
+    } catch (error) {
+      await channel.close();
+      throw error;
+    }
+    try {
       if (checkStart && await checkStart()) return;
       if (this.stopping) return;
       this.gateway.store.startableRequest(this.permit);
@@ -518,7 +529,11 @@ class NativeOwner {
           }
           return context;
         },
-      }, this.permissions, checkStart);
+      }, this.permissions, {
+        prepare: checkStart,
+        dispatch: send => this.gateway.store.dispatchTurn(this.permit, send,
+          this.deferredFollowups && isDeferredFollowupOwner(this.gateway.scope, this.config, this.request.message)),
+      });
       this.state.transaction(() => {
         if (!this.state!.remember(this.request.message)) throw new Error('Assigned request already exists');
         const { id, chatType, createTime, parentId, imageKeys, attachment } = this.request.message;

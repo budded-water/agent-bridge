@@ -6,6 +6,7 @@ import { loadConfig, type Config } from '../config.js';
 import { State } from '../state.js';
 import { ownerKey, record } from '../types.js';
 import { CODEX_VERSION } from '../codex/generated/version.js';
+import { HUB_ENDED_UNSTARTED } from './store.js';
 import { PilotAdmission, type PilotScope } from './gateway.js';
 import { NativeExecutions } from './native.js';
 import { recoveryNoticeTarget } from './recovery.js';
@@ -95,7 +96,7 @@ function facts(path: string): string {
   return database(path, false, db => {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
     const data = tables.map(({ name }) => ({ name, rows: rows(db, '"' + name.replaceAll('"', '""') + '"').map(canonical).sort() }));
-    const additiveTables = new Set(['delivery_checkpoints', 'inbound_attachments']);
+    const additiveTables = new Set(['delivery_checkpoints', 'inbound_attachments', 'deferred_followups', 'held_live_deliveries']);
     return fingerprint(canonical(data.filter(table => table.rows.length > 0 || !additiveTables.has(table.name))));
   });
 }
@@ -220,10 +221,17 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
   const admission = new PilotAdmission(plan.pilotDirectory, plan.scope, plan.config.projectRouting);
   const transport = new State(join(plan.pilotDirectory, 'transport'));
   try {
+    if (admission.store.hasPendingFollowups()) throw new Error('Revoke pending owner follow-ups before rollback');
+    const refundPath = join(plan.pilotDirectory, 'sls-refund', 'refund-observer.db');
+    if (existsSync(refundPath) && database(refundPath, false, db =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='refund_rechecks'").get() &&
+      db.prepare("SELECT 1 FROM refund_rechecks WHERE projected=0 LIMIT 1").get())) {
+      throw new Error('Resume the pilot and drain accepted refund rechecks before rollback');
+    }
     const status = admission.store.drainStatus();
     const delivery = transport.drainStatus();
     if (!status.paused || Object.entries(status).some(([key, value]) => key !== 'paused' && value !== 0) ||
-      delivery.outbox !== 0 || delivery.reactions !== 0 || delivery.prompts !== 0) throw new Error('Pilot work, delivery or uncertainty has not drained');
+      delivery.outbox !== 0 || delivery.reactions !== 0 || delivery.prompts !== 0 || delivery.personalQueue !== 0) throw new Error('Pilot work, delivery or uncertainty has not drained');
     for (const recovery of admission.store.recoveries()) {
       if (recoveryNoticeTarget(admission, recovery) && !transport.recoveryNoticeProjected(recovery.origin)) throw new Error('Committed recovery notice has not been projected');
     }
@@ -245,6 +253,9 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
       if (verification && ['planned', 'running'].includes(verification.phase)) throw new Error('Selected verification is unsettled');
       const repair = admission.store.repairs.get(request.execution);
       if (repair && !repair.status) throw new Error('Repair goal requires terminal attempt/process inspection before rollback');
+      if (request.blocked === HUB_ENDED_UNSTARTED && !transport.hubTerminalNoticeProjected(request.execution)) {
+        throw new Error('Committed Hub terminal notice has not been projected');
+      }
     }
     const checkpoints = database(join(plan.pilotDirectory, 'transport/bridge.db'), false, db => new Map(rows(db, 'projected_tasks')
       .map(row => [column(row, 'execution'), column(row, 'checkpoint')])));

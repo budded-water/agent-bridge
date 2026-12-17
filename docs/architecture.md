@@ -4,6 +4,10 @@ This MVP is implemented and covered by simulated behavior tests. Application set
 
 User-facing onboarding: [installation](installation.md), [configuration](configuration.md), [usage](usage.md), [tools and identities](integrations.md), and [troubleshooting](troubleshooting.md).
 
+## Owner-created local sessions
+
+The managed handoff gateway's optional `personalCodexSessions` registry binds an enrolled private owner and local alias to a native thread UUID and canonical directory. An isolated app-server client reads stored metadata and one turn header. Native queue submission uses the actual Feishu message as its durable transport identity and keeps uncertain writes from replaying. Native Codex owns queue consumption. This route makes no Autoloop request or execution grant.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.
@@ -25,11 +29,19 @@ resource guards retain their authority.
 
 Owner-private delivery checkpoints retain one evidence reference per completed execution in `handoff.db`. Ordinary tasks take an owner-supplied reference. A passing Web verification derives its reference from its recorded clean commit and paired report hashes. Registration and confirmation verify the source's sealed native evidence. Exact confirmation commits a single linked ordinary request and its checkpoint together. The quoted continuation's current-thread check applies at Worker reservation. The Worker also rechecks bound Web evidence before launch. Transport uses the existing task-reply receipt, and project tools own their report content and platform decisions. See [commands](usage.md#交付等待p1-网关).
 
+The deployed Worker adapter lives at [integrations/autoloop/bridge-native/agent.ts](../integrations/autoloop/bridge-native/agent.ts) and is installed as `plugins/bridge-native/agent.ts` under the Autoloop home. The integration verifiers use that same source and the [tracked upstream pin](../experiments/autoloop/source.json).
+
+The opt-in deferred follow-up flow binds an owner instruction to a sealed ordinary task and an expiry window in admission state. Auto Loop cron calls the gateway over its existing local management socket. The gateway commits the due request and its source intent in the same SQLite transaction. The Worker verifies the original conversation before reservation and revalidates its guarded permit at native turn submission. Transport holds unverified live projections outside the chat delivery order until sealed evidence confirms them. Confirmed durable receipts keep their original delivery identifier. [Deferred follow-ups](deferred-followups.md)
+
+Scheduled requests without a native grant get a bounded GET-only check of the retained source event. When the exact Hub run has ended, admission records the run and terminal state and removes the unstarted request from the actionable queue. The terminal task and its specific receipt commit together in transport. An active grant without an owner marker moves to an uncertain outcome after the startup window and retains its project guard. A zero-attempt repair closes without releasing that guard. A late owner checks the grant under the same admission lock before launching. [Queue reconciliation](../openspec/changes/reconcile-pilot-queue/proposal.md)
+
 ## Goal and boundary
 
 The standalone [SLS refund observer](sls-refund-observer.md) reads a configured alert rule and sanitized service evidence into an independent SQLite incident ledger. Its CLI and optional managed gateway share bounded SLS reads. The opt-in SMQ intake records scoped firing notifications and observation intent before acknowledgment. Idle queue responses leave SLS untouched. The gateway projects each incident into one owner-private matter using the existing durable card outbox. A confirmed owner reply enters ordinary admission and uses that matter’s native thread. Scheduled cycles do not submit requests. See the [managed refund contract](../openspec/specs/sls-refund-matters/spec.md) and [M6 acceptance](live-acceptance.md#2026-11-19-m6-sls-refund-subscription).
 
 Final observations can retain a bounded same-batch companion row as supplemental diagnosis. The observer keeps the original assessment and cutoff, and the gateway uses the existing card outbox for the additional display. See the [active change](../openspec/changes/add-refund-diagnostic-companion/design.md).
+
+Refund cards place the incident summary above the retained evidence. An authenticated owner can book one fresh aggregate snapshot per confirmed notice. The request and result live in the observer ledger, and the managed observation loop uses the existing bounded evidence reader. A persisted result has a stable delivery identity and replies to the source card under the existing matter. Owner snapshots are informational and leave the incident assessment to automatic observation. [Refund card recheck](../openspec/changes/add-refund-card-recheck/proposal.md)
 
 P1 transport synchronization uses a read-only join over admission and transport facts before loading request payloads. Missing projections, changed status, pending notices, unprojected execution evidence and outstanding reference cleanup remain candidates after a restart. Source publication prepares missing group references and direct owner-private attachments for unstarted submissions. These reads retain the existing reconciliation, delivery and authorization paths. See [local metrics](operation.md#metrics-after-live-setup) for aggregate observation of the same runtime.
 
@@ -41,6 +53,8 @@ The default view separates current counts/items and a short historical preview; 
 
 The P1 owner-private task parser admits ordinary prose with same-message screenshots. The original event supplies the actor and resource identities. Matter routing uses the prose and the source outbox waits for the bound attachment snapshot. The Worker supplies image inputs separately from text. Incomplete snapshots end the request before a Codex turn. The gateway retires snapshot bodies after terminal projection or when a request becomes ineligible before launch. See [owner-private image task requirements](../openspec/specs/owner-private-image-tasks/spec.md).
 
+The optional P1 [semantic matter route](owner-matters.md#普通消息的语义判断) runs after deterministic owner-private routing and before admission. The gateway saves a normal matter hold and offers it as a selection if the bounded, tool-disabled Codex classifier cannot resolve it. A valid decision consumes the hold through its existing transaction, which assigns the original message to one request. The same hold remains recoverable if the gateway exits during inference. A changed focus, ordinary admission history or maintenance window invalidates permission to apply a pending decision automatically. The source outbox publishes only after admission.
+
 The P1 gateway also records owner-private file message identities without dispatch. Transport projects the registration acknowledgment from the durable record, including after restart. An explicit text reply to a registered file binds its exact message and resource key to the ordinary request. A verified task or final-answer quote on the upload supplies the original routing anchor. The gateway stores the bounded downloaded bytes in the existing reference ledger. Immediately before the model turn the Worker materializes an execution-scoped, private read-only copy and passes only its name, size, and path as reference metadata. Model tools keep their existing permissions. Terminal projection or an inspected release of an uncertain execution removes the working copy and retires its payload while preserving the execution outcome.
 
 The P1 `/findings` view derives historical leads from the current resource's owner-scoped verification-bearing admission records. It takes the latest admitted request per profile within a bounded recent window, excludes latest passing records and separates unfinished/unknown/missing-evidence states. Existing read-only native evidence and applicability readers qualify displayed observations. Query receipt and durable answer commit together in transport State after the asynchronous read; duplicates/restart cannot create additional queued answers. There is no new candidate store, source event, model invocation or execution authority. Fresh owner admission remains required for follow-up. Scope and live evidence are in [usage](usage.md#验证线索p1-网关) and [acceptance](live-acceptance.md).
@@ -49,16 +63,20 @@ The separate [bounded repair entry](bounded-repair.md) adds explicit owner-priva
 
 Optional task verification is implemented in the P1 entry through the execution-ID native owner. `/verify` admits one immutable trusted profile selection with a new task; after native completion its existing Worker assignment/guard remain held during the fixed pinned UI-eval invocation. A separate SQLite observation and bound terminal checkpoint preserve native and validation outcomes. Transport atomically persists a bounded verification handoff with the native checkpoint projection, preserving native chunk sizes and sealed journals. `/verification` is read-only; uncertainty never authorizes replay. Configuration, host-command authority and initial local recovery limits are in [project verification](project-verification.md). Deployment/actual acceptance are separately recorded.
 
+A managed local [Web screenshot receipt](project-verification.md#web-screenshot-review-receipts) uses the same owner-private visual decision, with screenshots bound to a clean candidate and operator-supplied hashes. It can record human acceptance or explicitly request the merge-only workflow for a bound PR.
+
 The managed local [WeChat visual receipt](project-verification.md#wechat-visual-receipts)
 associates selected existing reports with a completed ordinary execution.
 The gateway persists the checked evidence snapshot in the existing outbox, and
 the Feishu adapter sends a native review card with matching image keys. A confirmed
 delivery is a task reply anchor and leaves native and project records intact.
 The private owner's review decision and card update use the transport ledger.
-Opt-in merge and developer upload use a pinned repository workflow with its
-own provider checks and receipts. See [review actions](project-verification.md#review-actions-on-new-receipts).
+A pinned repository workflow owns provider checks and receipts. The single-action
+path commits the confirmed merge and one task-linked release question in the same
+transport transaction. Existing project-specific upload flows retain their
+separate approval. See [review actions](project-verification.md#review-actions-on-new-receipts).
 
-Expose the Codex already installed on the owner's computer through a Feishu application bot for colleagues using private text or group @mentions. Keep project execution, Codex configuration, and local tools on that computer.
+Agent Bridge currently exposes the Codex installed on the owner's computer through a Feishu application bot for colleagues using private text or group @mentions. Project execution, Codex configuration, and local tools stay on that computer.
 
 The bridge owns the transport and user interaction. Codex owns task reasoning, its tool loop, and execution under its configured permissions. Model inference continues to use Codex's configured provider. Optional `codexReasoningEffort` is deployment-scoped: the Codex adapter supplies `effort` on every `turn/start`, including resumed and routing threads, without changing the host configuration or any other request. Null/omitted leaves inheritance to Codex; a previously overridden thread may retain its effort. A restart applies changes to subsequent requests; in-flight turns are unchanged. Supported levels depend on the selected model and unsupported values fail rather than silently falling back.
 

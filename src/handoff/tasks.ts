@@ -9,7 +9,7 @@ import type { CardResult } from '../approval.js';
 import { escapeTaskMarkdown as escape, taskText, type TaskLayout, type TaskPresentation, type TaskRefreshClick } from '../task-card.js';
 import type { PilotAdmission } from './gateway.js';
 import type { NativeExecutions } from './native.js';
-import { OWNER_WITHDRAWN, type RequestRecord, type VerificationRecord } from './store.js';
+import { HUB_ENDED_UNSTARTED, OWNER_WITHDRAWN, type RequestRecord, type VerificationRecord } from './store.js';
 import { isMaintenanceOwner } from './owner-access.js';
 import { verificationApplicability } from './verification-view.js';
 import type { VerificationProfiles } from './verification-profile.js';
@@ -86,11 +86,12 @@ export class OwnerTasks {
     const unknown = execution?.status === 'unknown' || goal?.status === 'unknown' || verification?.phase === 'unknown';
     const guarded = store.unsettled().some(row => row.id === request.execution);
     const blocked = request.blocked || store.submission(request.id)?.status === 'blocked';
-    const status = request.blocked === OWNER_WITHDRAWN ? '已撤回，未开始' : unknown ? guarded ? '结果未确认，保护保留' : '历史结果未确认（当前无执行保护）' : !execution ? blocked ? '已阻断，未开始' : '排队中'
+    const hubEnded = request.blocked === HUB_ENDED_UNSTARTED;
+    const status = hubEnded ? 'Auto Loop 已结束调度，未启动' : request.blocked === OWNER_WITHDRAWN ? '已撤回，未开始' : unknown ? guarded ? '结果未确认，保护保留' : '历史结果未确认（当前无执行保护）' : !execution ? blocked ? '已阻断，未开始' : '排队中'
       : execution.status === 'active' ? goal?.stop ? '停止请求已记录，等待收尾' : goal?.status ? '闭环已记录结果，等待执行器收尾' : verification?.phase === 'running' ? '验证阶段' : '执行授权已取得'
       : execution.status === 'interrupted' ? '原生已中断' : '原生本轮已完成';
-    const group = execution && (execution.status === 'active' || (execution.status === 'unknown' && guarded)) ? '执行 / 待处理' : !execution && request.blocked !== OWNER_WITHDRAWN ? '排队 / 阻断' : '已收尾 / 历史';
-    return { execution, goal, verification, unknown, guarded, blocked, status, group };
+    const group = execution && (execution.status === 'active' || (execution.status === 'unknown' && guarded)) ? '执行 / 待处理' : !execution && request.blocked !== OWNER_WITHDRAWN && !hubEnded ? '排队 / 阻断' : '已收尾 / 历史';
+    return { execution, goal, verification, unknown, guarded, blocked, hubEnded, status, group };
   }
 
   private title(request: RequestRecord): string {
@@ -159,7 +160,7 @@ export class OwnerTasks {
     if (facts.goal) lines.push(`原生轮次：${facts.goal.attempts.length}/2 · 验证次数：${facts.goal.attempts.filter(a => a.observation).length}/2`,
       ...(facts.goal.status ? [`闭环记录：${({ pass: '声明验证通过', fail: '修复后仍未通过', ineligible: '需要人工接手', incomplete: '未完成', stopped: '已停止', unknown: '结果未确认' })[facts.goal.status]}`] : []));
     const prompts = !facts.unknown && facts.execution?.status === 'active' ? activity?.prompts.map(p => p.kind === 'approval' ? `等待审批：使用原审批卡片，或 /approve ${p.token}、/reject ${p.token}` : `等待回答：/answer ${p.token} 内容`) ?? [] : [];
-    const actions = !facts.execution ? request.blocked === OWNER_WITHDRAWN ? [] : [copyBlock('/withdraw ' + request.execution)]
+    const actions = !facts.execution ? request.blocked === OWNER_WITHDRAWN || facts.hubEnded ? [] : [copyBlock('/withdraw ' + request.execution)]
       : facts.execution.status === 'active' ? ['引用此卡片发送 /steer 内容 或 /stop，绑定本任务；停止需等待实际收尾。'] : [];
     const verification = facts.verification;
     const applicability = verification?.observation ? await verificationApplicability(verification, this.profiles) : undefined;
@@ -172,7 +173,8 @@ export class OwnerTasks {
     let heading: string;
     if (facts.unknown) heading = '结果未确认';
     else if (!facts.execution) {
-      if (request.blocked === OWNER_WITHDRAWN) heading = '已撤回';
+      if (facts.hubEnded) heading = '未启动，调度已结束';
+      else if (request.blocked === OWNER_WITHDRAWN) heading = '已撤回';
       else heading = facts.blocked ? '尚未开始' : '排队中';
     }
     else if (active) {

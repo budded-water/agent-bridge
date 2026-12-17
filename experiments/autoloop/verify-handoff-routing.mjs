@@ -195,6 +195,28 @@ try {
   console.log('PASS: durable admission recovers a committed source POST, binds the active Hub run and retains execution identity after reopening');
   console.log('PASS: project uncertainty blocks queued and alias requests; scoped recovery admits a fresh request');
 
+  const cancelled = ingress.receive(raw('admission-cancelled-by-hub', 'Work cancelled before any Bridge grant'));
+  assert.equal(cancelled.status, 'accepted');
+  await outbox.flush();
+  const eventId = admission.store.submission(cancelled.request.id).event;
+  const runId = (await outcome(eventId)).runs[0].run;
+  await request('/v1/runs/' + runId + '/cancel', owner, {});
+  assert.equal((await outcome(eventId)).runs[0].state, 'cancelled');
+  assert.equal(admission.store.drainStatus().queued, 1);
+  const postedBeforeInspection = posted.length;
+  const endsAt = Date.now() + 20_000;
+  while (admission.store.submission(cancelled.request.id).status === 'scheduled') {
+    assert.ok(Date.now() < endsAt, 'The passive source check did not settle the cancelled run');
+    await new Promise(done => setTimeout(done, 250));
+    await outbox.flush();
+  }
+  assert.equal(admission.store.submission(cancelled.request.id).terminal_state, 'cancelled');
+  assert.deepEqual(admission.store.assignmentRuns(cancelled.request.id), [runId]);
+  assert.equal(admission.store.execution(cancelled.request.execution), undefined);
+  assert.equal(admission.store.drainStatus().queued, 0);
+  assert.equal(posted.length, postedBeforeInspection);
+  console.log('PASS: a real Hub cancellation before native grant settles once through a GET-only source check');
+
   await request('/v1/rules/alpha/pause', owner, { reason: 'Synthetic admission check' });
   const paused = await event('alpha-paused', 'alpha');
   assert.deepEqual(paused.routed, []);
@@ -209,7 +231,7 @@ try {
   assert.equal(admission.store.submission(skipped.request.id).status, 'blocked');
   assert.equal(admission.store.unsettled().length, 0);
   console.log('PASS: paused source events are retained as skipped, not scheduled; source outcome exposes the distinction');
-  assert.ok((await request('/v1/state')).runs.every(run => run.state === 'done'));
+  assert.ok((await request('/v1/state')).runs.every(run => run.state === 'done' || (run.id === runId && run.state === 'cancelled')));
   console.log('Scope: pinned Hub HTTP, durable admission/source delivery and synthetic execution reports.');
 } finally {
   admission?.close();

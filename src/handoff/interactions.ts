@@ -1,4 +1,5 @@
 import { OwnerMatters } from './matters.js';
+import type { MatterIntentClassifier } from './matter-intent.js';
 import type { MatterClick } from '../matter-card.js';
 import { OwnerBrowserAccess, browserAllowIntent } from './browser-access.js';
 import { attachmentUnavailable, readAttachment } from './attachments.js';
@@ -14,6 +15,7 @@ import type { SourceOutbox } from './source.js';
 import { HandoffTransport } from './transport.js';
 import type { ControlRecord, RequestRecord } from './store.js';
 import { FeishuRecovery } from './recovery.js';
+import { OwnerFollowups } from './followups.js';
 import { OwnerQueue } from './queue.js';
 import { approvalActorAllowed, type ApprovalClick, type CardResult } from '../approval.js';
 import { isMaintenanceOwner } from './owner-access.js';
@@ -23,6 +25,7 @@ import { verificationApplicability, verificationText } from './verification-view
 import { verificationFindings } from './findings.js';
 import { OwnerDeliveries } from './deliveries.js';
 import { OwnerTasks } from './tasks.js';
+import { OwnerCodexSessions, type PersonalCodexOptions } from './personal-sessions.js';
 import type { TaskRefreshClick } from '../task-card.js';
 import { OwnerPermissions } from './permissions.js';
 import type { ReviewClick } from '../review-card.js';
@@ -33,7 +36,9 @@ export class PilotInteractions {
   readonly transport: HandoffTransport;
   private recovery: FeishuRecovery;
   private queue: OwnerQueue;
+  private followups?: OwnerFollowups;
   private tasks: OwnerTasks;
+  private personalCodex: OwnerCodexSessions;
   private deliveries: OwnerDeliveries;
   private matters: OwnerMatters;
   private permissions: OwnerPermissions;
@@ -50,13 +55,16 @@ export class PilotInteractions {
 
   constructor(readonly admission: PilotAdmission, private config: Config, private source: Pick<SourceOutbox, 'flush' | 'diagnose'>,
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
-    private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {}) {
+    private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
+    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions) {
     this.transport = new HandoffTransport(admission, config, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
+    if (deferredFollowups) this.followups = new OwnerFollowups(admission, config, native, this.transport.state);
     this.deliveries = new OwnerDeliveries(admission, config, this.transport.state, native, profiles);
-    this.matters = new OwnerMatters(admission, this.transport.state);
+    this.matters = new OwnerMatters(admission, this.transport.state, classifyMatter, this.assertVisualOwner);
     this.tasks = new OwnerTasks(admission, config, native, this.transport.state, profiles);
+    this.personalCodex = new OwnerCodexSessions(admission, config, this.transport.state, personalCodex);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
     this.browserAccess = new OwnerBrowserAccess(admission, config, native, this.transport.state);
   }
@@ -70,6 +78,7 @@ export class PilotInteractions {
       this.transport.projectAttachmentReceipt(message);
       return { status: 'file-registered' as const };
     }
+    if (this.followups && /^\/(?:follow-up|follow-ups|cancel-follow-up)(?:\s|$)/.test(message.text.trim())) return this.followups.receive(message);
     if (this.admission.store.retained(message)) return { status: 'ignored' as const };
     if (message.unsupported === 'post' && isMaintenanceOwner(this.admission.scope, this.config, message)) {
       this.transport.state.transaction(() => {
@@ -81,6 +90,7 @@ export class PilotInteractions {
     if (/^\/browser-retry(?:\s|$)/.test(message.text.trim()) || browserAllowIntent(message.text)) return this.browserAccess.receive(message);
     if (/^\/(?:matters|matter-new|matter-bind)(?:\s|$)/.test(message.text.trim())) return this.matters.receive(message);
     if (/^\/delivery(?:-wait|-confirm)?(?:\s|$)/.test(message.text.trim())) return this.deliveries.receive(message);
+    if (this.personalCodex.registry.size && /^\/codex-(?:sessions?|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
     if (/^\/(?:tasks|task)(?:\s|$)/.test(message.text.trim())) return this.tasks.receive(message);
     if (/^\/(?:rules|reviews|review|review-retry)(?:\s|$)/.test(message.text.trim())) return this.permissions.receive(message);
     if (/^\/findings(?:\s|$)/.test(message.text.trim())) return this.findingsCommand(message);
@@ -164,9 +174,13 @@ export class PilotInteractions {
             '- `/delivery-wait 验证任务编号` 绑定通过的 Web 报告', '- `/delivery-confirm 任务编号 证据引用`，换行写后续任务']),
           section('查看与控制', ['- `/status` · `/status details` 查看状态', '- `/steer 内容` 补充要求 · `/stop` 停止', '- `/approve 编号` · `/reject 编号` · `/answer 编号 内容` 回应请求']),
           section('本人私聊维护', ['- `/tasks [页码]` 任务列表 · `/task 完整编号` 查看/刷新进度', '- `/rules` 原生规则 · `/reviews` 非通过审查记录', '- `/browser-retry 编号 local-change-confirmed` 本机处理后检查并续接普通任务', '- `/recover [编号 检查依据]` 检查后恢复', '- `/queue` 查看队列 · `/withdraw [完整请求编号]` 撤回', '维护操作还须具备审批角色；撤回仅处理尚未取得执行授权的请求。']),
+          this.followups ? section('定时续接', ['- `/follow-up 分钟 任务编号 指令` 定时续接原任务',
+            '- `/follow-ups` 查看记录 · `/cancel-follow-up 续接编号` 撤销等待触发的续接']) : undefined,
           Object.keys(this.profiles).length ? section('项目验证', ['- `/verify profile 任务内容` 新建验证任务',
             ...(Object.values(this.profiles).some(p => p.repair) ? ['- `/verify-repair profile 任务内容` 显式允许一轮修复'] : []),
             '- `/verification 任务编号` 查看历史观测', '- `/findings` 汇总待核对验证线索（只读）']) : undefined,
+          this.personalCodex.registry.size && this.personalCodex.allows(message)
+            ? section('本机 Codex 会话', ['- `/codex-sessions` · `/codex-session 别名` · `/codex-queue 别名 指令`']) : undefined,
           section('帮助', ['`/help` 查看本说明'])), { replyTo: message.id });
       return { status: 'help' as const };
     }
@@ -206,7 +220,7 @@ export class PilotInteractions {
     }
     const quotedSupplement = message.parentId && !reference && /^\/steer\s/.test(message.text.trim()) &&
       (!ordinaryOwner || (!this.matters.hasNamedMatters(message) && !this.transport.state.matterReference(message) &&
-        !this.transport.state.pendingRefundReference(message)));
+        !this.matters.refundReferenceUncertainty(message)));
     if (!execution || (!approval && message.parentId && reference !== execution.id && !quotedSupplement)) {
       this.transport.state.transaction(() => {
         if (!this.transport.state.remember(message)) return;
@@ -428,6 +442,11 @@ export class PilotInteractions {
     return this.controlWork;
   }
 
+  followupTick(): { released: boolean } {
+    if (!this.followups || this.closing) throw new Error('Deferred follow-ups are unavailable');
+    return { released: this.followups.tick() };
+  }
+
   flush(): Promise<void> {
     if (this.closing) return Promise.resolve();
     if (this.work) return this.work;
@@ -469,7 +488,7 @@ export class PilotInteractions {
     if (!this.visualResult) return true;
     try {
       this.assertVisualOwner();
-      this.transport.state.visualReviews.finish(this.visualResult.operation, this.visualResult.result);
+      this.transport.state.finishVisualOperation(this.visualResult.operation, this.visualResult.result);
       this.visualResult = undefined;
       return true;
     } catch {
@@ -499,10 +518,12 @@ export class PilotInteractions {
     this.admission.store.finishTaskReplies();
     await this.transport.sync();
     for (const control of this.admission.store.controls()) this.transport.state.projectControlNotice(control);
+    this.personalCodex.sync();
     await this.transport.flush();
   }
 
   async recover(): Promise<void> {
+    this.personalCodex.sync();
     this.transport.state.visualReviews.recoverLaunches();
     await this.native.recover();
     this.matters.sync();
@@ -519,9 +540,15 @@ export class PilotInteractions {
     })();
   }
 
+  stopMatterRouting(): void {
+    this.matters.stopRouting();
+  }
+
   close(): Promise<void> {
+    this.personalCodex.stop();
     return this.closing ??= (async () => {
       clearInterval(this.timer);
+      await this.matters.close();
       await this.startup?.catch(() => {});
       await this.work;
       await this.publication;
@@ -531,6 +558,7 @@ export class PilotInteractions {
       await this.viewWork;
       await this.deliveries.idle();
       await this.tasks.idle();
+      await this.personalCodex.idle();
       await this.permissions.idle();
       await this.browserAccess.idle();
       await this.recovery.idle();

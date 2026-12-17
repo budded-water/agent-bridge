@@ -127,6 +127,28 @@ test('bounded repair continues the verified conversation with immutable journals
   assert.throws(() => archiveNativeEvidence(h.config.stateDirectory, rejected), /Unexpected/);
 });
 
+test('repair authority lost after owner publication cannot seal a zero-attempt report', async t => {
+  const h = setup(t);
+  const task = h.admit();
+  const probe = new PilotAdmission(h.config.stateDirectory, h.scope, 'workspace');
+  t.after(() => probe.close());
+  const confirm = h.admission.store.confirmOwnerPublication.bind(h.admission.store);
+  t.mock.method(h.admission.store, 'confirmOwnerPublication', (permit: typeof task.permit) => {
+    confirm(permit);
+    probe.store.ownerUnconfirmed(permit.execution);
+  });
+
+  await assert.rejects(h.native.run(task.permit), /no longer holds launch authority/);
+  assert.equal(h.codexes.length, 0);
+  assert.equal(h.admission.store.repairs.get(task.request.execution)?.attempts.length, 0);
+  assert.throws(() => h.native.evidence(task.request.execution), { code: 'ENOENT' });
+  assert.equal(h.admission.store.execution(task.request.execution)?.status, 'unknown');
+  assert.equal(h.admission.store.drainStatus().guards, 1);
+  probe.store.reconcileLocal('inspected-zero-attempt', task.request.execution, 'Confirmed fixture process and project effects');
+  assert.equal(h.admission.store.execution(task.request.execution)?.status, 'unknown');
+  assert.equal(h.admission.store.drainStatus().guards, 0);
+});
+
 test('repair is opt-in and already-pass, mixed failures and exhausted credit never create extra turns', async t => {
   const boundary = setup(t);
   assert.equal(boundary.admission.receiveVerification(message('Ordinary task', { chatType: 'p2p' }), 'task',
@@ -322,4 +344,25 @@ test('explicit native permissions remain on both bounded-repair generations', as
     if (call.method === 'turn/start') assert.equal((call.params.sandboxPolicy as { type: string }).type, 'workspaceWrite');
   }
   writeFileSync(join(h.project, 'page.txt'), 'fixed'); second.codex.complete(second.thread, second.turn); await task.running;
+});
+
+test('a stop committed on another connection during repair thread preparation prevents dispatch', async t => {
+  const h = setup(t);
+  const request = ManagedFake.prototype.request;
+  let preparing = false;
+  let release = () => {};
+  const prepared = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(ManagedFake.prototype, 'request', async function (this: ManagedFake, method: string, params: unknown) {
+    if (method === 'thread/start') { preparing = true; await prepared; }
+    return request.call(this, method, params);
+  });
+  const task = await h.start();
+  const other = new PilotAdmission(h.config.stateDirectory, h.scope, 'workspace');
+  try {
+    await until(() => preparing);
+    other.store.repairs.stop(task.request.execution);
+  } finally { other.close(); release(); }
+  await task.running;
+  assert.equal(h.codexes.flatMap(codex => codex.calls).filter(call => call.method === 'turn/start').length, 0);
+  assert.equal(h.admission.store.repairs.get(task.request.execution)?.status, 'stopped');
 });

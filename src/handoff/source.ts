@@ -1,10 +1,15 @@
 import { record } from '../types.js';
 import { PilotAdmission, REQUEST_EVENT } from './gateway.js';
-import { OWNER_WITHDRAWN, type Reservation, type Submission } from './store.js';
+import { HUB_ENDED_UNSTARTED, unstartedReservation, type Reservation, type Submission, type TerminalHubState } from './store.js';
 
-export type HubDiagnostic = { status: 'verified'; state: 'queued' | 'claimed' | 'done' | 'nothing' | 'cancelled' | 'failed' } | { status: 'missing' | 'unavailable' | 'mismatch' };
+export type HubDiagnostic = { status: 'verified'; state: 'queued' | 'claimed' | TerminalHubState } | { status: 'missing' | 'unavailable' | 'mismatch' };
 type SourceReceipt = { event: number; routed: string[]; paused: string[] };
-type SourceOutcome = SourceReceipt & { runs: { run: number; rule: string; state: string }[] };
+type HubRun = { run: number; rule: string; state: string };
+type SourceOutcome = SourceReceipt & { runs: HubRun[] };
+
+function isTerminal(state: string): state is TerminalHubState {
+  return ['done', 'nothing', 'cancelled', 'failed'].includes(state);
+}
 
 function receipt(value: unknown): SourceReceipt {
   const body = record(value);
@@ -64,17 +69,27 @@ export class SourceOutbox {
     if (!request || request.project !== this.gateway.project || submission?.event == null || assignments.length !== 1) return { status: 'missing' };
     try {
       const result = await this.source.inspect(submission.event);
-      const run = result.runs[0];
-      if (result.routed.length !== 1 || result.routed[0] !== this.gateway.scope.rule || result.paused.length || result.runs.length !== 1 ||
-        run?.rule !== this.gateway.scope.rule || run.run !== assignments[0] ||
-        !['queued', 'claimed', 'done', 'nothing', 'cancelled', 'failed'].includes(run.state)) return { status: 'mismatch' };
-      return { status: 'verified', state: run.state as Extract<HubDiagnostic, { status: 'verified' }>['state'] };
+      const run = this.matchingRun(result);
+      if (!run || run.run !== assignments[0] ||
+        (run.state !== 'queued' && run.state !== 'claimed' && !isTerminal(run.state))) return { status: 'mismatch' };
+      return { status: 'verified', state: run.state };
     } catch { return { status: 'unavailable' }; }
+  }
+
+  private matchingRun(outcome: SourceOutcome): HubRun | undefined {
+    const expected = this.gateway.scope.rule;
+    const run = outcome.runs[0];
+    if (outcome.routed.length === 1 && outcome.routed[0] === expected && !outcome.paused.length &&
+      outcome.runs.length === 1 && run?.rule === expected) return run;
+  }
+
+  private recordTerminal(request: string, event: number, run: HubRun | undefined): void {
+    if (run && isTerminal(run.state)) this.gateway.store.settleUnstartedSource(request, event, run.run, run.state);
   }
 
   private async confirm(submission: Submission): Promise<SourceOutcome> {
     const request = this.gateway.store.request(submission.request);
-    if (!request) throw new Error('Missing admitted request');
+    if (!request || request.blocked === HUB_ENDED_UNSTARTED || unstartedReservation(request)) throw new Error('Admitted request is no longer publishable');
     if ((request.message.chatType === 'group' || request.message.imageKeys?.length || request.message.attachment) &&
       !this.gateway.store.reference(request.execution, request.message)) throw new Error('Message references have not been prepared');
     let event = submission.event;
@@ -84,11 +99,10 @@ export class SourceOutbox {
       this.gateway.store.rememberEvent(submission.request, event);
     }
     const outcome = await this.source.inspect(event);
-    const expected = this.gateway.scope.rule;
-    const valid = outcome.routed.length === 1 && outcome.routed[0] === expected && !outcome.paused.length &&
-      outcome.runs.length === 1 && outcome.runs[0]!.rule === expected;
-    this.gateway.store.routed(submission.request, valid);
-    if (!valid) throw new Error('Source event did not route to one expected run');
+    const run = this.matchingRun(outcome);
+    this.gateway.store.routed(submission.request, Boolean(run));
+    if (!run) throw new Error('Source event did not route to one expected run');
+    this.recordTerminal(submission.request, event, run);
     return outcome;
   }
 
@@ -101,17 +115,22 @@ export class SourceOutbox {
   }
 
   private async reserve({ request, run }: ReturnType<PilotAdmission['assignment']>): Promise<Reservation> {
-    const submission = this.gateway.store.submission(request.id);
-    if (request.blocked === OWNER_WITHDRAWN) return { kind: 'withdrawn' };
-    if (request.blocked || submission?.status === 'blocked') return { kind: 'blocked' };
+    const store = this.gateway.store;
+    const submission = store.submission(request.id);
+    const unstarted = store.hubEndedAssignment(request.id, run) ?? unstartedReservation(request);
+    if (unstarted) return unstarted;
+    if (request.blocked || submission?.status === 'blocked') {
+      return unstartedReservation(store.request(request.id)) ?? { kind: 'blocked' };
+    }
     if (!submission) throw new Error('Assignment has no submission intent');
     try {
       const outcome = await this.confirm({ request: request.id, event: submission.event, attempts: submission.attempts });
       if (outcome.runs[0]!.run !== run || outcome.runs[0]!.state !== 'claimed') throw new Error('Assignment is not the source event\'s active run');
-      return this.gateway.store.reserve(request.id, run);
+      return store.reserve(request.id, run);
     } catch (error) {
-      // Source I/O may fail after an owner has durably withdrawn this unstarted request.
-      if (this.gateway.store.request(request.id)?.blocked === OWNER_WITHDRAWN) return { kind: 'withdrawn' };
+      // A request can close while the source call is in flight.
+      const closed = store.hubEndedAssignment(request.id, run) ?? unstartedReservation(store.request(request.id));
+      if (closed) return closed;
       throw error;
     }
   }
@@ -124,5 +143,10 @@ export class SourceOutbox {
         this.gateway.store.retry(submission.request);
       }
     }
+    // Only inspect one older queued request per pass. Its delay survives restarts and failed lookups.
+    const waiting = this.gateway.store.takeScheduledInspection();
+    if (!waiting) return;
+    try { this.recordTerminal(waiting.request, waiting.event, this.matchingRun(await this.source.inspect(waiting.event))); }
+    catch { /* Missing or mismatched evidence cannot settle an assignment. */ }
   }
 }

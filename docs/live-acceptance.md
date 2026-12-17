@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-11 M6 Auto Loop package upgrade
+
+The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.
+
+The restarted live Hub reported the exact release commit, and the live Worker registered a fresh heartbeat. The existing gateway process remained the consumer and admission reopened drained. The dependency candidate also passed the isolated pinned routing, native lifecycle and bounded repair exercises. These checks used scripted Codex and synthetic transport. The upgrade did not create a new Feishu roundtrip or enable deferred follow-ups. The private inventory has the rollout and backup receipt.
+
 ## 2026-11-21 M6 owner-private attachments
 
 The managed gateway and Worker adopted [PR #69](https://github.com/budded-water/codex-feishu-bridge/pull/69) at merge commit `3cea881d332a75bb8a37610014e990adb5efe9da`, whose tree matched the reviewed candidate. The cutover verified a closed backup of six SQLite databases and the retained native execution evidence before reopening admission.

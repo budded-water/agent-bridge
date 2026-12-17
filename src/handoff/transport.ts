@@ -10,14 +10,14 @@ import { Outbox, type Sender } from '../outbox.js';
 import { Feedback, type ReactionPort } from '../feedback.js';
 import type { PilotAdmission } from './gateway.js';
 import type { NativeExecutions } from './native.js';
-import { OWNER_WITHDRAWN, QUOTED_CONVERSATION_CHANGED, type RequestRecord } from './store.js';
+import { DEFERRED_ANCHOR_CHANGED, DEFERRED_WINDOW_EXPIRED, HUB_ENDED_UNSTARTED, OWNER_WITHDRAWN, QUOTED_CONVERSATION_CHANGED, type RequestRecord } from './store.js';
 import { verificationText } from './verification-view.js';
 import { repairText } from './repair-view.js';
 import { ownerKey, type IncomingMessage } from '../types.js';
 import { DEFAULT_MATTER_TITLE } from './matter-store.js';
 import { pendingAttachmentRetirements, openHandoffReader, unprojectedAttachmentReceipts, unprojectedTaskReplyNotices } from './read-only.js';
 
-const projectedStatus = `CASE WHEN r.blocked=? THEN 'interrupted'
+const projectedStatus = `CASE WHEN r.blocked IN (?,'${HUB_ENDED_UNSTARTED}') THEN 'interrupted'
   WHEN r.blocked IS NOT NULL OR s.status='blocked' THEN 'unknown'
   WHEN e.status='active' THEN 'running' ELSE COALESCE(e.status,'queued') END`;
 
@@ -34,6 +34,11 @@ export class HandoffTransport {
     this.outbox = new Outbox(this.state, sender, secrets, async delivery => {
       const source = this.state.projectedDelivery(delivery.id);
       if (!source || !source.live) return true;
+      const status = gateway.store.execution(source.execution)?.status;
+      if (status === 'unknown' || (status !== 'active' && this.state.projectedFinal(source.execution))) {
+        this.state.holdLiveDelivery(delivery.id);
+        return false;
+      }
       try { return await native.deliveryReady(source.execution, delivery.id); }
       catch { return false; }
     });
@@ -42,19 +47,24 @@ export class HandoffTransport {
 
   admit(request: RequestRecord): void {
     const store = this.gateway.store;
-    const execution = store.execution(request.execution);
-    const withdrawn = request.blocked === OWNER_WITHDRAWN;
-    const unscheduled = store.submission(request.id)?.status === 'blocked';
-    const matter = !request.blocked && !unscheduled ? this.matterLabel(request) : undefined;
+    const { blocked, unscheduled, execution } = store.projectionDisposition(request.id);
+    const withdrawn = blocked === OWNER_WITHDRAWN;
+    const matter = !blocked && !unscheduled ? this.matterLabel(request) : undefined;
     const reply = matter ? store.taskReply(JSON.stringify([request.message.tenant, request.message.id])) : undefined;
     const routing = !matter ? undefined : store.matters.openedWith(request.message, request.conversation) ? 'opened'
       : store.conversationThread(request.conversation) ? 'continued' : 'accepted';
-    this.state.projectAssignedTask(request, this.gateway.scope.pilot, this.gateway.directory,
-      withdrawn ? 'interrupted' : request.blocked || unscheduled ? 'unknown' : execution?.status === 'active' ? 'running' : execution?.status ?? 'queued',
+    const hubEnded = blocked === HUB_ENDED_UNSTARTED;
+    this.state.projectAssignedTask({ ...request, blocked }, this.gateway.scope.pilot, this.gateway.directory,
+      withdrawn || hubEnded ? 'interrupted' : blocked || unscheduled ? 'unknown' : execution === 'active' ? 'running' : execution ?? 'queued',
       matter && routing ? { matter, followup: reply?.followup === request.id, routing,
         showProgress: isMaintenanceOwner(this.gateway.scope, this.config, request.message) } : undefined);
-    if (request.blocked === QUOTED_CONVERSATION_CHANGED) this.state.projectAdmissionNotice(request, '原任务的会话在等待期间发生变化，追问未启动。请重新说明需要处理的事项。');
-    else if (unscheduled && !withdrawn) this.state.projectAdmissionNotice(request, '请求已保存，但没有进入预期的调度规则，当前没有开始执行。请部署者检查路由配置；不会换一个编号自动重发。');
+    if (hubEnded) return;
+    if (blocked === QUOTED_CONVERSATION_CHANGED) this.state.projectAdmissionNotice(request, '原任务的会话在等待期间发生变化，追问未启动。请重新说明需要处理的事项。');
+    else if (blocked === DEFERRED_ANCHOR_CHANGED || blocked === DEFERRED_WINDOW_EXPIRED) {
+      this.state.projectAdmissionNotice(request, blocked === DEFERRED_ANCHOR_CHANGED
+        ? '定时续接未开始：原事项的会话已推进。'
+        : '定时续接未开始：可执行时间窗口已结束。');
+    } else if (unscheduled && !withdrawn) this.state.projectAdmissionNotice(request, '请求已保存，但没有进入预期的调度规则，当前没有开始执行。请部署者检查路由配置；不会换一个编号自动重发。');
   }
 
   private ownerPrivate(message: IncomingMessage): boolean {
@@ -117,11 +127,13 @@ export class HandoffTransport {
       LEFT JOIN transport.projected_tasks p ON p.execution=r.execution
       LEFT JOIN transport.tasks t ON t.id=r.execution
       WHERE p.execution IS NULL OR t.status IS NOT ${projectedStatus}
-        OR (s.status='blocked' AND r.blocked IS NOT ? AND p.notified=0)
+        OR (s.status='blocked' AND r.blocked IS NOT ? AND r.blocked IS NOT ? AND p.notified=0)
+        OR (r.blocked=? AND NOT EXISTS(SELECT 1 FROM transport.projected_control_notices n
+          WHERE n.origin=r.execution AND n.status=r.blocked))
         OR (e.id IS NOT NULL AND p.checkpoint IS NULL)
         OR ((e.status IN ('completed','interrupted') OR (e.id IS NULL AND (r.blocked IS NOT NULL OR s.status='blocked'))) AND EXISTS(
           SELECT 1 FROM reference_context ref WHERE ref.execution=r.execution AND ref.body IS NOT NULL))
-      ORDER BY r.rowid`).all(OWNER_WITHDRAWN, OWNER_WITHDRAWN) as { id: string }[];
+      ORDER BY r.rowid`).all(OWNER_WITHDRAWN, OWNER_WITHDRAWN, HUB_ENDED_UNSTARTED, HUB_ENDED_UNSTARTED) as { id: string }[];
     for (const { id } of candidates) {
       const request = this.gateway.store.request(id)!;
       this.admit(request);

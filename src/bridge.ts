@@ -1,3 +1,4 @@
+import type { DeferredLaunchRefusal } from './handoff/store.js';
 import { attachmentUnavailable } from './handoff/attachments.js';
 import { browserAccessDenial } from './browser-access.js';
 import { PermissionSession } from './permission-state.js';
@@ -72,6 +73,12 @@ const HELP_COMMANDS = section('命令', [
   '普通消息开始任务，运行期间的普通消息排队。',
 ])!;
 
+type TurnStarted = { turn: { id: string; status: string } };
+interface AssignedTurn {
+  prepare?: () => Promise<string | undefined>;
+  dispatch: (send: () => Promise<TurnStarted>) => Promise<TurnStarted> | DeferredLaunchRefusal;
+}
+
 export class Bridge {
   private config: Config;
   private state: State;
@@ -85,7 +92,7 @@ export class Bridge {
   private contextPort?: ContextPort;
 
   constructor(config: Config, state: State, codex: CodexPort, contextPort?: ContextPort, private permissions?: PermissionSession,
-    private beforeTurn?: () => Promise<string | undefined>) {
+    private assignedTurn?: AssignedTurn) {
     this.contextPort = contextPort;
     this.config = config;
     this.state = state;
@@ -540,19 +547,31 @@ export class Bridge {
         };
         active.stage = context?.status === 'available' ? referenceReady + '，正在等待 Codex 回复' : '正在等待 Codex 回复';
         active.executionStarting = true;
-        if (!this.beforeTurn) active.executionSubmitted = true;
+        if (!this.assignedTurn) active.executionSubmitted = true;
         await this.permissions?.authorize(this.codex, active.thread);
-        if (this.beforeTurn) {
-          const refusal = await this.beforeTurn();
+        if (this.assignedTurn) {
+          const refusal = await this.assignedTurn.prepare?.();
           if (active.done || this.closed) break;
           if (refusal || active.executionCancelled) {
             this.complete(active, 'interrupted', refusal ?? '任务尚未开始执行，已取消。');
             continue;
           }
         }
-        active.executionSubmitted = true;
-        let response: {turn:{id:string;status:string}};
-        try { response = await this.codex.request('turn/start', params); } finally { active.executionStarting = false; }
+        const send = () => {
+          active.executionSubmitted = true;
+          return this.codex.request<TurnStarted>('turn/start', params);
+        };
+        let response: TurnStarted;
+        try {
+          const dispatched = this.assignedTurn ? this.assignedTurn.dispatch(send) : send();
+          if (typeof dispatched === 'string') {
+            this.complete(active, 'interrupted', dispatched === 'expired'
+              ? '定时续接的可执行时间窗口已结束，没有启动模型任务。'
+              : '定时续接的授权已变化，没有启动模型任务。');
+            continue;
+          }
+          response = await dispatched;
+        } finally { active.executionStarting = false; }
         if (!response.turn?.id) throw new Error('Invalid turn response');
         if (!active.done) {
           active.turn = response.turn.id;
@@ -565,7 +584,7 @@ export class Bridge {
         }
       } catch {
         if (!active.done) {
-          if (this.beforeTurn && !active.executionSubmitted) this.complete(active, 'interrupted', '续接在准备期间已结束，没有提交本轮模型任务。');
+          if (this.assignedTurn && !active.executionSubmitted) this.complete(active, 'interrupted', '任务在准备期间已结束，没有提交本轮模型任务。');
           else this.complete(active, !this.codex.ready || active.executionSubmitted ? 'unknown' : 'failed', '任务未确认完成。请检查实际结果；恢复历史失败时可用 /new 创建会话。');
         }
       } finally {
@@ -904,7 +923,7 @@ export class Bridge {
 
   private exited(): void {
     for (const active of this.active.values()) {
-      if (this.beforeTurn && !active.executionSubmitted) this.complete(active, 'interrupted', '续接在准备期间已结束，没有提交本轮模型任务。');
+      if (this.assignedTurn && !active.executionSubmitted) this.complete(active, 'interrupted', '任务在准备期间已结束，没有提交本轮模型任务。');
       else this.complete(active, 'unknown', '本机 Codex 进程退出，任务结果未确认，请检查实际结果后继续。');
     }
     for (const directory of this.state.directories()) this.state.cancelQueued(directory);

@@ -20,9 +20,11 @@ The initial scope is one persistent macOS execution host, one Feishu bot, an ope
 | Mobile publication | Optional release-kit integration | Publication authority, operation journals and external outcome reconciliation |
 | Discovery | Optional follow-up collection, monitoring and scheduled checks | Evidence-backed candidate work; discovery does not itself authorize execution |
 
-This repository is the integration home. Autoloop is an external dependency, not a second product fork. Project-specific checks and release adapters stay with their existing owners. Protocol, transport and scheduling do not embed a new permanent model-backed manager.
+This repository is the integration home. Autoloop is an external dependency, not a second product fork. Project-specific checks and release adapters stay with their existing owners. Feishu's single-action review requires a project adapter that keeps merging separate from publishing. Protocol, transport and scheduling do not embed a new permanent model-backed manager.
 
 The first integration must work through documented extension boundaries. If it needs a kernel change, record the precise missing contract and assess it before expanding scope; do not silently fork Autoloop.
+
+The first proactive slice uses one owner-deferred follow-up at a time per matter, with a fixed Auto Loop cron wakeup and the existing native assignment path. Monitoring-driven task creation remains a separately scoped policy and admission problem. [Deferred follow-ups](deferred-followups.md)
 
 ## Target responsibility boundaries
 
@@ -97,6 +99,8 @@ The first change is [verify-codex-autoloop-execution-boundary](../openspec/chang
 ## Alternatives and deferred work
 
 The first bounded P4 discovery slice is the delivered [verification findings change](../openspec/changes/archive/2026-11-16-add-verification-findings/proposal.md): an owner-requested read-only view over retained verification records, with exact historical references and evidence/applicability limits. M6 activation and the genuine owner-private latest-fixture query with unchanged execution/evidence records are verified in the dated acceptance record. It does not add a mutable backlog or infer that an observation authorizes a task. The [SLS refund observer](sls-refund-observer.md) provides a bounded external read and incident replay, plus optional managed scheduling, SMQ-based SLS notification intake and owner-private matter notices. M6 verified dedicated queue intake, owner-private delivery and genuine replies through ordinary admission. Machine-triggered Codex requests remain a separate design decision. [Live evidence](live-acceptance.md#2026-11-19-m6-sls-refund-subscription)
+
+The [refund card recheck](../openspec/changes/add-refund-card-recheck/proposal.md) gives the owner the current evidence and one scheduled aggregate recheck from the incident notice. The observer owns the read-only follow-up, and an ordinary quoted task uses the existing Auto Loop admission. Source and live acceptance are recorded in the change.
 
 | Candidate | Decision for this plan | Reason |
 | --- | --- | --- |

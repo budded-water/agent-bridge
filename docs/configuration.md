@@ -107,11 +107,26 @@ The experimental prepared pilot entry uses a private handoff configuration and m
 
 The optional handoff-only `verificationProfiles` registry is defined in [project verification](project-verification.md). It is private trusted executable policy shared by gateway and Worker, not a bridge configuration field or an arbitrary chat command facility.
 
-The optional handoff-only `visualReviewWorkflows` registry is defined in [review actions](project-verification.md#review-actions-on-new-receipts). It binds a repository's private delivery program and optional developer target.
+The optional handoff-only `visualReviewWorkflows` registry is defined in [review actions](project-verification.md#review-actions-on-new-receipts). It binds the repository's private delivery program to its base and either a separately authorized release flow or the optional legacy developer target.
 
 A profile can additionally register the explicit [bounded repair policy](bounded-repair.md#use-and-trusted-policy). It has no default, changes no ordinary-task behavior, and requires the actual Worker launch budget to cover its finite work/cleanup deadlines. Both bridge example configurations remain unchanged.
 
 P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现有访问配置，无新增字段。仅任务本人同时具备审批权限、且处于已登记私聊时可用；管理员身份不允许替另一个任务主人恢复。详见 [检查后恢复](usage.md#p2检查后恢复p1-网关)。实际部署状态见 [验收记录](live-acceptance.md)。
+
+## 登记本机 Codex 手动会话
+
+在管理网关的私有 `HANDOFF_CONFIG` 文件里加入可选字段 `personalCodexSessions`，设置后由部署者重启 managed gateway。不填写或留空时功能关闭。普通 bridge 配置和团队/个人模板沿用原默认值。
+
+```json
+"personalCodexSessions": {
+  "login": {
+    "threadId": "00000000-0000-0000-0000-000000000000",
+    "directory": "/absolute/path/to/your/worktree"
+  }
+}
+```
+
+用原会话的准确 UUID 和工作目录的真实绝对路径替换占位值。Zhe 启动的 Codex 须使用和原会话可共享的本机会话存储。别名使用 1–40 个小写字母、数字、下划线或连字符，从字母或数字开始。项目目录以及会话 ID 会在每次访问时核对。目录被移除时，其他会话仍可使用。只登记你愿意开放给本人维护私聊的会话，优先使用专用 worktree。
 
 ## 审批卡片
 

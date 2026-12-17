@@ -53,7 +53,8 @@ async function main(): Promise<void> {
       }
     } catch { /* Ordinary tasks need no new budget source; repair goals fail closed without the actual launch budget. */ }
     runtime = new NativeExecutions(gateway, config, () => new CodexClient(config.codexExecutable, prefix as string[], 30_000, config.codexReasoningEffort),
-      verificationProfiles(value.verificationProfiles), { outerDeadline, nativePermissions: nativePermissions(value.nativePermissions) });
+      verificationProfiles(value.verificationProfiles), { outerDeadline, nativePermissions: nativePermissions(value.nativePermissions),
+        deferredFollowups: value.deferredFollowups === true });
     await runtime.recover();
     const grant = await outbox.claimContext(run, turn.cwd, JSON.parse(readFileSync(contextFile, 'utf8')));
     let report: NativeReport | undefined;
@@ -76,7 +77,8 @@ async function main(): Promise<void> {
       try { report = runtime.apply(grant.execution.id); } catch { /* Retain an unresolved existing execution. */ }
     }
     clearInterval(progress);
-    let status = grant.kind === 'withdrawn' ? 'withdrawn' : report?.outcome.status ?? 'unknown';
+    let status = grant.kind === 'withdrawn' || grant.kind === 'expired' || grant.kind === 'stale' || grant.kind === 'hub-ended'
+      ? grant.kind : report?.outcome.status ?? 'unknown';
     if (report && (gateway.store.verification(report.permit.execution)?.phase === 'unknown' || gateway.store.repairs.get(report.permit.execution)?.status === 'unknown')) {
       status = report.outcome.status === 'completed' ? 'verification_unknown' : 'unknown';
     }

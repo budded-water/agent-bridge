@@ -33,15 +33,34 @@ export type DeliveryCheckpoint = { execution: string; reference: string; resumed
 export type RecoveryRecord = { origin: string; execution: string; actor: string; evidence: string; created: number };
 export type WithdrawalRecord = { origin: string; request: string; actor: string; previous_blocked: string | null; previous_problem: string | null; created: number };
 export const OWNER_WITHDRAWN = 'owner_withdrawn';
+export const HUB_ENDED_UNSTARTED = 'hub_ended_unstarted';
+export const OWNER_STARTUP_GRACE_MS = 30_000;
+export type TerminalHubState = 'done' | 'nothing' | 'cancelled' | 'failed';
+const sourceInspectionIntervalMs = 15_000;
 export const QUOTED_CONVERSATION_CHANGED = 'quoted_conversation_changed';
 export type Submission = { request: string; event: number | null; attempts: number };
 export type Permit = { execution: string; token: string };
+type FollowupStatus = 'pending' | 'cancelled' | 'expired' | 'stale' | 'queued';
+export type DeferredFollowup = {
+  id: string; anchor: string; conversation: string; thread: string; evidence: string;
+  due: number; expires: number; status: FollowupStatus; request: string | null;
+};
+const followupWindow = 15 * 60_000;
+export const DEFERRED_ANCHOR_CHANGED = 'deferred_anchor_changed';
+export const DEFERRED_WINDOW_EXPIRED = 'deferred_window_expired';
+export type DeferredLaunchRefusal = 'expired' | 'stale';
 export type ExecutionRecord = {
   id: string; request: string; project: string; status: 'active' | 'unknown' | 'completed' | 'interrupted';
   evidence: string | null; problem: string | null;
 };
 export type Reservation = { kind: 'start'; permit: Permit; request: RequestRecord } |
-  { kind: 'existing'; execution: ExecutionRecord } | { kind: 'blocked' | 'busy' | 'withdrawn' };
+  { kind: 'existing'; execution: ExecutionRecord } | { kind: 'blocked' | 'busy' | 'hub-ended' } | UnstartedReservation;
+type UnstartedReservation = { kind: 'withdrawn' | DeferredLaunchRefusal };
+export function unstartedReservation(request?: RequestRecord): UnstartedReservation | undefined {
+  if (request?.blocked === OWNER_WITHDRAWN) return { kind: 'withdrawn' };
+  if (request?.blocked === DEFERRED_WINDOW_EXPIRED) return { kind: 'expired' };
+  if (request?.blocked === DEFERRED_ANCHOR_CHANGED) return { kind: 'stale' };
+}
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const settledTaskReplyDecisions = `SELECT q.origin FROM task_replies q JOIN controls c ON c.origin=q.origin
   JOIN executions e ON e.id=c.execution WHERE q.kind='live' AND c.status IN ('received','rejected') AND e.status<>'active'`;
@@ -96,6 +115,16 @@ export class AdmissionStore {
           execution TEXT PRIMARY KEY REFERENCES executions(id), reference TEXT NOT NULL,
           resumed TEXT UNIQUE REFERENCES requests(id)
         );
+        CREATE TABLE IF NOT EXISTS deferred_followups (
+          id TEXT PRIMARY KEY, anchor TEXT NOT NULL REFERENCES executions(id),
+          conversation TEXT NOT NULL REFERENCES conversations(id),
+          thread TEXT NOT NULL, evidence TEXT NOT NULL,
+          origin TEXT NOT NULL UNIQUE, message TEXT NOT NULL, input TEXT NOT NULL,
+          due INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL,
+          request TEXT UNIQUE REFERENCES requests(id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS pending_followup_conversation
+          ON deferred_followups(conversation) WHERE status='pending';
         CREATE TABLE IF NOT EXISTS recoveries (
           origin TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES executions(id), actor TEXT NOT NULL,
           evidence TEXT NOT NULL, created INTEGER NOT NULL
@@ -125,6 +154,12 @@ export class AdmissionStore {
         for (const [table, columns] of Object.entries({ conversations: ['thread', 'last_execution'], executions: ['native_thread', 'native_turn', 'native_generation'] })) {
           const present = this.db.prepare('PRAGMA table_info(' + table + ')').all() as { name: string }[];
           for (const name of columns) if (!present.some(column => column.name === name)) this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' TEXT');
+        }
+        if (!this.db.prepare('PRAGMA table_info(executions)').all().some(column => column.name === 'reserved_at')) {
+          this.db.exec('ALTER TABLE executions ADD COLUMN reserved_at INTEGER');
+        }
+        if (!this.db.prepare('PRAGMA table_info(submissions)').all().some(column => column.name === 'terminal_state')) {
+          this.db.exec('ALTER TABLE submissions ADD COLUMN terminal_state TEXT');
         }
         this.db.prepare('INSERT OR IGNORE INTO binding VALUES (1,?)').run(binding);
         const saved = this.db.prepare('SELECT value FROM binding WHERE id=1').get() as { value: string };
@@ -200,7 +235,7 @@ export class AdmissionStore {
       const held = this.matters.held(message, project);
       if (held && !held.chosen) throw new Error('Task is awaiting matter selection');
       if (this.maintenance.paused) {
-        this.retainRefusal(message, 'maintenance');
+        this.retainReceipt(message, 'maintenance');
         return { paused: true };
       }
       return { duplicate: false, request: this.insertRequest(message, input, project, verification, conversation) };
@@ -337,6 +372,88 @@ export class AdmissionStore {
     }
   }
 
+  private followupAnchorMatches(anchor: Pick<DeferredFollowup, 'anchor' | 'conversation' | 'thread' | 'evidence'>): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM conversations c JOIN executions e ON e.id=c.last_execution
+      WHERE c.id=? AND c.thread=? AND e.id=? AND e.native_thread=c.thread AND e.native_turn IS NOT NULL
+      AND e.status='completed' AND e.evidence=?`).get(anchor.conversation, anchor.thread, anchor.anchor, anchor.evidence));
+  }
+
+  scheduleFollowup(message: IncomingMessage, project: string, execution: string, minutes: number, input: string,
+    verify: (execution: string) => string | undefined, now = Date.now()): DeferredFollowup | undefined {
+    return this.transaction(() => {
+      const origin = JSON.stringify([message.tenant, message.id]);
+      const prior = this.db.prepare(`SELECT f.* FROM deferred_followups f JOIN conversations c ON c.id=f.conversation
+        WHERE f.origin=? AND c.owner=? AND c.project=?`).get(origin, ownerKey(message), project) as DeferredFollowup | undefined;
+      if (prior) return prior;
+      if (this.retained(message) || this.requestForMessage(message)) return;
+      this.retainReceipt(message, 'deferred_followup');
+      if (this.maintenance.paused || !Number.isInteger(minutes) || minutes < 1 || minutes > 1440 || !input.trim() || input.length > 30_000) return;
+      const source = this.ownedTask(execution, ownerKey(message), project);
+      if (source?.message.chatType !== 'p2p' || this.hasDedicatedContinuation(execution)) return;
+      const thread = this.conversationThread(source.conversation), evidence = verify(execution);
+      if (!thread || !evidence?.startsWith('native-checkpoint/')) return;
+      const anchor = { anchor: execution, conversation: source.conversation, thread, evidence };
+      if (!this.followupAnchorMatches(anchor)) return;
+      this.db.prepare("UPDATE deferred_followups SET status='expired' WHERE status='pending' AND conversation=? AND expires<=?").run(source.conversation, now);
+      if (this.db.prepare("SELECT 1 FROM deferred_followups WHERE conversation=? AND status='pending'").get(source.conversation)) return;
+      const id = randomUUID(), due = now + minutes * 60_000, expires = due + followupWindow;
+      this.db.prepare(`INSERT INTO deferred_followups (id,anchor,conversation,thread,evidence,origin,message,input,due,expires,status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,'pending')`).run(id, execution, source.conversation, thread, evidence, origin, JSON.stringify(message), input, due, expires);
+      return { ...anchor, id, due, expires, status: 'pending', request: null };
+    });
+  }
+
+  ownerFollowups(message: IncomingMessage, project: string): DeferredFollowup[] {
+    return this.db.prepare(`SELECT f.* FROM deferred_followups f JOIN conversations c ON c.id=f.conversation
+      WHERE c.owner=? AND c.project=? ORDER BY f.status='pending' DESC,f.rowid DESC LIMIT 10`)
+      .all(ownerKey(message), project) as DeferredFollowup[];
+  }
+
+  cancelFollowup(message: IncomingMessage, project: string, id: string): DeferredFollowup | undefined {
+    return this.transaction(() => {
+      const followup = this.db.prepare(`SELECT f.* FROM deferred_followups f JOIN conversations c ON c.id=f.conversation
+        WHERE f.id=? AND c.owner=? AND c.project=?`).get(id, ownerKey(message), project) as DeferredFollowup | undefined;
+      if (followup?.status === 'pending' && !this.retained(message) && !this.requestForMessage(message)) {
+        this.db.prepare("UPDATE deferred_followups SET status='cancelled' WHERE id=?").run(id);
+        this.retainReceipt(message, 'deferred_followup_cancel');
+        followup.status = 'cancelled';
+      }
+      return followup;
+    });
+  }
+
+  releaseDueFollowup(project: string, authorize: (message: IncomingMessage, anchor: string) => string | undefined,
+    now = Date.now()): RequestRecord | undefined {
+    return this.transaction(() => {
+      this.db.prepare("UPDATE deferred_followups SET status='expired' WHERE status='pending' AND expires<=?").run(now);
+      const expired = this.db.prepare(`SELECT r.id FROM deferred_followups f JOIN requests r ON r.id=f.request
+        JOIN submissions s ON s.request=r.id
+        WHERE r.project=? AND r.blocked IS NULL AND f.status='queued' AND f.expires<=? AND s.status IN ('pending','scheduled')
+        AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.request=r.id)`).all(project, now) as { id: string }[];
+      for (const { id } of expired) this.refuseDeferredRequest(id, 'expired');
+      const due = this.db.prepare(`SELECT f.* FROM deferred_followups f JOIN conversations c ON c.id=f.conversation
+        WHERE c.project=? AND f.status='pending' AND f.due<=? ORDER BY f.due,f.rowid`).all(project, now) as
+        (DeferredFollowup & { message: string; input: string })[];
+      if (!due.length) return;
+      const { paused, guards, queued } = this.drainStatus();
+      if (paused || guards || queued) return;
+      for (const followup of due) {
+        const { parentId: _parentId, ...message } = JSON.parse(followup.message) as IncomingMessage;
+        if (!this.followupAnchorMatches(followup) || authorize(message, followup.anchor) !== followup.evidence) {
+          this.db.prepare("UPDATE deferred_followups SET status='stale' WHERE id=?").run(followup.id);
+          continue;
+        }
+        const request = this.insertRequest(message, followup.input, project, undefined, followup.conversation);
+        this.db.prepare("UPDATE deferred_followups SET status='queued',request=? WHERE id=?").run(request.id, followup.id);
+        return request;
+      }
+    });
+  }
+
+  hasPendingFollowups(): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM deferred_followups WHERE status='pending' LIMIT 1").get());
+  }
+
   deliveryCheckpoint(message: IncomingMessage, project: string, execution: string): DeliveryCheckpoint | undefined {
     const source = this.ownedTask(execution, ownerKey(message), project);
     if (source?.message.chatType !== 'p2p') return;
@@ -461,7 +578,7 @@ export class AdmissionStore {
     });
   }
 
-  retainRefusal(message: IncomingMessage, reason: 'maintenance' | 'outside_pilot'): void {
+  retainReceipt(message: IncomingMessage, reason: 'maintenance' | 'outside_pilot' | 'deferred_followup' | 'deferred_followup_cancel'): void {
     this.db.prepare('INSERT OR IGNORE INTO retained_receipts VALUES (?,?,?)').run(message.tenant, message.id, reason);
   }
 
@@ -520,7 +637,7 @@ export class AdmissionStore {
     const rows = this.db.prepare(`SELECT r.id FROM requests r JOIN conversations c ON c.id=r.conversation
       LEFT JOIN executions e ON e.id=r.execution WHERE c.owner=? AND r.project=? ORDER BY
       CASE WHEN e.status='active' OR (e.status='unknown' AND EXISTS(SELECT 1 FROM guards g WHERE g.execution=e.id)) THEN 0
-      WHEN e.id IS NULL AND COALESCE(r.blocked,'')<>? THEN 1 ELSE 2 END,
+      WHEN e.id IS NULL AND COALESCE(r.blocked,'') NOT IN (?,'${HUB_ENDED_UNSTARTED}') THEN 1 ELSE 2 END,
       r.rowid DESC LIMIT 10 OFFSET ?`).all(owner, project, OWNER_WITHDRAWN, (page - 1) * 10) as { id: string }[];
     return { total, requests: rows.map(row => this.request(row.id)!) };
   }
@@ -541,7 +658,7 @@ export class AdmissionStore {
     const scope = `FROM requests r JOIN conversations c ON c.id=r.conversation LEFT JOIN executions e ON e.id=r.execution
       LEFT JOIN guards g ON g.execution=e.id WHERE c.owner=? AND r.project=?`;
     const active = "e.status='active'", unknown = "e.status='unknown' AND g.execution IS NOT NULL";
-    const unstarted = "e.id IS NULL AND COALESCE(r.blocked,'')<>?";
+    const unstarted = `e.id IS NULL AND COALESCE(r.blocked,'') NOT IN (?,'${HUB_ENDED_UNSTARTED}')`;
     const counts = this.db.prepare(`SELECT COUNT(*) total,COALESCE(SUM(${active}),0) active,
       COALESCE(SUM(${unknown}),0) unknown,COALESCE(SUM(${unstarted}),0) unstarted ${scope}`)
       .get(OWNER_WITHDRAWN, owner, project) as { total: number; active: number; unknown: number; unstarted: number };
@@ -549,7 +666,7 @@ export class AdmissionStore {
       .all(owner, project, OWNER_WITHDRAWN) as { id: string }[];
     const current = this.taskPage(owner, project, 1).requests.filter(r => {
       const e = this.execution(r.execution);
-      return e?.status === 'active' || (e?.status === 'unknown' && this.unsettled().some(g => g.id === e.id)) || (!e && r.blocked !== OWNER_WITHDRAWN);
+      return e?.status === 'active' || (e?.status === 'unknown' && this.unsettled().some(g => g.id === e.id)) || (!e && r.blocked !== OWNER_WITHDRAWN && r.blocked !== HUB_ENDED_UNSTARTED);
     });
     return { counts, current, recent: recent.map(row => this.request(row.id)!) };
   }
@@ -662,8 +779,16 @@ export class AdmissionStore {
   }
 
   submission(id: string) {
-    return this.db.prepare('SELECT status,event,attempts,problem FROM submissions WHERE request=?').get(id) as
-      { status: 'pending' | 'scheduled' | 'blocked'; event: number | null; attempts: number; problem: string | null } | undefined;
+    return this.db.prepare('SELECT status,event,attempts,problem,terminal_state FROM submissions WHERE request=?').get(id) as
+      { status: 'pending' | 'scheduled' | 'blocked'; event: number | null; attempts: number; problem: string | null; terminal_state: TerminalHubState | null } | undefined;
+  }
+
+  projectionDisposition(request: string) {
+    const row = this.db.prepare(`SELECT r.blocked, COALESCE(s.status='blocked',0) AS unscheduled, e.status AS execution
+      FROM requests r LEFT JOIN submissions s ON s.request=r.id LEFT JOIN executions e ON e.id=r.execution WHERE r.id=?`).get(request) as
+      { blocked: string | null; unscheduled: number; execution: ExecutionRecord['status'] | null } | undefined;
+    if (!row) throw new Error('Unknown request for transport projection');
+    return row;
   }
 
   rememberEvent(request: string, event: number): void {
@@ -673,12 +798,47 @@ export class AdmissionStore {
   }
 
   routed(request: string, valid: boolean): void {
-    this.db.prepare("UPDATE submissions SET status=?, problem=? WHERE request=? AND status='pending'")
-      .run(valid ? 'scheduled' : 'blocked', valid ? null : 'source_not_routed', request);
+    this.db.prepare("UPDATE submissions SET status=?, problem=?, next=? WHERE request=? AND status='pending'")
+      .run(valid ? 'scheduled' : 'blocked', valid ? null : 'source_not_routed', valid ? Date.now() + sourceInspectionIntervalMs : 0, request);
   }
 
   retry(request: string): void {
     this.db.prepare("UPDATE submissions SET next=?+MIN(60000,1000*(1 << MIN(attempts+1,6))), attempts=attempts+1, problem='source_unconfirmed' WHERE request=? AND status='pending'").run(Date.now(), request);
+  }
+
+  takeScheduledInspection(now = Date.now()): { request: string; event: number } | undefined {
+    const due = this.db.prepare(`SELECT s.request,s.event FROM submissions s JOIN requests r ON r.id=s.request
+      WHERE s.status='scheduled' AND s.event IS NOT NULL AND s.next<=? AND r.blocked IS NULL
+      AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.request=s.request)
+      ORDER BY s.next,s.rowid LIMIT 1`).get(now) as { request: string; event: number } | undefined;
+    if (!due) return;
+    if (this.db.prepare("UPDATE submissions SET next=? WHERE request=? AND status='scheduled' AND event=? AND next<=?")
+      .run(now + sourceInspectionIntervalMs, due.request, due.event, now).changes) return due;
+  }
+
+  settleUnstartedSource(requestId: string, event: number, run: number, terminal: TerminalHubState): void {
+    this.transaction(() => {
+      const request = this.request(requestId);
+      const submission = this.submission(requestId);
+      if (!request || request.blocked || submission?.status !== 'scheduled' || submission.event !== event ||
+        this.execution(request.execution) || this.assignmentRuns(requestId).some(id => id !== run)) return;
+      const attached = this.db.prepare('SELECT request FROM assignments WHERE run=?').get(run);
+      if (attached && attached.request !== requestId) return;
+      this.db.prepare('INSERT OR IGNORE INTO assignments VALUES (?,?)').run(run, requestId);
+      this.db.prepare('UPDATE requests SET blocked=? WHERE id=?').run(HUB_ENDED_UNSTARTED, requestId);
+      this.db.prepare("UPDATE submissions SET status='blocked',problem=?,terminal_state=? WHERE request=?")
+        .run(HUB_ENDED_UNSTARTED, terminal, requestId);
+      this.db.prepare("UPDATE verifications SET phase='skipped' WHERE execution=? AND phase='planned'").run(request.execution);
+      this.repairs.closeUnstarted(request.execution, 'Hub ended the assignment before native execution was granted');
+    });
+  }
+
+  hubEndedAssignment(request: string, run: number): { kind: 'hub-ended' } | undefined {
+    const assignments = this.db.prepare(`SELECT a.run FROM requests r LEFT JOIN assignments a ON a.request=r.id
+      WHERE r.id=? AND r.blocked=?`).all(request, HUB_ENDED_UNSTARTED);
+    if (!assignments.length) return;
+    if (assignments.length !== 1 || assignments[0]!.run !== run) throw new Error('Assignment does not match the retained terminal Hub run');
+    return { kind: 'hub-ended' };
   }
 
   assignmentRuns(request: string): number[] {
@@ -697,12 +857,15 @@ export class AdmissionStore {
     return this.transaction(() => {
       const request = this.request(requestId);
       if (!request) throw new Error('Unknown admitted request');
+      const terminal = request.blocked === HUB_ENDED_UNSTARTED && this.hubEndedAssignment(requestId, run);
+      if (terminal) return terminal;
       const bound = this.db.prepare('SELECT request FROM assignments WHERE run=?').get(run) as { request: string } | undefined;
       if (bound && bound.request !== request.id) throw new Error('Run already belongs to another request');
       this.db.prepare('INSERT OR IGNORE INTO assignments VALUES (?,?)').run(run, request.id);
       const existing = this.execution(request.execution);
       if (existing) return { kind: 'existing', execution: existing };
-      if (request.blocked === OWNER_WITHDRAWN) return { kind: 'withdrawn' };
+      const unstarted = unstartedReservation(request);
+      if (unstarted) return unstarted;
       if (request.blocked || this.submission(request.id)?.status === 'blocked') return { kind: 'blocked' };
       const held = this.db.prepare('SELECT execution FROM guards WHERE project=?').get(request.project) as { execution: string } | undefined;
       if (held) {
@@ -716,9 +879,17 @@ export class AdmissionStore {
         this.db.prepare('UPDATE requests SET blocked=? WHERE id=?').run(QUOTED_CONVERSATION_CHANGED, request.id);
         return { kind: 'blocked' };
       }
+      const followup = this.deferredForRequest(request.id);
+      if (followup) {
+        const refusal = Date.now() >= followup.expires ? 'expired' : this.followupAnchorMatches(followup) ? undefined : 'stale';
+        if (refusal) {
+          this.refuseDeferredRequest(request.id, refusal);
+          return { kind: refusal };
+        }
+      }
       const permit = { execution: request.execution, token: randomUUID() };
-      this.db.prepare("INSERT INTO executions(id,request,project,status,token_hash) VALUES (?,?,?,'active',?)")
-        .run(permit.execution, request.id, request.project, digest(permit.token));
+      this.db.prepare("INSERT INTO executions(id,request,project,status,token_hash,reserved_at) VALUES (?,?,?,'active',?,?)")
+        .run(permit.execution, request.id, request.project, digest(permit.token), Date.now());
       this.db.prepare('INSERT INTO guards VALUES (?,?)').run(request.project, permit.execution);
       return { kind: 'start', permit, request };
     });
@@ -740,6 +911,47 @@ export class AdmissionStore {
       throw new Error('Execution no longer holds launch authority');
     }
     return this.request(execution.request)!;
+  }
+
+  private refuseDeferredRequest(request: string, refusal: DeferredLaunchRefusal): void {
+    const reason = refusal === 'expired' ? DEFERRED_WINDOW_EXPIRED : DEFERRED_ANCHOR_CHANGED;
+    this.db.prepare('UPDATE requests SET blocked=? WHERE id=?').run(reason, request);
+    this.db.prepare("UPDATE submissions SET status='blocked',problem=? WHERE request=?").run(reason, request);
+    this.db.prepare('UPDATE deferred_followups SET status=? WHERE request=?').run(refusal, request);
+  }
+
+  private deferredForRequest(request: string): DeferredFollowup | undefined {
+    return this.db.prepare('SELECT * FROM deferred_followups WHERE request=?').get(request) as DeferredFollowup | undefined;
+  }
+
+  dispatchTurn<T>(permit: Permit, send: () => Promise<T>, allowDeferred = false): Promise<T> | DeferredLaunchRefusal {
+    // Send writes the RPC synchronously; the database lock does not cover waiting for Codex.
+    return this.transaction(() => {
+      const request = this.startableRequest(permit);
+      const followup = this.deferredForRequest(request.id);
+      if (followup) {
+        const refusal = Date.now() >= followup.expires ? 'expired' : !allowDeferred ? 'stale' : undefined;
+        if (refusal) {
+          this.db.prepare('UPDATE deferred_followups SET status=? WHERE id=?').run(refusal, followup.id);
+          return refusal;
+        }
+      }
+      return send();
+    });
+  }
+
+  confirmOwnerPublication(permit: Permit): void {
+    // Serialize the first launch check after marker creation with startup expiry.
+    this.transaction(() => { this.startableRequest(permit); });
+  }
+
+  expireUnpublishedOwner(execution: string, now: number, ownerMissing: () => boolean): void {
+    const deadline = now - OWNER_STARTUP_GRACE_MS;
+    const row = this.db.prepare("SELECT reserved_at FROM executions WHERE id=? AND status='active'").get(execution);
+    if (!row || (typeof row.reserved_at === 'number' && row.reserved_at > deadline)) return;
+    this.transaction(() => {
+      if (ownerMissing()) this.ownerUnconfirmed(execution);
+    });
   }
 
   conversationThread(id: string): string | null {
@@ -781,7 +993,10 @@ export class AdmissionStore {
   }
 
   ownerUnconfirmed(execution: string): void {
-    this.db.prepare("UPDATE executions SET status='unknown',problem='owner_unreachable' WHERE id=? AND status='active' AND EXISTS(SELECT 1 FROM guards WHERE guards.execution=executions.id)").run(execution);
+    this.transaction(() => {
+      const revoked = this.db.prepare("UPDATE executions SET status='unknown',problem='owner_unreachable' WHERE id=? AND status='active' AND EXISTS(SELECT 1 FROM guards WHERE guards.execution=executions.id)").run(execution);
+      if (revoked.changes) this.repairs.closeUnstarted(execution, 'Native owner became unconfirmed before the first repair attempt');
+    });
   }
 
   uncertain(permit: Permit, problem: string): ExecutionRecord {
@@ -790,12 +1005,22 @@ export class AdmissionStore {
     return this.execution(permit.execution)!;
   }
 
-  terminal(permit: Permit, status: 'completed' | 'interrupted', evidence: string): ExecutionRecord {
+  terminal(permit: Permit, status: 'completed' | 'interrupted', evidence: string, unsubmittedTurn = false): ExecutionRecord {
     return this.transaction(() => {
       const execution = this.validatePermit(permit);
       if (execution.status === 'completed' || execution.status === 'interrupted') {
         if (execution.status !== status || execution.evidence !== evidence) throw new Error('Conflicting terminal evidence');
         return execution;
+      }
+      if (status === 'interrupted' && unsubmittedTurn) {
+        const followup = this.deferredForRequest(execution.request);
+        if (followup && this.db.prepare('SELECT 1 FROM executions WHERE id=? AND native_turn IS NULL').get(execution.id)) {
+          if (followup.status === 'queued' && Date.now() >= followup.expires) {
+            this.db.prepare("UPDATE deferred_followups SET status='expired' WHERE id=?").run(followup.id);
+          }
+          this.db.prepare('UPDATE conversations SET last_execution=? WHERE id=? AND thread=? AND last_execution=?')
+            .run(followup.anchor, followup.conversation, followup.thread, execution.id);
+        }
       }
       this.db.prepare('UPDATE executions SET status=?, evidence=? WHERE id=?').run(status, evidence, execution.id);
       this.db.prepare('DELETE FROM guards WHERE execution=?').run(execution.id);
@@ -818,6 +1043,8 @@ export class AdmissionStore {
       const selected = this.db.prepare('SELECT id FROM requests WHERE execution=?').get(execution) as { id: string } | undefined;
       const request = selected && this.request(selected.id);
       if (!request || request.project !== project || ownerKey(request.message) !== ownerKey(message) || request.message.chatType !== 'p2p') throw new Error('No owned private request');
+      const unstarted = unstartedReservation(request);
+      if (request.blocked === HUB_ENDED_UNSTARTED || unstarted && unstarted.kind !== 'withdrawn') throw new Error('Request already has a terminal unstarted disposition');
       const previous = this.db.prepare('SELECT * FROM withdrawals WHERE origin=? OR request=?').all(origin, request.id) as WithdrawalRecord[];
       if (previous.length) {
         if (previous.length !== 1 || previous[0]!.request !== request.id || previous[0]!.actor !== ownerKey(message)) throw new Error('Withdrawal identity changed');

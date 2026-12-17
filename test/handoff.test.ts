@@ -308,3 +308,47 @@ for (const phase of ['POST', 'GET']) for (const outcome of ['success', 'unavaila
   const expectedMethods = phase === 'POST' && outcome === 'unavailable' ? ['POST'] : ['POST', 'GET'];
   await outbox.flush(); assert.deepEqual(methods, expectedMethods); assert.equal(h.gateway.store.withdrawals().length, 1);
 });
+
+test('source reconciliation closes only exact terminal runs with no execution grant', async t => {
+  const h = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const first = h.accept('hub-cancelled');
+  const racing = h.accept('worker-racing');
+  let publishes = 0, inspections = 0;
+  const source = new AutoloopSource('http://127.0.0.1', 'fixture-key');
+  source.publish = async () => ({ event: ++publishes, routed: ['pilot'], paused: [] });
+  let phase = 'queued';
+  source.inspect = async event => {
+    inspections++;
+    if (phase === 'terminal' && event === 2) assert.equal(h.gateway.store.reserve(racing.id, 12).kind, 'start');
+    return { event, routed: phase === 'wrong-route' ? ['other'] : ['pilot'], paused: [],
+      runs: [{ run: event + 10, rule: 'pilot', state: phase === 'queued' ? 'queued' : 'cancelled' }] };
+  };
+  const outbox = new SourceOutbox(h.gateway, source);
+  await outbox.flush();
+  assert.equal(inspections, 2);
+  await outbox.flush();
+  assert.equal(inspections, 2);
+  assert.equal(h.gateway.store.drainStatus().queued, 2);
+  t.mock.timers.tick(15_000);
+  phase = 'wrong-route';
+  await outbox.flush();
+  assert.equal(h.gateway.store.submission(first.id)?.status, 'scheduled');
+  t.mock.timers.tick(15_000);
+  phase = 'terminal';
+  await assert.rejects(outbox.claim(h.job(first.id, 22)), /retained terminal Hub run/);
+  assert.equal(h.gateway.store.submission(first.id)?.terminal_state, 'cancelled');
+  assert.deepEqual(h.gateway.store.assignmentRuns(first.id), [11]);
+  const terminalInspections = inspections;
+  await assert.rejects(outbox.claim(h.job(first.id, 22)), /retained terminal Hub run/);
+  assert.throws(() => h.gateway.store.reserve(first.id, 22), /retained terminal Hub run/);
+  assert.equal((await outbox.claim(h.job(first.id, 11))).kind, 'hub-ended');
+  assert.deepEqual(h.gateway.store.assignmentRuns(first.id), [11]);
+  assert.equal(h.gateway.store.execution(first.execution), undefined);
+  assert.equal(inspections, terminalInspections);
+  await outbox.flush();
+  assert.equal(h.gateway.store.submission(racing.id)?.status, 'scheduled');
+  assert.equal(h.gateway.store.execution(racing.execution)?.status, 'active');
+  assert.equal(h.gateway.store.drainStatus().queued, 0);
+  assert.equal(publishes, 2);
+});

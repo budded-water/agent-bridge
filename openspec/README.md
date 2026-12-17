@@ -39,7 +39,17 @@ The subscription, read-only observation, owner-private card delivery and quoted 
 
 The active [refund diagnosis supplement](changes/add-refund-diagnostic-companion/proposal.md) adds a bounded same-batch read and presents it beside the original incident assessment. The existing recovery boundary remains authoritative and deployment evidence is tracked separately.
 
+The active [refund card recheck](changes/add-refund-card-recheck/proposal.md) covers the summary layout, owner-requested snapshot and same-matter delivery. Its acceptance record tracks source checks and the genuine owner-private test.
+
 ## Active P3 change
+
+[Owner-deferred follow-up](changes/add-owner-deferred-followup/proposal.md) defines a fixed Auto Loop wakeup and a single owner-authorized continuation in the original Codex conversation. The change retains separate isolated and live acceptance.
+
+[P1 queue reconciliation](changes/reconcile-pilot-queue/proposal.md) covers a terminal Hub run without a Bridge grant and a granted Worker that never publishes its owner.
+
+[Single-action visual merge](changes/add-single-action-visual-merge/proposal.md) adds a merge-only decision and a release question after confirmed merge.
+
+[Web screenshot review receipts](changes/add-web-visual-receipts/proposal.md) extend the existing owner-private visual acceptance card to operator-selected candidate screenshots.
 
 [WeChat visual receipts](changes/add-wechat-visual-receipts/proposal.md) associate
 selected original screenshot evidence with an existing owner-private task.

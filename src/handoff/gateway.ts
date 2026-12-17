@@ -84,7 +84,7 @@ export class PilotAdmission {
     if (realpathSync(this.scope.projects[this.scope.pilot]!) !== this.directory) throw new Error('Pilot directory changed');
     const projectAddress = matterInput === undefined ? this.projectAddress(text) : undefined;
     if (projectAddress?.outsidePilot) {
-      this.store.retainRefusal(message, 'outside_pilot');
+      this.store.retainReceipt(message, 'outside_pilot');
       return { status: 'rejected', reason: 'outside_pilot' };
     }
     const input = matterInput ?? projectAddress?.input ?? message.text;
@@ -134,10 +134,10 @@ export class PilotAdmission {
     return this.store.uncertain(permit, reason);
   }
 
-  terminal(permit: Permit, evidence: { status: 'completed' | 'interrupted'; processSettled: true; reference: string }) {
+  terminal(permit: Permit, evidence: { status: 'completed' | 'interrupted'; processSettled: true; reference: string; unsubmittedTurn?: boolean }) {
     if (!evidence || evidence.processSettled !== true || !['completed', 'interrupted'].includes(evidence.status) ||
       typeof evidence.reference !== 'string' || !evidence.reference.trim() || evidence.reference.length > 2000) throw new Error('Missing terminal evidence');
-    return this.store.terminal(permit, evidence.status, evidence.reference);
+    return this.store.terminal(permit, evidence.status, evidence.reference, evidence.unsubmittedTurn);
   }
 
   reconcile(inputMessage: IncomingMessage, decision: { execution: string; processSettled: true; effectsChecked: true; reference: string }): void {
