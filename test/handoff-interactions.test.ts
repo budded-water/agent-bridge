@@ -14,6 +14,7 @@ import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/g
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
+import { personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
@@ -25,6 +26,7 @@ import type { VisualWorkflows } from '../src/handoff/visual-review-workflow.js';
 import { fingerprint } from '../src/handoff/verification-profile.js';
 import { acquireRoot, fenceFile, manageRuntime, openRuntimeControl, writePrivate } from '../src/handoff/ownership.js';
 import { matterCard, normalizeMatterClick, NEW_MATTER_CHOICE } from '../src/matter-card.js';
+import type { MatterIntent, MatterIntentClassifier, MatterIntentInput } from '../src/handoff/matter-intent.js';
 import type { ApprovalClick, ApprovalView, ApprovalPresentation } from '../src/approval.js';
 
 import { ManagedRefundObserver, projectRefundNotices } from '../src/handoff/refund-monitor.js';
@@ -38,7 +40,7 @@ class ManagedFake extends FakeCodex implements ManagedCodex {
 }
 
 function setup(t: TestContext, publish: () => Promise<void> = async () => {}, context?: ContextPort, extraProjects: string[] = [],
-  workflows: VisualWorkflows = {}, deferredFollowups = false) {
+  workflows: VisualWorkflows = {}, deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personal?: (directory: string) => PersonalCodexOptions) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'handoff-interactions-')));
   const project = join(root, 'project'); mkdirSync(project);
   const projects = { pilot: project, ...Object.fromEntries(extraProjects.map(name => {
@@ -68,7 +70,8 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
   let add = async (message: string) => { const id = 'reaction-' + message; reactions.set(message, id); return id; };
   const port = { addReaction: (message: string) => add(message),
     findReaction: async (message: string) => reactions.get(message), removeReaction: (message: string) => remove(message) };
-  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups);
+  const personalConfig = personal?.(project);
+  let interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, deferredFollowups, classifyMatter, personalConfig);
   const actor = (text: string, overrides = {}) => ({ tenant: scope.tenant, user: scope.operator, chat: scope.chat, id: randomUUID(), text, chatType: 'p2p' as const, ...overrides });
   const launch = async () => {
     const message = actor('Inspect this assigned task');
@@ -90,7 +93,7 @@ function setup(t: TestContext, publish: () => Promise<void> = async () => {}, co
       admission = new PilotAdmission(config.stateDirectory, scope);
       native = new NativeExecutions(admission, config, () => codex, undefined, { deferredFollowups: enableFollowups });
     }
-    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups);
+    interactions = new PilotInteractions(admission, config, { flush: publish, diagnose: async () => ({ status: 'unavailable' }) }, native, sender, port, ['fixture-private-secret'], context, undefined, workflows, undefined, enableFollowups, classifyMatter, personalConfig);
     await interactions.recover();
     return interactions;
   };
@@ -2019,6 +2022,226 @@ test('an additive subject offers the current topic or a fresh start with the sam
     event: randomUUID(), choice: request.conversation }), 'accepted');
   assert.equal(h.admission.store.requestForMessage(other)?.conversation, request.conversation);
   assert.equal(h.admission.store.matters.focus(scope), latest);
+});
+
+function setupMatterIntent(t: TestContext, classify: MatterIntentClassifier, firstTask = '商家退款复查') {
+  const h = setup(t, undefined, undefined, [], {}, false, classify);
+  const seed = h.actor('换个话题，' + firstTask);
+  const routed = h.interactions.receive(seed);
+  assert.ok('request' in routed && routed.request);
+  const scope = { owner: ownerKey(seed), project: h.admission.project };
+  return { h, seed, current: routed.request.conversation, scope };
+}
+
+test('semantic routing holds the message, continues a matching request and opens an independent matter once', async t => {
+  const classified: MatterIntentInput[] = [];
+  let decide!: (intent: MatterIntent) => void;
+  const { h, current, scope } = setupMatterIntent(t, (input, signal) => {
+    classified.push(input);
+    return new Promise(resolve => {
+      decide = resolve;
+      signal.addEventListener('abort', () => resolve('ask'), { once: true });
+    });
+  });
+  const related = h.actor('退款结果为什么晚了？');
+  assert.equal(h.interactions.receive(related).status, 'matter-routing');
+  assert.equal(h.interactions.receive(related).status, 'duplicate');
+  const concurrent = h.actor('给首页做个对照分析');
+  assert.equal(h.interactions.receive(concurrent).status, 'matter-choice');
+  await drain(h);
+  assert.equal(classified.length, 1);
+  assert.equal(classified[0]?.current.title, '商家退款复查');
+  assert.equal(h.admission.store.requestForMessage(related), undefined);
+  assert.equal(h.admission.store.requestForMessage(concurrent), undefined);
+  assert.ok(h.sent.some(row => row.options?.replyTo === concurrent.id && row.options.matterCard));
+  assert.ok(!h.sent.some(row => row.options?.replyTo === related.id));
+  decide('continue');
+  await until(() => Boolean(h.admission.store.requestForMessage(related)));
+  assert.equal(h.admission.store.requestForMessage(related)?.conversation, current);
+
+  const unrelated = h.actor('帮我看看小程序首页加载为什么慢');
+  assert.equal(h.interactions.receive(unrelated).status, 'matter-routing');
+  await until(() => classified.length === 2);
+  decide('new');
+  await until(() => Boolean(h.admission.store.requestForMessage(unrelated)));
+  const request = h.admission.store.requestForMessage(unrelated)!;
+  assert.equal(request.input, unrelated.text);
+  assert.notEqual(request.conversation, current);
+  assert.equal(h.admission.store.matters.focus(scope), request.conversation);
+  await h.restart(true);
+  assert.equal(h.interactions.receive(unrelated).status, 'duplicate');
+  await drain(h);
+  assert.equal(classified.length, 2);
+  assert.equal(h.admission.store.requests().length, 3);
+  assert.equal(h.sent.filter(row => row.options?.replyTo === unrelated.id && row.text.startsWith('已新建')).length, 1);
+});
+
+test('an inconclusive semantic decision is held until an authenticated Feishu selection', async t => {
+  let calls = 0;
+  const { h, current } = setupMatterIntent(t, async () => { calls++; return 'ask'; });
+  const message = h.actor('顺便看看首页');
+  assert.equal(h.interactions.receive(message).status, 'matter-routing');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(message), undefined);
+  const sent = h.sent.find(row => row.options?.replyTo === message.id);
+  const card = sent?.options?.matterCard;
+  assert.ok(sent && card);
+  assert.deepEqual(card.choices.map(choice => choice.id), [current, NEW_MATTER_CHOICE]);
+  const click = { id: card.id, event: randomUUID(), chat: card.chat, tenant: card.tenant, user: card.user,
+    message: 'delivered-' + sent.id, choice: NEW_MATTER_CHOICE };
+  assert.equal(h.interactions.matterAction({ ...click, user: 'ou_admin' }), 'rejected');
+  assert.equal(h.interactions.matterAction(click), 'accepted');
+  const request = h.admission.store.requestForMessage(message)!;
+  assert.notEqual(request.conversation, current);
+  assert.equal(request.input, message.text);
+  await h.restart(true);
+  assert.equal(h.interactions.matterAction({ ...click, event: randomUUID() }), 'rejected');
+  assert.equal(h.interactions.receive(message).status, 'duplicate');
+  assert.equal(h.admission.store.requests().length, 2);
+  assert.equal(calls, 1);
+});
+
+test('unresolved semantic routing recovers a held choice without inference or native admission replay', async t => {
+  let signal: AbortSignal | undefined;
+  let calls = 0;
+  const { h } = setupMatterIntent(t, (_input, job) => {
+    calls++;
+    signal = job;
+    return new Promise(resolve => job.addEventListener('abort', () => resolve('new'), { once: true }));
+  });
+  const message = h.actor('画一下小程序首页原型');
+  assert.equal(h.interactions.receive(message).status, 'matter-routing');
+  await until(() => calls === 1);
+  const held = h.admission.store.matters.held(message, h.admission.project)!;
+  h.interactions.stopMatterRouting();
+  await drain(h);
+  assert.ok(signal?.aborted);
+  assert.equal(h.admission.store.requestForMessage(message), undefined);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === message.id));
+  await h.restart(true);
+  assert.ok(signal?.aborted);
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(message), undefined);
+  assert.equal(h.interactions.receive(message).status, 'matter-choice');
+  await drain(h);
+  const cards = h.sent.filter(row => row.options?.replyTo === message.id);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.options?.matterCard?.id, held.id);
+  assert.equal(calls, 1);
+});
+
+test('the last other matter offers a choice and its excerpt preserves the work below a generic heading', async t => {
+  const classified: MatterIntentInput[] = [];
+  const h = setup(t, undefined, undefined, [], {}, false, async input => { classified.push(input); return 'ask'; });
+  const prior = h.actor('换个话题，请按下面要求处理\n测一遍首页首屏的资源加载时间');
+  const current = h.actor('换个话题，商家退款复查');
+  assert.equal(h.interactions.receive(prior).status, 'accepted');
+  assert.equal(h.interactions.receive(current).status, 'accepted');
+  const pending = h.actor('首屏刚才那个怎么样了？');
+  assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+  await drain(h);
+  const card = h.sent.find(row => row.options?.replyTo === pending.id)?.options?.matterCard;
+  assert.equal(classified[0]?.recent?.title, '请按下面要求处理');
+  assert.equal(classified[0]?.recent?.lastRequest, '请按下面要求处理 测一遍首页首屏的资源加载时间');
+  assert.deepEqual(card?.choices.map(choice => choice.id), [
+    h.admission.store.requestForMessage(current)!.conversation, h.admission.store.requestForMessage(prior)!.conversation, NEW_MATTER_CHOICE,
+  ]);
+  assert.equal(h.admission.store.requestForMessage(pending), undefined);
+});
+
+test('a stale semantic verdict offers the newly selected matter on the original message', async t => {
+  let decide: ((intent: MatterIntent) => void) | undefined;
+  const h = setup(t, undefined, undefined, [], {}, false, (_input, signal) => new Promise(resolve => {
+    decide = resolve;
+    signal.addEventListener('abort', () => resolve('ask'), { once: true });
+  }));
+  const create = h.actor('/matter-new 发版复查');
+  assert.equal(h.interactions.receive(create).status, 'matter-view');
+  const scope = { owner: ownerKey(create), project: h.admission.project };
+  const destination = h.admission.store.matters.focus(scope)!;
+  assert.equal(h.interactions.receive(h.actor('换个话题，商家退款复查')).status, 'accepted');
+  const pending = h.actor('请再检查一次上次的记录');
+  assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+  await until(() => Boolean(decide));
+  const held = h.admission.store.matters.held(pending, h.admission.project)!;
+  assert.ok(!held.choices.includes(destination));
+
+  const list = h.actor('/matters');
+  h.interactions.receive(list);
+  await drain(h);
+  const selector = h.sent.find(row => row.options?.replyTo === list.id)!;
+  const selectable = selector.options!.matterCard!;
+  assert.ok(selectable.choices.some(choice => choice.id === destination));
+  const switchFocus = { tenant: list.tenant, chat: list.chat, user: list.user, message: 'delivered-' + selector.id,
+    id: selectable.id, event: randomUUID(), choice: destination };
+  assert.equal(h.interactions.matterAction(switchFocus), 'accepted');
+  decide!('new');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(pending), undefined);
+  const fallback = h.sent.find(row => row.options?.replyTo === pending.id)!;
+  assert.equal(fallback.options!.matterCard!.id, held.id);
+  assert.ok(fallback.options!.matterCard!.choices.some(choice => choice.id === destination));
+
+  const consume = { ...switchFocus, message: 'delivered-' + fallback.id, id: held.id, event: randomUUID() };
+  assert.equal(h.interactions.matterAction(consume), 'accepted');
+  await h.restart(true);
+  assert.equal(h.interactions.matterAction({ ...consume, event: randomUUID() }), 'rejected');
+  assert.equal(h.admission.store.requestForMessage(pending)?.conversation, destination);
+  assert.equal(h.admission.store.requests().length, 2);
+});
+
+test('semantic routing defers when selection, ordinary history or admission changes during inference', async t => {
+  for (const change of ['selection', 'history', 'quoted supplement', 'long queued supplement', 'NUL queued supplement', 'maintenance'] as const) {
+    await t.test(change, async child => {
+      let decide: ((intent: MatterIntent) => void) | undefined;
+      const firstTask = change === 'long queued supplement' ? '商家退款复查\n' + '甲'.repeat(180)
+        : change === 'NUL queued supplement' ? '商家退款复查\n前缀\u0000后缀' : undefined;
+      const { h, seed, current, scope } = setupMatterIntent(child, (_input, signal) => new Promise(resolve => {
+        decide = resolve;
+        signal.addEventListener('abort', () => resolve('ask'), { once: true });
+      }), firstTask);
+      const pending = h.actor('帮我分析首页加载过程');
+      assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+      await until(() => Boolean(decide));
+      if (change === 'selection') {
+        h.interactions.receive(h.actor('/matter-new 上线'));
+        assert.ok(h.admission.store.matters.select(scope, current));
+      } else if (change === 'history') {
+        assert.equal(h.interactions.receive(h.actor('商家退款复查：检查另一个订单')).status, 'accepted');
+      } else if (change.endsWith('supplement')) {
+        const supplement = h.actor('也核对小程序首页加载对退款链接的影响', { parentId: seed.id });
+        assert.equal(h.interactions.receive(supplement).status, 'task-reply');
+        assert.ok(h.admission.store.requestForMessage(seed)?.input.includes(supplement.text));
+        assert.equal(h.admission.store.requests().length, 1);
+      } else {
+        h.admission.store.maintenance.quiesce();
+        h.admission.store.maintenance.resume();
+      }
+      decide!('new');
+      await drain(h);
+      assert.equal(h.admission.store.requestForMessage(pending), undefined);
+      assert.equal(h.admission.store.matters.focus(scope), current);
+      assert.ok(h.sent.some(row => row.options?.replyTo === pending.id && row.options.matterCard));
+    });
+  }
+});
+
+test('a failed classifier offers a choice while explicit routing, original quotes and controls skip it', async t => {
+  let calls = 0;
+  const { h, seed, current } = setupMatterIntent(t, async () => { calls++; throw Error('Classifier unavailable'); });
+  assert.equal(h.interactions.receive(h.actor('/status')).status === 'matter-routing', false);
+  assert.equal(h.interactions.receive(h.actor('补充一下，关注退款时间', { parentId: seed.id })).status, 'task-reply');
+  const explicit = h.actor('商家退款复查：核对订单');
+  assert.equal(h.interactions.receive(explicit).status, 'accepted');
+  assert.equal(h.admission.store.requestForMessage(explicit)?.conversation, current);
+  assert.equal(calls, 0);
+
+  const pending = h.actor('检查下小程序首页劣化');
+  assert.equal(h.interactions.receive(pending).status, 'matter-routing');
+  await drain(h);
+  assert.equal(h.admission.store.requestForMessage(pending), undefined);
+  assert.ok(h.sent.some(row => row.options?.replyTo === pending.id && row.options.matterCard));
+  assert.equal(calls, 1);
 });
 
 test('the first vague follow-up after a switch waits for the prior or current matter', async t => {
@@ -4416,4 +4639,183 @@ test('a late owner denied at publication preserves the unknown execution and its
     assert.equal(h.codex.calls.length, 0);
     assert.throws(() => h.native.evidence(grant.permit.execution));
   } finally { other.close(); }
+});
+
+test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
+  const threadId = randomUUID(), submission = randomUUID();
+  let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
+  let delayAck: Promise<void> | undefined, closedClients = 0;
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
+    registry: personalSessions({
+      login: { threadId, directory },
+      stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
+    }),
+    assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
+    connect: () => ({
+      async start() {}, async close() { closedClients++; },
+      async request<T>(method: string, input: unknown): Promise<T> {
+        const params = input as Record<string, unknown>;
+        calls.push({ method, params });
+        assert.equal(params.threadId, threadId);
+        if (method === 'thread/read') {
+          assert.equal(params.includeTurns, false);
+          if (loseLeaseDuringRead) ownsGateway = false;
+          return { thread: { id: threadId, cwd: mismatched ? tmpdir() : directory,
+            updatedAt: 1797504301, status: { type: 'notLoaded' }, preview: 'private transcript' } } as T;
+        }
+        if (method === 'thread/turns/list') {
+          assert.equal(params.itemsView, 'notLoaded');
+          return { data: [{ status: 'completed' }] } as T;
+        }
+        assert.equal(method, 'thread/queue/add');
+        await delayAck;
+        if (loseAck) throw Error('Native acknowledged after transport loss');
+        return { queuedSubmission: { id: submission, clientUserMessageId: params.clientUserMessageId } } as T;
+      },
+    }),
+  }));
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  const flushUntil = async (message: string, text: RegExp) => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await h.interactions.flush();
+      if (h.sent.some(row => row.options?.replyTo === message && text.test(row.text))) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Expected reply not delivered');
+  };
+
+  for (const wrong of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }, { unsupported: 'post' }]) {
+    assert.equal(h.interactions.receive(h.actor('/codex-session login', wrong)).status, 'rejected');
+  }
+  h.config.allowedTenant = 'another-configured-tenant';
+  assert.equal(h.interactions.receive(h.actor('/codex-queue login outside allowed tenant')).status, 'rejected');
+  h.config.allowedTenant = 'tenant';
+  assert.equal(calls.length, 0);
+
+  h.admission.store.maintenance.quiesce();
+  const paused = h.actor('/codex-queue login wait for maintenance');
+  h.interactions.receive(paused);
+  await flushUntil(paused.id, /维护，未提交/u);
+  assert.equal(calls.length, 0);
+  h.admission.store.maintenance.resume();
+
+  const query = h.actor('/codex-session login');
+  h.interactions.receive(query);
+  await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束/u);
+  assert.ok(h.sent.every(row => !row.text.includes('private transcript') && !row.text.includes(threadId)));
+
+  const stale = h.actor('/codex-session stale');
+  h.interactions.receive(stale);
+  await flushUntil(stale.id, /无法核对/u);
+
+  const unknownAlias = h.actor('/codex-session unknown');
+  h.interactions.receive(unknownAlias);
+  await flushUntil(unknownAlias.id, /发送 \/codex-sessions/u);
+  assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
+
+  mismatched = true;
+  const wrongDirectory = h.actor('/codex-queue login this must not be sent');
+  h.interactions.receive(wrongDirectory);
+  await flushUntil(wrongDirectory.id, /没有提交指令/u);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  mismatched = false;
+  loseLeaseDuringRead = true;
+  const fenced = h.actor('/codex-queue login should not outlive the lease');
+  h.interactions.receive(fenced);
+  await until(() => !ownsGateway);
+  await drain(h);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === fenced.id));
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
+  ownsGateway = true;
+  loseLeaseDuringRead = false;
+
+  const first = h.actor('/codex-queue login 跑回归\n  保留缩进');
+  h.interactions.receive(first);
+  h.interactions.receive(first);
+  await flushUntil(first.id, /Codex 已确认入队/u);
+  assert.deepEqual(calls.find(call => call.method === 'thread/queue/add')?.params.input,
+    [{ type: 'text', text: '跑回归\n  保留缩进', text_elements: [] }]);
+  assert.ok(h.sent.some(row => row.text.includes(submission)));
+
+  loseAck = true;
+  const second = h.actor('/codex-queue login run a different check');
+  h.interactions.receive(second);
+  await flushUntil(second.id, /入队结果尚未确认/u);
+  // Persist exactly the state left if the gateway crashes before recording the native acknowledgement.
+  const interrupted = h.actor('/codex-queue login interrupted before writing the final notice');
+  assert.ok(h.interactions.transport.state.reservePersonalQueue(interrupted, 'login'));
+  ownsGateway = false;
+  await drain(h);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 1);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === interrupted.id && row.text.includes('入队结果尚未确认')));
+  ownsGateway = true;
+  await h.restart();
+  await flushUntil(interrupted.id, /入队结果尚未确认/u);
+  h.interactions.receive(first);
+  h.interactions.receive(second);
+  h.interactions.receive(interrupted);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 2);
+
+  loseAck = false;
+  let releaseNative!: () => void;
+  delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+  const recovered = h.actor('/codex-queue login run another check');
+  const state = h.interactions.transport.state;
+  const finish = state.finishPersonalQueue.bind(state);
+  let failedWrites = 0;
+  state.finishPersonalQueue = (...args) => {
+    if (++failedWrites <= 2) throw Error('temporary database write failure');
+    finish(...args);
+  };
+  h.interactions.receive(recovered);
+  await flushUntil(recovered.id, /等待 Codex 确认/u);
+  assert.equal(failedWrites, 0);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === recovered.id && row.text.includes('入队结果尚未确认')));
+  releaseNative();
+  await flushUntil(recovered.id, /入队结果尚未确认/u);
+  h.interactions.receive(recovered);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 3);
+  state.finishPersonalQueue = finish;
+
+  let expectedDispatches = 3;
+  for (const nativeRejection of [false, true]) {
+    loseAck = nativeRejection;
+    delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+    const late = h.actor('/codex-queue login verify late native acknowledgement');
+    h.interactions.receive(late);
+    expectedDispatches++;
+    await until(() => calls.filter(call => call.method === 'thread/queue/add').length === expectedDispatches);
+    await flushUntil(late.id, /等待 Codex 确认/u);
+
+    const beforeClose = closedClients;
+    ownsGateway = false;
+    releaseNative();
+    await until(() => closedClients === beforeClose + 1);
+    await drain(h);
+    const pending = h.interactions.transport.state.personalQueuePending(late.tenant, late.user, late.chat);
+    assert.deepEqual(pending.map(row => row.id), [late.id], 'A late native result must leave the receipt for the new owner');
+    assert.equal(h.sent.filter(row => row.options?.replyTo === late.id).length, 1);
+
+    ownsGateway = true;
+    await h.restart();
+    await flushUntil(late.id, /入队结果尚未确认/u);
+    h.interactions.receive(late);
+    await drain(h);
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
+  }
+  assert.equal(h.admission.store.requests().length, 0);
+});
+
+test('personal session registration requires exact unique threads and a local directory', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'personal-session-registry-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const session = { threadId: randomUUID(), directory: root };
+  assert.equal(personalSessions({ login: session }).get('login')?.directory, root);
+  assert.throws(() => personalSessions({ a: session, b: session }));
+  assert.throws(() => personalSessions({ a: { ...session, directory: '~/somewhere' } }));
+  assert.throws(() => personalSessions({ a: { ...session, threadId: 'a title' } }));
 });
