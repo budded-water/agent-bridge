@@ -10,6 +10,12 @@ The follow candidate used the same application identity in a live foreground wat
 
 A later ten-minute acceptance run ended at 22:02:11 Asia/Shanghai. It recorded 41 observations across the same three bot memberships with no reported group errors. An authorized test message sent from a signed-in human client in one selected group was reported once, even as later polls reread it. A separate message lookup confirmed the reported group and original message identity. The active Codex session prepared a draft reply for review. The final observation ended at 22:02:08, and the watch stopped at the requested cutoff. The draft did not enter the write path.
 
+## 2026-12-17 WeChat desktop empty-window replay
+
+The operator selected one group. Two Computer Use reads of the WeChat 4.2.1 desktop window at 19:27 Asia/Shanghai agreed on the group label and visible activity. The matching sidebar preview and visible system rows placed that activity before the 18:27–19:27 window. The live interaction did not independently establish the conversation bottom. The local `watch:wechat` replay reported zero observed in-window message rows, partial coverage with `latest-position-unverified`, and uncertain repeat comparison. The input retained only the selected label and timing facts needed for the private replay.
+
+This verifies the zero-visible-result and coverage gap on the selected desktop client. In-window ordinary messages and duplicate text are exercised by fixtures. A live positive read, a scheduled capture and sending remain outside this acceptance. See the [change tasks](../openspec/changes/add-wechat-watch-snapshots/tasks.md).
+
 ## 2026-12-17 M6 Auto Loop package upgrade
 
 The managed Hub and Worker moved from v1.12.3 to [v1.13.1](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.13.1) at signed commit `f40385a4cddb3b30f77237658ab4c4b0035c43bf`. The existing Feishu gateway continued running. The cutover quiesced and drained admission, captured the closed scheduler state and service definition, and verified the prior Hub fact prefix. The Hub reported the exact new commit, the Worker recorded a fresh heartbeat, and admission reopened.

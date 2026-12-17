@@ -82,6 +82,8 @@ The bridge owns the transport and user interaction. Codex owns task reasoning, i
 
 This is an independent project that can route work to multiple local repositories. Do not embed it inside a target application repository.
 
+The standalone [WeChat desktop replay](wechat-watch.md) validates a selected conversation and the observed time window from Computer Use snapshots. It produces references for Codex task extraction and drafting. It runs outside the gateway and task admission paths.
+
 ## Components
 
 The standalone [channel review](channel-review.md) entry reads a fixed Feishu history window or validates a browser transcript supplied by the active Codex session. Reports carry per-conversation coverage and message references for operator triage. Feishu follow mode freezes the target group inventory, streams snapshots with per-group deduplication, and stops at the operator-supplied cutoff. The review entry runs outside the gateway and Auto Loop. The managed P1 gateway can accept a local Feishu draft, persist a reviewable owner-private preview in transport State and require the enrolled owner to quote that delivered preview to authorize one thread reply. The transport ledger retains provider outcomes, and ambiguous writes are never replayed.
