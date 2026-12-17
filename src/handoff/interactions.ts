@@ -1,3 +1,4 @@
+import { OwnerChannelReplies, channelReplyCommand, type ChannelReplyPort } from './channel-replies.js';
 import { OwnerMatters } from './matters.js';
 import type { MatterIntentClassifier } from './matter-intent.js';
 import type { MatterClick } from '../matter-card.js';
@@ -43,6 +44,7 @@ export class PilotInteractions {
   private matters: OwnerMatters;
   private permissions: OwnerPermissions;
   private browserAccess: OwnerBrowserAccess;
+  readonly channelReplies?: OwnerChannelReplies;
   private work?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private closing?: Promise<void>;
@@ -56,7 +58,8 @@ export class PilotInteractions {
   constructor(readonly admission: PilotAdmission, private config: Config, private source: Pick<SourceOutbox, 'flush' | 'diagnose'>,
     private native: NativeExecutions, sender: Sender, reactions: ReactionPort, secrets: string[] = [], private contextPort?: ContextPort,
     private profiles: VerificationProfiles = {}, private workflows: VisualWorkflows = {}, private assertVisualOwner = () => {},
-    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions) {
+    deferredFollowups = false, classifyMatter?: MatterIntentClassifier, personalCodex?: PersonalCodexOptions,
+    channelReplyPort?: ChannelReplyPort) {
     this.transport = new HandoffTransport(admission, config, native, sender, reactions, secrets);
     this.recovery = new FeishuRecovery(admission, config, native, source, this.transport.state);
     this.queue = new OwnerQueue(admission, config, this.transport.state);
@@ -67,12 +70,17 @@ export class PilotInteractions {
     this.personalCodex = new OwnerCodexSessions(admission, config, this.transport.state, personalCodex);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
     this.browserAccess = new OwnerBrowserAccess(admission, config, native, this.transport.state);
+    if (channelReplyPort) {
+      this.channelReplies = new OwnerChannelReplies(admission, config, this.transport.state, channelReplyPort, assertVisualOwner);
+    }
   }
 
   receive(message: IncomingMessage) {
     if (this.closing) return { status: 'rejected' as const };
     const operator = message.tenant === this.admission.scope.tenant && message.user === this.admission.scope.operator && message.chat === this.admission.scope.chat;
     const ordinaryOwner = operator && message.chatType === 'p2p';
+    if (ordinaryOwner && this.channelReplies) this.admission.confirmOwnerPrivateChat(message);
+    if (channelReplyCommand.test(message.text.trim())) return this.channelReplies?.receive(message) ?? { status: 'ignored' as const };
     if (message.attachment?.messageId === message.id) {
       if (!ordinaryOwner || !this.admission.store.registerAttachment(message)) return { status: 'ignored' as const };
       this.transport.projectAttachmentReceipt(message);
@@ -525,6 +533,7 @@ export class PilotInteractions {
   async recover(): Promise<void> {
     this.personalCodex.sync();
     this.transport.state.visualReviews.recoverLaunches();
+    this.channelReplies?.recover();
     await this.native.recover();
     this.matters.sync();
     this.admission.store.finishTaskReplies();
@@ -548,6 +557,7 @@ export class PilotInteractions {
     this.personalCodex.stop();
     return this.closing ??= (async () => {
       clearInterval(this.timer);
+      await this.channelReplies?.close();
       await this.matters.close();
       await this.startup?.catch(() => {});
       await this.work;

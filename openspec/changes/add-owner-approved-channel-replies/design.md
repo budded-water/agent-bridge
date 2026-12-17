@@ -1,0 +1,5 @@
+## Design
+
+The managed local client submits draft JSON. The gateway validates the bot's group membership and original message and stages one immutable preview in its existing transport database and outbox. Only a verified owner-private reply quoting the delivered preview can authorize delivery. This uses an independent control from native command approval. No model or Auto Loop invocation is required.
+
+The gateway revalidates the source revision and scope, commits a one-time send intent and uses the source's thread endpoint and a stable Feishu UUID. It never falls back to a standalone group message. An accepted provider ID can be checked by read-only status. A crash or timeout without an ID leaves an unknown outcome, blocks a repeat of the same payload and requires inspection. The existing transport database is retained during backup and stays archived during reverse conversion. The gateway drains in-process handlers on closure. Preview and receipt records stay with the archived transport state. An unresolved effect should be inspected before an operator reissues an equivalent reply in a different installation.

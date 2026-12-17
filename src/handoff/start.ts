@@ -32,6 +32,8 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   const codexSessions = personalSessions(value.personalCodexSessions);
   const workflows = visualWorkflows(value.visualReviewWorkflows);
   const deferredFollowups = value.deferredFollowups === true;
+  if (value.ownerChannelReplies !== undefined && typeof value.ownerChannelReplies !== 'boolean') throw Error('Invalid owner channel replies setting');
+  const ownerChannelReplies = value.ownerChannelReplies === true;
   if (value.ownerMatterIntent !== undefined && typeof value.ownerMatterIntent !== 'boolean') throw Error('Invalid owner matter intent setting');
   const classifyMatter = value.ownerMatterIntent === true ? matterIntentClassifier(config.codexExecutable) : undefined;
   const refund = value.slsRefundObserver === undefined ? undefined : parseObserverConfig(value.slsRefundObserver, 'live');
@@ -73,6 +75,13 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
           lease.assertHeld();
           return interactions.followupTick();
         }
+        if (request.command === 'channel-reply-draft') {
+          if (stopping || !interactions.channelReplies || request.task !== undefined || typeof request.reference !== 'string') {
+            throw Error('Channel reply drafts are unavailable');
+          }
+          lease.assertHeld();
+          return interactions.channelReplies.propose(JSON.parse(request.reference));
+        }
         if (request.command === 'visual-receipt') {
           const deadline = performance.now() + visualReceiptValidationMs;
           if (stopping) throw Error('Pilot is closing');
@@ -99,12 +108,12 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       const source = new SourceOutbox(admission, new AutoloopSource(hubUrl, sourceKey));
       interactions = new PilotInteractions(admission, config, source, native, feishu, feishu,
         [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, {
-           registry: codexSessions,
-           assertOwnership: () => {
-             if (stopping) throw new Error('Gateway is stopping');
-             lease.assertHeld();
-           },
-         });
+          registry: codexSessions,
+          assertOwnership: () => {
+            if (stopping) throw new Error('Gateway is stopping');
+            lease.assertHeld();
+          },
+        }, ownerChannelReplies ? feishu : undefined);
       admission.store.bindChannel('feishu', await feishu.botIdentity());
       await interactions.start();
     })();

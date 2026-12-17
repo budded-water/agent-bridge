@@ -26,6 +26,8 @@ The first integration must work through documented extension boundaries. If it n
 
 The first proactive slice uses one owner-deferred follow-up at a time per matter, with a fixed Auto Loop cron wakeup and the existing native assignment path. Monitoring-driven task creation remains a separately scoped policy and admission problem. [Deferred follow-ups](deferred-followups.md)
 
+The first [channel review](channel-review.md) slice reads a fixed Feishu history window or a visible browser observation into the current Codex session. Foreground Feishu follow mode adds repeated reads up to the operator-supplied deadline. The operator can triage the report in that session and queue a Feishu draft for explicit confirmation in the enrolled P1 owner chat. Scheduling and execution remain separate operational capabilities.
+
 ## Target responsibility boundaries
 
 ~~~mermaid

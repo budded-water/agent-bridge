@@ -1,3 +1,5 @@
+import { replyDigest, type ChannelReplyDraft } from './channel-reply-store.js';
+import { selectFeishuGroups } from './feishu-channel-review.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { matterCard, normalizeMatterClick, refundRecheckMinutes, type MatterClick } from './matter-card.js';
 import { mkdtemp, open, rm, unlink } from 'node:fs/promises';
@@ -9,7 +11,7 @@ import { attachImages, contextText, mentionText, postRows } from './chat-images.
 import { MAX_CONTEXT_IMAGES, MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
 import { naturalControl } from './ux.js';
 import { RECEIVED_EMOJI, type ReactionPort } from './feedback.js';
-import { markdownPost, notificationPost, RefundCardRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
+import { ChannelReplyNotSent, markdownPost, notificationPost, RefundCardRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
 import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions, type FileAttachment } from './types.js';
 import { approvalCard, normalizeApprovalClick, type ApprovalPresentation, type ApprovalView, type ApprovalClick, type CardResult } from './approval.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
@@ -139,7 +141,7 @@ const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} 
 
 export class Feishu implements ContextPort, ReactionPort {
   private client: lark.Client;
-  private readonly deliveryWindow = new AsyncLocalStorage<{ deadline?: number; recordRefundDispatch?: () => void }>();
+  private readonly deliveryWindow = new AsyncLocalStorage<{ deadline?: number; recordRefundDispatch?: () => void; assertCurrent?: () => void }>();
   private socket: lark.WSClient;
   private enableGroups: boolean;
   private imageLimit: number;
@@ -159,11 +161,12 @@ export class Feishu implements ContextPort, ReactionPort {
     const httpInstance: SdkHttpInstance = Object.create(sdkHttp);
     httpInstance.request = request => {
       const tracking = this.deliveryWindow.getStore();
-      if (!tracking || (tracking.deadline === undefined && !tracking.recordRefundDispatch)) return sdkHttp.request(request);
+      if (!tracking || (tracking.deadline === undefined && !tracking.recordRefundDispatch && !tracking.assertCurrent)) return sdkHttp.request(request);
       // The SDK awaits tenant authentication before dispatch. Redirects would
       // allow the HTTP client to issue a second POST after this check.
       assertDeliveryWindow(tracking.deadline);
       if (request.method === 'POST' && /\/open-apis\/im\/v1\/messages(?:\/[^/]+\/reply)?$/.test(request.url ?? '')) {
+        tracking.assertCurrent?.();
         tracking.recordRefundDispatch?.();
       }
       const bounded = { ...request, maxRedirects: 0 };
@@ -397,6 +400,67 @@ export class Feishu implements ContextPort, ReactionPort {
     const response = await this.client.im.v1.messageReaction.delete({ path: { message_id: message, reaction_id: reaction } })
       .catch(error => { if (reactionGone(error)) return { code: 231011 }; throw new Error('Reaction removal unavailable'); });
     if (response.code !== 0 && ![230110, 231003, 231011].includes(response.code ?? -1)) throw new Error('Reaction removal not confirmed');
+  }
+
+  async inspectChannelSource(group: string, source: string, tenant: string, deadline: number) {
+    if (this.closed) throw new Error('Feishu connection stopped');
+    assertDeliveryWindow(deadline);
+    return this.deliveryWindow.run({ deadline }, async () => {
+      const im = this.client.im.v1;
+      const { groups, issue } = await selectFeishuGroups(im, group);
+      const membership = groups[0];
+      if (!membership) {
+        if (issue && issue !== 'feishu_target_not_bot_group') throw new Error('Group membership lookup unavailable');
+        return;
+      }
+      const { code, data } = await im.message.get({ path: { message_id: source } });
+      if (code === 230011 || code === 230110) return;
+      if (code !== 0) throw new Error('Original message lookup unavailable');
+      const item = data?.items?.find(row => row.message_id === source && row.chat_id === group && !row.deleted);
+      if (!item || item.msg_type !== 'text' || item.sender?.sender_type !== 'user' ||
+        item.sender.tenant_key !== tenant || typeof item.sender.id !== 'string' || !item.sender.id || !item.body?.content) return;
+      let body: unknown;
+      try { body = record(JSON.parse(item.body.content)).text; } catch { return; }
+      if (typeof body !== 'string' || !body.trim()) return;
+      return { name: membership.name ?? group,
+        revision: replyDigest(JSON.stringify([item.sender.id, item.create_time, item.update_time, body])) };
+    });
+  }
+
+  async sendChannelReply(draft: ChannelReplyDraft, id: string, expires: number, assertCurrent: () => void): Promise<string> {
+    const guard = () => {
+      if (this.closed) throw new Error('Feishu connection stopped');
+      assertCurrent();
+      assertDeliveryWindow(expires);
+    };
+    let dispatched = false;
+    const refused = (code: unknown) => code === 230011 || code === 230028 || code === 230110;
+    try {
+      guard();
+      const result = await this.deliveryWindow.run({ deadline: expires, assertCurrent: () => { guard(); dispatched = true; } }, () =>
+        this.client.im.v1.message.reply({ path: { message_id: draft.source },
+          data: { msg_type: 'text', content: JSON.stringify({ text: draft.text }), reply_in_thread: true, uuid: id } }));
+      const reply = result.data?.message_id;
+      if (refused(result.code)) throw new ChannelReplyNotSent('Feishu refused the thread reply');
+      if (result.code !== 0 || typeof reply !== 'string' || !/^om_[\w-]{1,120}$/.test(reply)) throw new Error('Reply acknowledgement unavailable');
+      return reply;
+    } catch (error) {
+      const code = record(record(record(error).response).data).code;
+      if (error instanceof ChannelReplyNotSent) throw error;
+      if (!dispatched || refused(code)) throw new ChannelReplyNotSent('Reply was not sent');
+      throw new Error('Reply acknowledgement unavailable');
+    }
+  }
+
+  async verifyChannelReply(draft: Pick<ChannelReplyDraft, 'group' | 'source'>, reply: string, digest: string): Promise<boolean> {
+    if (this.closed) return false;
+    const { code, data } = await this.client.im.v1.message.get({ path: { message_id: reply } });
+    const item = data?.items?.find(row => row.message_id === reply && row.chat_id === draft.group && !row.deleted &&
+      row.sender?.sender_type === 'app' && row.sender.id_type === 'app_id' && row.sender.id === this.appId &&
+      row.msg_type === 'text' && row.parent_id === draft.source && typeof row.thread_id === 'string' && row.thread_id.length > 0);
+    if (code !== 0 || !item?.body?.content) return false;
+    const text = record(JSON.parse(item.body.content)).text;
+    return typeof text === 'string' && replyDigest(text) === digest;
   }
 
   async actor(session: Session, message: string): Promise<{name?:string;link?:string}> {
