@@ -1,6 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
 import { timestamp } from './channel-review.js';
-import { reviewFeishuGroups, selectFeishuGroups, type FeishuReviewClient } from './feishu-channel-review.js';
+import { reviewFeishuGroups, selectFeishuGroups, type FeishuBackfill, type FeishuReviewClient } from './feishu-channel-review.js';
 
 const intervalMs = 15_000;
 const finalReadLeadMs = 3_000;
@@ -30,6 +30,7 @@ export async function* followFeishu(
   }
 
   const delivered = new Map(groups.map(group => [group.id, new Set<string>()]));
+  const backfill: FeishuBackfill = new Map();
   let lastObservationTo: string | undefined;
   for (let nextRead = from + 1; !signal.aborted && groups.length > 0;) {
     try {
@@ -44,7 +45,7 @@ export async function* followFeishu(
     if (signal.aborted || to >= until) break;
     // Replay the elapsed window so delayed rows and transient failures can be picked up.
     // A hot group must keep exposing new messages even if the elapsed window exceeds the page budget.
-    const conversations = await reviewFeishuGroups(api, groups, { from, to }, { signal, newestFirst: true });
+    const conversations = await reviewFeishuGroups(api, groups, { from, to }, { signal, newestFirst: true, backfill });
     if (signal.aborted || clock.now() >= until) break;
 
     for (const conversation of conversations) {

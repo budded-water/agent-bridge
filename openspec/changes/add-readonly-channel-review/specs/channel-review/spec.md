@@ -24,6 +24,7 @@ An operator SHALL be able to select a Feishu group or the application's initial 
 - **WHEN** the watch repeats a history read in its authorized window
 - **THEN** it emits each newly observed group and message identity once during that run
 - **AND** each observation includes the coverage and query bounds, allowing a later observation to recover from a temporary failure
+- **AND** if history is capped it reserves bounded reads for advancing the older pages without blocking the latest reads
 
 #### Scenario: Reach the watch cutoff
 - **WHEN** the operator-supplied cutoff is reached

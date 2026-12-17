@@ -30,11 +30,16 @@ export function feishuReviewClient(watch?: { until: number; signal: AbortSignal 
   return { chat: client.im.v1.chat, message: client.im.v1.message };
 }
 
-async function readPages<T extends object>(read: (token?: string) => Promise<Page<T>>, accept: (row: T) => void, signal?: AbortSignal) {
-  let token: string | undefined;
+type PageOptions = { signal?: AbortSignal; limit?: number; cursor?: string };
+type PageRead = { pages: number; issue?: string; next?: string };
+
+async function readPages<T extends object>(
+  read: (token?: string) => Promise<Page<T>>, accept: (row: T) => void, { signal, limit = 10, cursor }: PageOptions = {},
+): Promise<PageRead> {
+  let token = cursor;
   let malformedRow = false;
-  const visited = new Set<string>();
-  for (let pages = 0; pages < 10; pages++) {
+  const visited = new Set<string>(token ? [token] : []);
+  for (let pages = 0; pages < limit; pages++) {
     if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
     let response: Page<T>;
     try { response = await read(token); } catch {
@@ -57,53 +62,71 @@ async function readPages<T extends object>(read: (token?: string) => Promise<Pag
       return { pages: pages + 1, issue: malformedRow ? 'feishu_invalid_row' : undefined };
     }
     token = response.data.page_token;
-    if (!token || visited.has(token)) return { pages: pages + 1, issue: 'feishu_invalid_cursor' };
+    if (typeof token !== 'string' || !token || visited.has(token)) return { pages: pages + 1, issue: 'feishu_invalid_cursor' };
     visited.add(token);
   }
-  return { pages: 10, issue: 'feishu_page_limit' };
+  return { pages: limit, issue: 'feishu_page_limit', next: token };
 }
 
 async function listGroups(api: Inventory, signal?: AbortSignal) {
   const groups = new Map<string, Group>();
+  let malformedGroup = false;
   const { issue } = await readPages<GroupRow>(
     page_token => api.list({ params: { page_size: 50, page_token } }),
     row => {
-      if (row.chat_id && groupId.test(row.chat_id) && row.chat_mode !== 'p2p' && (!row.chat_status || row.chat_status === 'normal')) {
-        groups.set(row.chat_id, { id: row.chat_id, name: row.name });
+      if (typeof row.chat_id !== 'string' || !groupId.test(row.chat_id)) { malformedGroup = true; return; }
+      if (row.chat_mode !== 'p2p' && (!row.chat_status || row.chat_status === 'normal')) {
+        groups.set(row.chat_id, { id: row.chat_id, name: typeof row.name === 'string' ? row.name : undefined });
       }
-    }, signal,
+    }, { signal },
   );
-  return { groups: [...groups.values()], issue };
+  return { groups: [...groups.values()], issue: issue ?? (malformedGroup ? 'feishu_invalid_row' : undefined) };
 }
 
-type HistoryOptions = { signal?: AbortSignal; newestFirst?: boolean };
+export type FeishuBackfill = Map<string, { window: ReviewWindow; cursor?: string }>;
+type HistoryOptions = { signal?: AbortSignal; newestFirst?: boolean; backfill?: FeishuBackfill };
 
 async function readGroup(api: History, group: Group, window: ReviewWindow, options: HistoryOptions): Promise<ConversationReview> {
   const messages = new Map<string, ReviewMessage & { at: string }>();
   const issues = new Set<string>();
-  const { pages, issue } = await readPages<MessageRow>(
+  const read = (range: ReviewWindow, newestFirst: boolean, paging: PageOptions) => readPages<MessageRow>(
     page_token => api.list({ params: {
       container_id_type: 'chat', container_id: group.id, page_size: 50, page_token,
-      sort_type: options.newestFirst ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', with_sender_name: true,
-      start_time: String(Math.floor(window.from / 1000)),
-      end_time: String(Math.ceil(window.to / 1000)),
+      sort_type: newestFirst ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', with_sender_name: true,
+      start_time: String(Math.floor(range.from / 1000)),
+      end_time: String(Math.ceil(range.to / 1000)),
     } }),
     row => {
       if (row.chat_id !== group.id) { issues.add('feishu_conversation_mismatch'); return; }
       const at = typeof row.create_time === 'string' && /^\d+$/.test(row.create_time) ? Number(row.create_time) : NaN;
       if (!Number.isSafeInteger(at)) { issues.add('feishu_invalid_timestamp'); return; }
-      if (at < window.from || at >= window.to || row.deleted) return;
-      if (!row.message_id) { issues.add('feishu_missing_message_id'); return; }
+      if (at < range.from || at >= range.to || row.deleted) return;
+      if (typeof row.message_id !== 'string' || !row.message_id) { issues.add('feishu_missing_message_id'); return; }
       if (messages.has(row.message_id)) return;
       if (row.msg_type !== 'text') { issues.add('feishu_non_text_omitted'); return; }
       let text: unknown;
       try { text = JSON.parse(row.body?.content ?? '{}')?.text; } catch { /* Flag malformed text below. */ }
       if (typeof text !== 'string' || !text.trim()) { issues.add('feishu_unreadable_text'); return; }
       messages.set(row.message_id, { ref: row.message_id, at: new Date(at).toISOString(),
-        author: row.sender?.sender_name, text });
-    }, options.signal,
+        author: typeof row.sender?.sender_name === 'string' ? row.sender.sender_name : undefined, text });
+    }, paging,
   );
+  const { signal, newestFirst = false, backfill } = options;
+  const { pages, issue } = await read(window, newestFirst, { signal });
   if (issue) issues.add(issue);
+
+  if (backfill && issue === 'feishu_page_limit' && !signal?.aborted) {
+    // Keep the query window fixed while advancing the historical cursor across polls.
+    const prior = backfill.get(group.id) ?? { window };
+    const older = await read(prior.window, false, { signal, limit: 2, cursor: prior.cursor });
+    if (older.issue) issues.add(older.issue);
+    if (older.next) backfill.set(group.id, { window: prior.window, cursor: older.next });
+    else if (older.issue === 'feishu_request_failed' || older.issue?.startsWith('feishu_api_')) backfill.set(group.id, prior);
+    else backfill.delete(group.id);
+  } else if (issue === undefined || issue === 'feishu_invalid_row') {
+    backfill?.delete(group.id);
+  }
+
   return { conversation: group.id, name: group.name, coverage: pages === 0 ? 'unavailable' : issues.size ? 'partial' : 'complete',
     issues: [...issues], messages: [...messages.values()].sort((first, second) => first.at.localeCompare(second.at)) };
 }
@@ -114,7 +137,7 @@ export async function selectFeishuGroups(api: FeishuReviewClient, target: string
   if (target === 'all') return inventory;
 
   const group = inventory.groups.find(group => group.id === target);
-  return group ? { groups: [group], issue: undefined }
+  return group ? { groups: [group], issue: inventory.issue }
     : { groups: [], issue: inventory.issue ?? 'feishu_target_not_bot_group' };
 }
 
