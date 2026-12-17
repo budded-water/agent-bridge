@@ -306,3 +306,41 @@ test('backfill retries one transport failure but drops an API-rejected cursor', 
   assert.deepEqual(requests, ['stale', 'stale', undefined]);
   assert.deepEqual(recovered.messages.map(row => row.ref), ['recovered']);
 });
+
+test('slow supplemental reads across multiple groups cannot start ahead of a due fresh poll', async () => {
+  const now = Date.parse(from);
+  const until = now + 12_000;
+  let time = now;
+  const targets = ['oc_first', 'oc_second', 'oc_third', 'oc_fourth'];
+  const freshReadsAtEnd: string[] = [];
+  const backfillGroupsBeforeEnd: string[] = [];
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => page(targets.map(chat_id => ({ chat_id }))) },
+    message: { list: async request => {
+      assert.ok(request);
+      const id = request.params.container_id;
+      const final = time >= until - 3_000;
+      if (request.params.sort_type === 'ByCreateTimeAsc' && !final) {
+        backfillGroupsBeforeEnd.push(id);
+        time = until - 3_000;
+        return page([]);
+      }
+      if (request.params.sort_type === 'ByCreateTimeDesc' && final && !request.params.page_token) {
+        freshReadsAtEnd.push(id);
+        return page([message('late', time - 1, id)]);
+      }
+      const offset = Number(request.params.page_token ?? 0);
+      const rows = Array.from({ length: 50 }, (_, index) => message(`m${offset + index}`, now, id));
+      return page(rows, String(offset + 50));
+    } },
+  }, 'all', { from: now, until }, new AbortController().signal, {
+    now: () => time,
+    sleep: async delay => { time += delay; },
+  })) events.push(event);
+  assert.deepEqual(backfillGroupsBeforeEnd, ['oc_first']);
+  assert.deepEqual(freshReadsAtEnd, targets);
+  const last = events.at(-2);
+  assert.ok(last?.event === 'observation');
+  assert.deepEqual(last.conversations.map(conversation => conversation.messages[0]?.ref), targets.map(() => 'late'));
+});

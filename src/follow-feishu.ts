@@ -59,23 +59,28 @@ export async function* followFeishu(
     const bounds = { from: new Date(from).toISOString(), to: lastObservationTo };
     yield { event: 'observation', ...bounds, conversations: conversations.map(newRows) } as const;
 
-    // Emit the fresh read before spending any of the remaining budget on older pages.
-    for (const current of conversations) {
-      if (signal.aborted || clock.now() >= until) break;
-      if (!current.issues.includes('feishu_page_limit')) {
-        if (current.coverage === 'complete') backfill.delete(current.conversation);
-        continue;
-      }
-      const older = await backfillFeishuGroup(api, current, { from, to }, backfill, signal);
-      if (signal.aborted || clock.now() >= until) break;
-      const supplement = newRows(older);
-      if (supplement.messages.length || supplement.issues.some(issue => issue !== 'feishu_page_limit')) {
-        yield { event: 'observation', ...bounds, phase: 'backfill', conversations: [supplement] } as const;
+    // History can use idle time only. Cancel its HTTP requests before the next fresh poll.
+    const nextFresh = to >= finalRead ? until : Math.min(to + intervalMs, finalRead);
+    const historyBudget = nextFresh - clock.now();
+    if (historyBudget > 0 && !signal.aborted) {
+      const historySignal = AbortSignal.any([signal, AbortSignal.timeout(historyBudget)]);
+      for (const current of conversations) {
+        if (historySignal.aborted || clock.now() >= nextFresh) break;
+        if (!current.issues.includes('feishu_page_limit')) {
+          if (current.coverage === 'complete') backfill.delete(current.conversation);
+          continue;
+        }
+        const older = await backfillFeishuGroup(api, current, { from, to }, backfill, historySignal);
+        if (historySignal.aborted || clock.now() >= nextFresh) break;
+        const supplement = newRows(older);
+        if (supplement.messages.length || supplement.issues.some(issue => issue !== 'feishu_page_limit')) {
+          yield { event: 'observation', ...bounds, phase: 'backfill', conversations: [supplement] } as const;
+        }
       }
     }
 
     if (to >= finalRead) break;
-    nextRead = Math.min(to + intervalMs, finalRead);
+    nextRead = nextFresh;
   }
   if (groups.length > 0 && clock.now() < until && !signal.aborted) {
     try { await clock.sleep(until - clock.now(), signal); }

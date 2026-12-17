@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as lark from '@larksuiteoapi/node-sdk';
 import type { ConversationReview, ReviewMessage, ReviewWindow } from './channel-review.js';
 import { credentials } from './config.js';
@@ -13,16 +14,18 @@ type MessageRow = NonNullable<NonNullable<Awaited<ReturnType<History['list']>>['
 
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 const groupId = /^oc_[a-zA-Z0-9]+$/;
+const requestCancellation = new AsyncLocalStorage<AbortSignal>();
 
 export function feishuReviewClient(watch?: { until: number; signal: AbortSignal }): FeishuReviewClient {
   // The pinned SDK unwraps Axios responses. Bound both business reads and tenant authentication.
   const sdk = lark.defaultHttpInstance as unknown as lark.HttpInstance;
   const httpInstance: lark.HttpInstance = Object.create(sdk);
   function requestOptions() {
-    watch?.signal.throwIfAborted();
+    const signal = requestCancellation.getStore() ?? watch?.signal;
+    signal?.throwIfAborted();
     const timeout = watch ? Math.min(10_000, watch.until - Date.now()) : 10_000;
     if (timeout <= 0) throw new Error('Feishu review has ended');
-    return { signal: watch?.signal, timeout, maxRedirects: 0 };
+    return { signal, timeout, maxRedirects: 0 };
   }
   httpInstance.request = async request => sdk.request({ ...request, ...requestOptions() });
   httpInstance.post = async (url, data, request) => sdk.post(url, data, { ...request, ...requestOptions() });
@@ -42,7 +45,7 @@ async function readPages<T extends object>(
   for (let pages = 0; pages < limit; pages++) {
     if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
     let response: Page<T>;
-    try { response = await read(token); } catch {
+    try { response = await (signal ? requestCancellation.run(signal, () => read(token)) : read(token)); } catch {
       return { pages, issue: signal?.aborted ? 'feishu_review_stopped' : 'feishu_request_failed' };
     }
     if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
@@ -147,6 +150,7 @@ export async function backfillFeishuGroup(
   const group = { id: current.conversation, name: current.name };
   const previous = state.get(group.id) ?? { window };
   const { review, next } = await readGroup(api.message, group, previous.window, { signal, limit: 2, cursor: previous.cursor });
+  if (signal.aborted) return review;
   if (next) state.set(group.id, { window: previous.window, cursor: next });
   else if (review.issues.includes('feishu_request_failed') && !previous.retried) {
     state.set(group.id, { ...previous, retried: true });
