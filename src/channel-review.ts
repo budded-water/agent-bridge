@@ -13,7 +13,7 @@ export function object(input: unknown): Record<string, unknown> {
   return input as Record<string, unknown>;
 }
 
-function timestamp(value: unknown): number {
+export function timestamp(value: unknown): number {
   return typeof value === 'string' && /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN;
 }
 

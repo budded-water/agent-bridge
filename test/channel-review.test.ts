@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { reviewBrowser, reviewWindow } from '../src/channel-review.js';
 import { reviewFeishu } from '../src/feishu-channel-review.js';
+import { followFeishu, followWindow } from '../src/follow-feishu.js';
 
 const from = '2026-01-01T12:00:00.100+08:00';
 const to = '2026-01-01T13:00:00.100+08:00';
@@ -69,4 +70,67 @@ test('browser review binds the exact page and keeps visible-only coverage and un
   ]);
   assert.throws(() => reviewBrowser(target, { ...observation, url: target.replace('one', 'two') }, window), /selected page/);
   assert.throws(() => reviewBrowser(target, { ...observation, capturedAt: from }, window), /requested end time/);
+});
+
+test('follow mode validates future cutoff bounds and explicit time zone', () => {
+  const now = Date.parse(from);
+  assert.throws(() => followWindow('2026-01-01T12:05:00', now), /time zone/);
+  assert.throws(() => followWindow(from, now), /cutoff/);
+  assert.equal(followWindow(to, now).until, now + 3_600_000);
+});
+
+test('follow reuses the initial membership, reports failures and picks up delayed rows only once', async () => {
+  const now = Date.parse(from);
+  const until = now + 36_000;
+  let time = now;
+  let inventories = 0;
+  let reads = 0;
+  const controller = new AbortController();
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => { inventories++; return page([{ chat_id: 'oc_first' }]); } },
+    message: { list: async () => {
+      assert.ok(time < until);
+      reads++;
+      if (reads === 2) return { code: 230027 };
+      return page([message('original', now), ...(reads > 2 ? [message('delayed', now)] : [])]);
+    } },
+  }, 'all', { from: now, until }, controller.signal, {
+    now: () => time,
+    sleep: async delay => { time += delay ?? 0; },
+  })) events.push(event);
+  assert.equal(inventories, 1);
+  assert.equal(reads, 4);
+  const observations = events.filter(event => event.event === 'observation');
+  assert.deepEqual(observations.map(event => event.conversations[0]?.coverage),
+    ['complete', 'unavailable', 'complete', 'complete']);
+  assert.deepEqual(observations.map(event => event.conversations[0]?.messages.map(row => row.ref)),
+    [['original'], [], ['delayed'], []]);
+  assert.equal(time, until);
+  const finish = events.at(-1);
+  assert.deepEqual(finish, { event: 'finished', reason: 'window_ended',
+    until: new Date(until).toISOString(), lastObservationTo: new Date(until - 3_000).toISOString() });
+});
+
+test('follow discards expired in-flight reads and does not issue their next page', async () => {
+  const now = Date.parse(from);
+  const until = now + 12_000;
+  let time = now;
+  let reads = 0;
+  const controller = new AbortController();
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => { assert.fail('single chat must not enumerate'); } },
+    message: { list: async () => {
+      reads++;
+      time = until;
+      controller.abort();
+      return page([message('late', now)], 'next');
+    } },
+  }, 'oc_first', { from: now, until }, controller.signal, {
+    now: () => time,
+    sleep: async delay => { time += delay ?? 0; },
+  })) events.push(event);
+  assert.equal(reads, 1);
+  assert.deepEqual(events.map(event => event.event), ['started', 'finished']);
 });

@@ -1,0 +1,68 @@
+import { setTimeout } from 'node:timers/promises';
+import { timestamp } from './channel-review.js';
+import { reviewFeishuGroups, selectFeishuGroups, type FeishuReviewClient } from './feishu-channel-review.js';
+
+const intervalMs = 15_000;
+const finalReadLeadMs = 3_000;
+const systemClock = {
+  now: Date.now,
+  sleep: (delay: number, signal: AbortSignal) => setTimeout(delay, undefined, { signal }),
+};
+type FollowWindow = { from: number; until: number };
+
+export function followWindow(until: unknown, now = Date.now()): FollowWindow {
+  const end = timestamp(until);
+  if (!Number.isFinite(end) || end - now < 5_000 || end - now > 3_600_000) {
+    throw new Error('Supply a cutoff with time zone between 5 seconds and one hour from now');
+  }
+  return { from: now, until: end };
+}
+
+export async function* followFeishu(
+  api: FeishuReviewClient, target: string, window: FollowWindow, signal: AbortSignal, clock = systemClock,
+) {
+  const { from, until } = window;
+  const finalRead = until - finalReadLeadMs;
+  const { groups, issue } = await selectFeishuGroups(api, target, signal);
+  if (!signal.aborted && clock.now() < until) {
+    yield { event: 'started', source: 'feishu', from: new Date(from).toISOString(), until: new Date(until).toISOString(),
+      groups: groups.length, inventoryIssue: issue } as const;
+  }
+
+  const delivered = new Map(groups.map(group => [group.id, new Set<string>()]));
+  let lastObservationTo: string | undefined;
+  for (let nextRead = from + 1; !signal.aborted && groups.length > 0;) {
+    try {
+      const delay = nextRead - clock.now();
+      if (delay > 0) await clock.sleep(delay, signal);
+    } catch (error) {
+      if (signal.aborted) break;
+      throw error;
+    }
+
+    const to = clock.now();
+    if (signal.aborted || to >= until) break;
+    // Replay the elapsed window so delayed rows and transient failures can be picked up.
+    const conversations = await reviewFeishuGroups(api, groups, { from, to }, signal);
+    if (signal.aborted || clock.now() >= until) break;
+
+    for (const conversation of conversations) {
+      const seen = delivered.get(conversation.conversation)!;
+      conversation.messages = conversation.messages.filter(message => {
+        if (seen.has(message.ref)) return false;
+        seen.add(message.ref);
+        return true;
+      });
+    }
+    lastObservationTo = new Date(to).toISOString();
+    yield { event: 'observation', from: new Date(from).toISOString(), to: lastObservationTo, conversations } as const;
+    if (to >= finalRead) break;
+    nextRead = Math.min(to + intervalMs, finalRead);
+  }
+  if (groups.length > 0 && clock.now() < until && !signal.aborted) {
+    try { await clock.sleep(until - clock.now(), signal); }
+    catch (error) { if (!signal.aborted) throw error; }
+  }
+  const reason = groups.length > 0 || signal.aborted ? 'window_ended' : issue ? 'inventory_unavailable' : 'no_groups';
+  yield { event: 'finished', until: new Date(until).toISOString(), lastObservationTo, reason } as const;
+}

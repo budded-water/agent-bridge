@@ -5,7 +5,7 @@ import { credentials } from './config.js';
 type Im = lark.Client['im']['v1'];
 type History = Pick<Im['message'], 'list'>;
 type Inventory = Pick<Im['chat'], 'list'>;
-type FeishuReviewClient = { chat: Inventory; message: History };
+export type FeishuReviewClient = { chat: Inventory; message: History };
 type Group = { id: string; name?: string };
 type Page<T> = { code?: number; data?: { items?: T[]; has_more?: boolean; page_token?: string } };
 type GroupRow = NonNullable<NonNullable<Awaited<ReturnType<Inventory['list']>>['data']>['items']>[number];
@@ -14,16 +14,27 @@ type MessageRow = NonNullable<NonNullable<Awaited<ReturnType<History['list']>>['
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 const groupId = /^oc_[a-zA-Z0-9]+$/;
 
-export function feishuReviewClient(): FeishuReviewClient {
-  lark.defaultHttpInstance.defaults.timeout = 10_000;
-  const client = new lark.Client({ ...credentials(), domain: lark.Domain.Feishu, logger });
+export function feishuReviewClient(watch?: { until: number; signal: AbortSignal }): FeishuReviewClient {
+  // The pinned SDK unwraps Axios responses. Bound both business reads and tenant authentication.
+  const sdk = lark.defaultHttpInstance as unknown as lark.HttpInstance;
+  const httpInstance: lark.HttpInstance = Object.create(sdk);
+  function requestOptions() {
+    watch?.signal.throwIfAborted();
+    const timeout = watch ? Math.min(10_000, watch.until - Date.now()) : 10_000;
+    if (timeout <= 0) throw new Error('Feishu review has ended');
+    return { signal: watch?.signal, timeout, maxRedirects: 0 };
+  }
+  httpInstance.request = async request => sdk.request({ ...request, ...requestOptions() });
+  httpInstance.post = async (url, data, request) => sdk.post(url, data, { ...request, ...requestOptions() });
+  const client = new lark.Client({ ...credentials(), domain: lark.Domain.Feishu, logger, httpInstance });
   return { chat: client.im.v1.chat, message: client.im.v1.message };
 }
 
-async function readPages<T>(read: (token?: string) => Promise<Page<T>>, accept: (row: T) => void) {
+async function readPages<T>(read: (token?: string) => Promise<Page<T>>, accept: (row: T) => void, signal?: AbortSignal) {
   let token: string | undefined;
   const visited = new Set<string>();
   for (let pages = 0; pages < 10; pages++) {
+    if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
     let response: Page<T>;
     try { response = await read(token); } catch { return { pages, issue: 'feishu_request_failed' }; }
     if (response.code !== 0) {
@@ -42,7 +53,7 @@ async function readPages<T>(read: (token?: string) => Promise<Page<T>>, accept: 
   return { pages: 10, issue: 'feishu_page_limit' };
 }
 
-async function listGroups(api: Inventory) {
+async function listGroups(api: Inventory, signal?: AbortSignal) {
   const groups = new Map<string, Group>();
   const { issue } = await readPages<GroupRow>(
     page_token => api.list({ params: { page_size: 50, page_token } }),
@@ -50,12 +61,12 @@ async function listGroups(api: Inventory) {
       if (row.chat_id && groupId.test(row.chat_id) && row.chat_mode !== 'p2p' && (!row.chat_status || row.chat_status === 'normal')) {
         groups.set(row.chat_id, { id: row.chat_id, name: row.name });
       }
-    },
+    }, signal,
   );
   return { groups: [...groups.values()], issue };
 }
 
-async function readGroup(api: History, group: Group, window: ReviewWindow): Promise<ConversationReview> {
+async function readGroup(api: History, group: Group, window: ReviewWindow, signal?: AbortSignal): Promise<ConversationReview> {
   const messages = new Map<string, ReviewMessage>();
   const issues = new Set<string>();
   const { pages, issue } = await readPages<MessageRow>(
@@ -78,20 +89,32 @@ async function readGroup(api: History, group: Group, window: ReviewWindow): Prom
       if (typeof text !== 'string' || !text.trim()) { issues.add('feishu_unreadable_text'); return; }
       messages.set(row.message_id, { ref: row.message_id, at: new Date(at).toISOString(),
         author: row.sender?.sender_name, text });
-    },
+    }, signal,
   );
   if (issue) issues.add(issue);
   return { conversation: group.id, name: group.name, coverage: pages === 0 ? 'unavailable' : issues.size ? 'partial' : 'complete',
     issues: [...issues], messages: [...messages.values()] };
 }
 
-export async function reviewFeishu(api: FeishuReviewClient, target: string, window: ReviewWindow) {
+export async function selectFeishuGroups(api: FeishuReviewClient, target: string, signal?: AbortSignal) {
   if (target !== 'all' && !groupId.test(target)) throw new Error('Use a Feishu chat ID or all');
-  const { groups, issue } = target === 'all' ? await listGroups(api.chat) : { groups: [{ id: target }], issue: undefined };
+  return target === 'all' ? await listGroups(api.chat, signal) : { groups: [{ id: target }], issue: undefined };
+}
+
+export async function reviewFeishuGroups(
+  api: FeishuReviewClient, groups: readonly Group[], window: ReviewWindow, signal?: AbortSignal,
+) {
   const conversations: ConversationReview[] = [];
-  // Process bounded batches to avoid a burst when one bot belongs to many groups.
-  for (let offset = 0; offset < groups.length; offset += 4) {
-    conversations.push(...await Promise.all(groups.slice(offset, offset + 4).map(group => readGroup(api.message, group, window))));
+  // Keep concurrent history reads bounded even when a bot is in many groups.
+  for (let offset = 0; offset < groups.length && !signal?.aborted; offset += 4) {
+    conversations.push(...await Promise.all(groups.slice(offset, offset + 4)
+      .map(group => readGroup(api.message, group, window, signal))));
   }
+  return conversations;
+}
+
+export async function reviewFeishu(api: FeishuReviewClient, target: string, window: ReviewWindow) {
+  const { groups, issue } = await selectFeishuGroups(api, target);
+  const conversations = await reviewFeishuGroups(api, groups, window);
   return { inventoryIssue: issue, conversations };
 }

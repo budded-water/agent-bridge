@@ -13,6 +13,19 @@ The command SHALL report an operator-selected source for an elapsed window of up
 - **THEN** the command emits only the visible observation with partial coverage and marks unknown times or snapshot-local references
 - **AND** rejects observations from a different URL
 
+### Requirement: Foreground Feishu follow
+An operator SHALL be able to select a Feishu group or the application's initial bot memberships for a foreground watch with an explicit cutoff of up to one hour.
+
+#### Scenario: Observe new messages and recover from a partial read
+- **WHEN** the watch repeats a history read in its authorized window
+- **THEN** it emits each newly observed group and message identity once during that run
+- **AND** each observation includes the coverage and query bounds, allowing a later observation to recover from a temporary failure
+
+#### Scenario: Reach the watch cutoff
+- **WHEN** the operator-supplied cutoff is reached
+- **THEN** the watch stops reading and discards results completed after the cutoff
+- **AND** it reports the last emitted query upper bound so any unobserved tail remains visible
+
 ### Requirement: Read-only operation
 The command SHALL NOT send to a channel, persist transcripts, admit tasks, or schedule future runs.
 
