@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { CodexClient } from '../codex/client.js';
 import type { ThreadQueueAddParams } from '../codex/generated/v2/ThreadQueueAddParams.js';
 import type { ThreadQueueAddResponse } from '../codex/generated/v2/ThreadQueueAddResponse.js';
@@ -38,10 +38,8 @@ export function personalSessions(value: unknown): PersonalSessions {
     const { threadId, directory } = record(raw);
     if (!aliasPattern.test(alias) || typeof threadId !== 'string' || !uuid.test(threadId) || ids.has(threadId.toLowerCase()) ||
         typeof directory !== 'string' || !isAbsolute(directory)) throw new Error('Invalid personal Codex session entry');
-    const canonical = realpathSync(directory);
-    if (!statSync(canonical).isDirectory()) throw new Error('Personal Codex session directory must exist');
     ids.add(threadId.toLowerCase());
-    registry.set(alias, { threadId: threadId.toLowerCase(), directory: canonical });
+    registry.set(alias, { threadId: threadId.toLowerCase(), directory: resolve(directory) });
   }
   return registry;
 }
@@ -49,6 +47,7 @@ export function personalSessions(value: unknown): PersonalSessions {
 export class OwnerCodexSessions {
   private work: Promise<void> = Promise.resolve();
   private stopping = false;
+  private inFlight?: string;
 
   readonly registry: PersonalSessions;
 
@@ -73,11 +72,10 @@ export class OwnerCodexSessions {
   idle(): Promise<void> { return this.work; }
   stop(): void { this.stopping = true; }
 
-  recover(): void {
-    this.options?.assertOwnership?.();
+  sync(): void {
     const { tenant, operator: user, chat } = this.admission.scope;
     for (const { id, alias } of this.state.personalQueuePending(tenant, user, chat)) {
-      this.state.finishPersonalQueue({ tenant, user, chat, id }, unknownQueue(alias));
+      if (id !== this.inFlight) this.state.finishPersonalQueue({ tenant, user, chat, id }, unknownQueue(alias));
     }
   }
 
@@ -114,9 +112,12 @@ export class OwnerCodexSessions {
       this.once(message, '网关正在维护，未提交排队指令。');
       return;
     }
-    const client = this.options?.connect?.() ?? new CodexClient(this.config.codexExecutable, [], 5_000);
-    let dispatchReserved = false;
+    let client: Client | undefined;
     try {
+      if (realpathSync(binding.directory) !== binding.directory || !statSync(binding.directory).isDirectory()) {
+        throw new Error('Registered Codex directory is unavailable');
+      }
+      client = this.options?.connect?.() ?? new CodexClient(this.config.codexExecutable, [], 5_000);
       await client.start();
       const read = { threadId: binding.threadId, includeTurns: false } satisfies ThreadReadParams;
       const thread = record(record(await client.request('thread/read', read)).thread);
@@ -146,7 +147,7 @@ export class OwnerCodexSessions {
       this.options?.assertOwnership?.();
       if (this.stopping) throw new Error('Gateway is stopping');
       if (!this.state.reservePersonalQueue(message, alias!)) return;
-      dispatchReserved = true;
+      this.inFlight = message.id;
       const clientUserMessageId = createHash('sha256').update(JSON.stringify([message.tenant, message.id])).digest('hex');
       const params = { threadId: binding.threadId, clientUserMessageId,
         input: [{ type: 'text', text: text!, text_elements: [] }] } satisfies ThreadQueueAddParams;
@@ -156,10 +157,11 @@ export class OwnerCodexSessions {
       }
       this.state.finishPersonalQueue(message, `Codex 会话 · ${alias}\nCodex 已确认入队，等待原会话处理。\n队列编号 · ${result.queuedSubmission.id}`);
     } catch {
-      if (dispatchReserved) this.state.finishPersonalQueue(message, unknownQueue(alias!));
+      if (this.inFlight === message.id) this.state.finishPersonalQueue(message, unknownQueue(alias!));
       else this.once(message, '暂时无法核对已登记的 Codex 会话，本次没有提交指令。');
     } finally {
-      await client.close();
+      this.inFlight = undefined;
+      await client?.close();
     }
   }
 }

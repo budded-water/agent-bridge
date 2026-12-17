@@ -518,11 +518,12 @@ export class PilotInteractions {
     this.admission.store.finishTaskReplies();
     await this.transport.sync();
     for (const control of this.admission.store.controls()) this.transport.state.projectControlNotice(control);
+    this.personalCodex.sync();
     await this.transport.flush();
   }
 
   async recover(): Promise<void> {
-    this.personalCodex.recover();
+    this.personalCodex.sync();
     this.transport.state.visualReviews.recoverLaunches();
     await this.native.recover();
     this.matters.sync();

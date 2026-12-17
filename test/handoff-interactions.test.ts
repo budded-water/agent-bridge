@@ -4644,9 +4644,13 @@ test('a late owner denied at publication preserves the unknown execution and its
 test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
   const threadId = randomUUID(), submission = randomUUID();
   let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
+  let delayAck: Promise<void> | undefined;
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
-    registry: personalSessions({ login: { threadId, directory } }),
+    registry: personalSessions({
+      login: { threadId, directory },
+      stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
+    }),
     assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
     connect: () => ({
       async start() {}, async close() {},
@@ -4665,6 +4669,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
           return { data: [{ status: 'completed' }] } as T;
         }
         assert.equal(method, 'thread/queue/add');
+        await delayAck;
         if (loseAck) throw Error('Native acknowledged after transport loss');
         return { queuedSubmission: { id: submission, clientUserMessageId: params.clientUserMessageId } } as T;
       },
@@ -4700,6 +4705,10 @@ test('owner Codex commands validate binding, report stored progress and queue on
   h.interactions.receive(query);
   await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束/u);
   assert.ok(h.sent.every(row => !row.text.includes('private transcript') && !row.text.includes(threadId)));
+
+  const stale = h.actor('/codex-session stale');
+  h.interactions.receive(stale);
+  await flushUntil(stale.id, /无法核对/u);
 
   const unknownAlias = h.actor('/codex-session unknown');
   h.interactions.receive(unknownAlias);
@@ -4742,14 +4751,35 @@ test('owner Codex commands validate binding, report stored progress and queue on
   h.interactions.receive(interrupted);
   await drain(h);
   assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 2);
+
+  loseAck = false;
+  let releaseNative!: () => void;
+  delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+  const recovered = h.actor('/codex-queue login run another check');
+  const state = h.interactions.transport.state;
+  const finish = state.finishPersonalQueue.bind(state);
+  let failedWrites = 0;
+  state.finishPersonalQueue = (...args) => {
+    if (++failedWrites <= 2) throw Error('temporary database write failure');
+    finish(...args);
+  };
+  h.interactions.receive(recovered);
+  await flushUntil(recovered.id, /等待 Codex 确认/u);
+  assert.equal(failedWrites, 0);
+  assert.ok(!h.sent.some(row => row.options?.replyTo === recovered.id && row.text.includes('入队结果尚未确认')));
+  releaseNative();
+  await flushUntil(recovered.id, /入队结果尚未确认/u);
+  h.interactions.receive(recovered);
+  await drain(h);
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 3);
   assert.equal(h.admission.store.requests().length, 0);
 });
 
 test('personal session registration requires exact unique threads and a local directory', t => {
-  const root = mkdtempSync(join(tmpdir(), 'personal-session-registry-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'personal-session-registry-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const session = { threadId: randomUUID(), directory: root };
-  assert.equal(personalSessions({ login: session }).get('login')?.directory, realpathSync(root));
+  assert.equal(personalSessions({ login: session }).get('login')?.directory, root);
   assert.throws(() => personalSessions({ a: session, b: session }));
   assert.throws(() => personalSessions({ a: { ...session, directory: '~/somewhere' } }));
   assert.throws(() => personalSessions({ a: { ...session, threadId: 'a title' } }));

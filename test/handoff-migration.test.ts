@@ -781,7 +781,7 @@ test('rollback waits for interrupted personal Codex queue receipts to be reporte
   await assert.rejects(rollbackHandoff(h.plan), /drained/);
   const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
   const recovery = new State(directory);
-  new OwnerCodexSessions(admission, h.plan.config, recovery).recover();
+  new OwnerCodexSessions(admission, h.plan.config, recovery).sync();
   assert.equal(recovery.drainStatus().personalQueue, 0);
   const notice = recovery.pending().find(row => row.replyTo === message.id)!;
   assert.match(notice.body, /入队结果尚未确认/u);
