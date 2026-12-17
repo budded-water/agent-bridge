@@ -2,9 +2,9 @@
 
 ## 2026-12-11 M6 owner-private deferred follow-up activation
 
-The coordinated M6 cutover activated the merged Bridge gateway and Worker runner with Auto Loop v1.12.3. Admission was paused and drained before the old processes and control endpoint closed. The compatible pilot lease was acquired for a private closed backup. Revalidation matched all 1,381 payloads and checked integrity and foreign keys in 98 copied SQLite databases using the pinned Hub SQL function.
+The coordinated M6 cutover activated Bridge revision `4e653c63376622f8e22105ba50c400fd9dd05651` for both the gateway and the Worker runner with Auto Loop v1.12.3. That Bridge revision includes the queue reconciliation change in [PR #77](https://github.com/budded-water/agent-bridge/pull/77). Admission was paused and drained before the old processes and control endpoint closed. The compatible pilot lease was acquired for a private closed backup. Revalidation matched all 1,381 payloads and checked integrity and foreign keys in 98 copied SQLite databases using the pinned Hub SQL function.
 
-The gateway connected to Feishu under its enrolled identity, the Worker renewed its heartbeat, and pilot admission reopened drained. The owner-private wakeup ran from the configured five-minute Auto Loop rule and completed before any booking existed. Queue recovery and deferred follow-up passed 521 tests on the merged source. The genuine owner-private Feishu booking and original-thread reply remain pending.
+The gateway connected to Feishu under its enrolled identity, the Worker renewed its heartbeat, and pilot admission reopened drained. The owner-private wakeup ran from the configured five-minute Auto Loop rule and completed before any booking existed. The deployment receipt is `owner-deferred-followup-rollout.json` in the private M6 inventory. Its separate closed-backup verification is recorded in `owner-deferred-followup-backup-validation.json`. The genuine owner-private Feishu booking and original-thread reply remain pending.
 
 ## 2026-12-11 M6 Auto Loop package upgrade
 
