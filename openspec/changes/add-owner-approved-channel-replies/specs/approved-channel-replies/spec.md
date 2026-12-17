@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Private preview and exact owner authorization
-The gateway SHALL stage a bounded draft for a verified bot-member Feishu group and publish a complete private preview to its enrolled owner.
+An explicitly enabled managed P1 installation SHALL stage a bounded draft for a verified bot-member Feishu group and publish a complete private preview to its enrolled owner. Group mention intake remains separately configured.
 
 #### Scenario: Approve a delivered preview
 - **WHEN** the enrolled owner explicitly confirms the draft in the enrolled private chat as a quote of its confirmed preview

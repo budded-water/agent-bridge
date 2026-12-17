@@ -51,7 +51,7 @@ export class OwnerChannelReplies {
   private async stage(value: unknown) {
     const deadline = Date.now() + channelReplyDraftTimeoutMs - 1_000;
     const scope = this.admission.scope;
-    if (!this.config.enableGroups || !this.config.approvalUsers.includes(scope.operator) ||
+    if (!this.config.approvalUsers.includes(scope.operator) ||
       (this.config.approvalChat ?? scope.chat) !== scope.chat || (this.config.allowedTenant && this.config.allowedTenant !== scope.tenant) ||
       (this.config.accessMode === 'allowlist' && !this.config.allowedUsers.includes(scope.operator))) {
       throw Error('Owner cannot approve channel replies');
@@ -96,7 +96,7 @@ export class OwnerChannelReplies {
 
   receive(message: IncomingMessage) {
     const scope = this.admission.scope;
-    if (!this.config.enableGroups || this.closing || !isMaintenanceOwner(scope, this.config, message) ||
+    if (this.closing || !isMaintenanceOwner(scope, this.config, message) ||
       (this.config.allowedTenant && this.config.allowedTenant !== message.tenant)) return { status: 'ignored' as const };
     const parsed = command.exec(message.text.trim());
     const confirm = parsed?.[1]?.toLowerCase() === 'confirm';

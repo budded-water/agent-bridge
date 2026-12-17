@@ -66,7 +66,7 @@ export class PilotInteractions {
     this.tasks = new OwnerTasks(admission, config, native, this.transport.state, profiles);
     this.permissions = new OwnerPermissions(admission, config, native, this.transport.state);
     this.browserAccess = new OwnerBrowserAccess(admission, config, native, this.transport.state);
-    if (config.enableGroups && channelReplyPort) {
+    if (channelReplyPort) {
       this.channelReplies = new OwnerChannelReplies(admission, config, this.transport.state, channelReplyPort, assertVisualOwner);
     }
   }

@@ -25,7 +25,7 @@
 | `allowedUsers` | 非空、不重复的 `ou_...` 数组 | 必填 | 白名单模式控制提交者；tenant 模式仍要求此字段，但不靠它限制同事 |
 | `accessMode` | `allowlist` / `tenant` | allowlist | allowlist 仅名单内用户；tenant 允许固定租户的人类用户，仍受飞书可用范围限制 |
 | `allowedTenant` | tenant key / null | null；tenant 模式必填 | 设定后也限制白名单模式的租户，不能是通配符 |
-| `enableGroups` | boolean | false | true 才接受群里对此机器人的真实 @mention，并在具备本人私聊审批范围的 managed P1 网关开放[群回复草稿](channel-review.md#确认后回复飞书群) |
+| `enableGroups` | boolean | false | true 才接受群里对此机器人的真实 @mention |
 | `approvalUsers` | 非空、不重复的 `ou_...` 数组 | allowedUsers | Codex 命令 / 文件审批的决策者；allowlist 模式下必须是 allowedUsers 子集 |
 | `approvalChat` | `oc_...` / null | null | 指定审批聊天；null 在任务聊天审批；团队推荐部署者私聊 |
 | `groupContextMessages` | 整数 0–50 | 0 | 最近前文记录数；0 关闭自动前文，明确引用仍按引用预算读取 |
@@ -120,3 +120,5 @@ P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现
 ## Optional owner-native permissions
 
 The private handoff entry may opt into [nativePermissions](native-permissions.md#configuration-and-authority). Omission preserves prior behavior; both bridge installation JSON examples retain their existing defaults. Only enrolled owner-private execution is affected. The configured sandbox/reviewer override is explicit for those generations; model, effort and subscription credentials are unchanged. Persisted command prefixes remain native user-wide rules and can affect other clients using that CODEX_HOME; review that scope before choosing Remember.
+
+Managed P1 安装可在私有 `HANDOFF_CONFIG` 以 `"ownerChannelReplies": true` 启用[本人确认后回复飞书群](channel-review.md#确认后回复飞书群)，默认关闭。

@@ -85,7 +85,7 @@ nodeRepl.write({ url: expected, capturedAt, rows });
 
 ## 确认后回复飞书群
 
-适用于已登记本人私聊、启用群能力且本人是该私聊审批人的 managed P1 网关。已安装并运行该版本的网关时，当前 Codex session 可以把群回复草稿提交给本人私聊。群聊里的原消息和草稿都有明确的来源。这个入口提交的是预览，发送来自单独的本人确认。
+适用于已登记本人私聊且本人是该私聊审批人的 managed P1 网关。需要在私有 `HANDOFF_CONFIG` 中显式设置 `"ownerChannelReplies": true`，默认关闭。群内 `@` 入口仍由原有 `enableGroups` 配置控制。已安装并运行该版本的网关时，当前 Codex session 可以把群回复草稿提交给本人私聊。这里的状态根目录是现有 Bridge 配置的 `stateDirectory`，即本机控制套接字所在的受管状态根。发送授权来自随后的本人私聊确认。
 
 ```bash
 npm run --silent handoff -- channel-reply-draft /path/to/managed-state <<'JSON'

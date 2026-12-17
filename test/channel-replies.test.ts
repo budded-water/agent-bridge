@@ -19,14 +19,14 @@ import { defaultHttpInstance, type Client } from '@larksuiteoapi/node-sdk';
 
 const draft = { group: 'oc_group', source: 'om_original', text: 'The approved text.\nTwo lines.' };
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, enabled = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'channel-reply-')));
   const project = join(root, 'project');
   mkdirSync(project);
   const scope: PilotScope = { installation: 'fixture', tenant: 'tenant', operator: 'ou_owner', chat: 'oc_private',
     projects: { pilot: project }, pilot: 'pilot', hubInstance: 'hub', source: 'source', rule: 'rule', agent: 'agent', agentUse: 'bridge-native' };
   const config: Config = { accessMode: 'allowlist', allowedTenant: 'tenant', allowedUsers: [scope.operator],
-    approvalUsers: [scope.operator], approvalChat: scope.chat, enableGroups: true, groupContextMessages: 0, groupContextImages: 0,
+    approvalUsers: [scope.operator], approvalChat: scope.chat, enableGroups: false, groupContextMessages: 0, groupContextImages: 0,
     projects: scope.projects, projectRouting: 'manual', stateDirectory: join(root, 'state'), approvalTimeoutSeconds: 30, codexExecutable: 'codex' };
   const admission = new PilotAdmission(config.stateDirectory, scope);
   const native = new NativeExecutions(admission, config);
@@ -60,7 +60,7 @@ function fixture(t: TestContext) {
         messages.push({ chat, text, id });
         return id;
       } }, { addReaction: async () => 'reaction', findReaction: async () => undefined, removeReaction: async () => {} },
-      [secret], undefined, undefined, undefined, undefined, false, undefined, port);
+      [secret], undefined, undefined, undefined, undefined, false, undefined, enabled ? port : undefined);
   }
   let gateway = open();
   const actor = (text: string, overrides: Partial<IncomingMessage> = {}): IncomingMessage =>
@@ -83,7 +83,7 @@ function fixture(t: TestContext) {
   };
 }
 
-test('managed draft is previewed in private and exact quoted owner approval sends once', async t => {
+test('opted-in private draft sends once after exact owner confirmation with group ingress disabled', async t => {
   const h = fixture(t);
   const proposed = await h.stage();
   assert.deepEqual(await h.stage(), proposed);
@@ -318,4 +318,13 @@ test('Feishu HTTP provider denial after dispatch is known not to have sent the r
   await assert.rejects(feishu.sendChannelReply(draft, 'intent', Date.now() + 2_000, () => {}), ChannelReplyNotSent);
   assert.equal(attempts, 1);
   feishu.close();
+});
+
+test('a pilot that has not opted in cannot admit reply drafts or confirmations', async t => {
+  const h = fixture(t, false);
+  assert.equal(h.gateway.channelReplies, undefined);
+  assert.equal(h.gateway.receive(h.actor('/channel-reply-confirm ' + randomUUID())).status, 'ignored');
+  await h.gateway.flush();
+  assert.deepEqual(h.sends, []);
+  assert.deepEqual(h.messages, []);
 });

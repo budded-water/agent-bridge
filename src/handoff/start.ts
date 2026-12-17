@@ -30,6 +30,8 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   const profiles = verificationProfiles(value.verificationProfiles);
   const workflows = visualWorkflows(value.visualReviewWorkflows);
   const deferredFollowups = value.deferredFollowups === true;
+  if (value.ownerChannelReplies !== undefined && typeof value.ownerChannelReplies !== 'boolean') throw Error('Invalid owner channel replies setting');
+  const ownerChannelReplies = value.ownerChannelReplies === true;
   if (value.ownerMatterIntent !== undefined && typeof value.ownerMatterIntent !== 'boolean') throw Error('Invalid owner matter intent setting');
   const classifyMatter = value.ownerMatterIntent === true ? matterIntentClassifier(config.codexExecutable) : undefined;
   const refund = value.slsRefundObserver === undefined ? undefined : parseObserverConfig(value.slsRefundObserver, 'live');
@@ -103,7 +105,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       native = new NativeExecutions(admission, config, undefined, profiles, { nativePermissions: nativePermissions(value.nativePermissions), deferredFollowups });
       const source = new SourceOutbox(admission, new AutoloopSource(hubUrl, sourceKey));
       interactions = new PilotInteractions(admission, config, source, native, feishu, feishu,
-        [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, feishu);
+        [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, ownerChannelReplies ? feishu : undefined);
       admission.store.bindChannel('feishu', await feishu.botIdentity());
       await interactions.start();
     })();
