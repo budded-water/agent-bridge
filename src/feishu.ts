@@ -434,14 +434,14 @@ export class Feishu implements ContextPort, ReactionPort {
       assertDeliveryWindow(expires);
     };
     let dispatched = false;
-    const refused = (code: unknown) => code === 230011 || code === 230110;
+    const refused = (code: unknown) => code === 230011 || code === 230028 || code === 230110;
     try {
       guard();
       const result = await this.deliveryWindow.run({ deadline: expires, assertCurrent: () => { guard(); dispatched = true; } }, () =>
         this.client.im.v1.message.reply({ path: { message_id: draft.source },
           data: { msg_type: 'text', content: JSON.stringify({ text: draft.text }), reply_in_thread: true, uuid: id } }));
       const reply = result.data?.message_id;
-      if (refused(result.code)) throw new ChannelReplyNotSent('Feishu refused the original message target');
+      if (refused(result.code)) throw new ChannelReplyNotSent('Feishu refused the thread reply');
       if (result.code !== 0 || typeof reply !== 'string' || !/^om_[\w-]{1,120}$/.test(reply)) throw new Error('Reply acknowledgement unavailable');
       return reply;
     } catch (error) {

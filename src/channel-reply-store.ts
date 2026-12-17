@@ -21,8 +21,6 @@ export class ChannelReplyStore {
         delivery TEXT UNIQUE NOT NULL, preview TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'pending', reply TEXT
       );
       CREATE INDEX IF NOT EXISTS channel_reply_intentions ON channel_replies(scope,"group",source,digest);
-      CREATE UNIQUE INDEX IF NOT EXISTS channel_reply_dispatch ON channel_replies(scope,"group",source,digest)
-        WHERE status IN ('sending','accepted','sent');
       CREATE TABLE IF NOT EXISTS channel_reply_confirmations (
         scope TEXT NOT NULL, event TEXT NOT NULL, draft TEXT NOT NULL REFERENCES channel_replies(id),
         preview TEXT NOT NULL, PRIMARY KEY(scope,event)

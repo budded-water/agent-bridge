@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ import type { ChannelReplyDraft } from '../src/channel-reply-store.js';
 import type { ChannelReplyPort } from '../src/handoff/channel-replies.js';
 import type { IncomingMessage } from '../src/types.js';
 import { until } from './helpers.js';
-import type { Client } from '@larksuiteoapi/node-sdk';
+import { defaultHttpInstance, type Client } from '@larksuiteoapi/node-sdk';
 
 const draft = { group: 'oc_group', source: 'om_original', text: 'The approved text.\nTwo lines.' };
 
@@ -196,22 +197,25 @@ test('competing source revisions cannot send the identical text twice', async t 
   const first = await h.stage();
   await h.gateway.flush();
   const firstPreview = h.messages[0]!.id;
-  const delayed = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
-  h.deferInspection(() => { entered.resolve(); return delayed.promise; });
-  h.gateway.receive(h.actor('/channel-reply-confirm ' + first.id, {parentId:firstPreview}));
-  await entered.promise;
-  h.changeSource();
-  const later = await h.stage();
-  assert.notEqual(later.id, first.id);
-  await h.gateway.flush();
-  const secondPreview = h.messages.find(message => message.text.includes(later.id))!;
-  h.gateway.receive(h.actor('/channel-reply-confirm ' + later.id, {parentId:secondPreview.id}));
-  await until(() => h.stored(later.id)?.status === 'sent');
-  delayed.resolve();
+  let release!: () => void;
+  let started!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  try {
+    h.deferInspection(() => { started(); return delayed; });
+    h.gateway.receive(h.actor('/channel-reply-confirm ' + first.id, { parentId: firstPreview }));
+    await entered;
+    h.changeSource();
+    const later = await h.stage();
+    assert.notEqual(later.id, first.id);
+    await h.gateway.flush();
+    const secondPreview = h.messages.find(message => message.text.includes(later.id))!;
+    h.gateway.receive(h.actor('/channel-reply-confirm ' + later.id, { parentId: secondPreview.id }));
+    await until(() => h.stored(later.id)?.status === 'sent');
+    assert.equal(h.sends[0]?.id, later.id);
+  } finally { release(); }
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(h.sends.length, 1);
-  assert.equal(h.sends[0]?.id, later.id);
 });
 
 test('a confirmed provider refusal allows a fresh draft but cannot repeat the old approval', async t => {
@@ -240,7 +244,7 @@ test('an interrupted confirmation reports its retained draft status after restar
   await h.restart();
   await h.gateway.flush();
   assert.equal(h.sends.length, 0);
-  assert.ok(h.messages.some(row => row.text.includes('上次确认在网关停机时中断')));
+  assert.ok(h.messages.some(row => row.text.includes('上次确认在网关停机时中断 · ' + proposed.id)));
   assert.equal(h.stored(proposed.id)?.status, 'pending');
 });
 
@@ -282,4 +286,36 @@ test('Feishu source lookup requires group membership, the tenant and a text body
   assert.notEqual((await inspect())?.revision, first.revision);
   providerSource.body!.content = '{"image_key":"invalid_text"}';
   assert.equal(await inspect(), undefined);
+});
+
+test('restart retains preexisting ambiguous entries for the same draft without allowing another send', async t => {
+  const h = fixture(t);
+  const proposed = await h.stage();
+  const db = new DatabaseSync(join(h.admission.stateDirectory, 'transport', 'bridge.db'));
+  const historic = randomUUID();
+  try {
+    db.prepare("UPDATE channel_replies SET status='sending',text='' WHERE id=?").run(proposed.id);
+    db.prepare(`INSERT INTO channel_replies(id,scope,"group",source,revision,digest,text,expires,delivery,status)
+      SELECT ?,scope,"group",source,'earlier',digest,'',expires,?,'sending' FROM channel_replies WHERE id=?`)
+      .run(historic, randomUUID(), proposed.id);
+  } finally { db.close(); }
+  await h.restart();
+  assert.equal(h.stored(proposed.id)?.status, 'sending');
+  assert.equal(h.stored(historic)?.status, 'sending');
+  const existing = await h.stage();
+  assert.ok([historic, proposed.id].includes(existing.id));
+  assert.equal(h.sends.length, 0);
+});
+
+test('Feishu HTTP provider denial after dispatch is known not to have sent the reply', async t => {
+  let attempts = 0;
+  t.mock.method(defaultHttpInstance, 'post', async () => ({ tenant_access_token: 'fake', expire: 3600 }));
+  t.mock.method(defaultHttpInstance, 'request', async () => {
+    attempts++;
+    throw { response: { data: { code: 230028 } } };
+  });
+  const feishu = new Feishu({ appId: 'cli_refusal_fixture', appSecret: 'fixture' });
+  await assert.rejects(feishu.sendChannelReply(draft, 'intent', Date.now() + 2_000, () => {}), ChannelReplyNotSent);
+  assert.equal(attempts, 1);
+  feishu.close();
 });

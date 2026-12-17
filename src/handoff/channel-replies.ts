@@ -87,7 +87,8 @@ export class OwnerChannelReplies {
     this.state.transaction(() => {
       for (const receipt of store.interruptedConfirmations(scope)) {
         const draft = store.get(scope, receipt.draft);
-        if (draft) this.state.send(scope.chat, '上次确认在网关停机时中断。\n' + this.summary(draft));
+        if (draft) this.state.send(scope.chat, '上次确认在网关停机时中断 · ' + receipt.draft + '\n' + this.summary(draft),
+          { replyTo: receipt.event });
         store.clearConfirmation(scope, receipt.event);
       }
     });
