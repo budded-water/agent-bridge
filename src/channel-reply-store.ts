@@ -5,7 +5,7 @@ export type ChannelReplyScope = { tenant: string; operator: string; chat: string
 export type ChannelReplyDraft = { group: string; source: string; text: string };
 export type ChannelReply = ChannelReplyDraft & {
   id: string; revision: string; expires: number; preview: string | null;
-  status: 'pending' | 'sending' | 'accepted' | 'sent' | 'stale'; reply: string | null; digest: string;
+  status: 'pending' | 'sending' | 'accepted' | 'sent' | 'stale' | 'not_sent'; reply: string | null; digest: string;
 };
 
 export function replyDigest(text: string): string {
@@ -21,6 +21,12 @@ export class ChannelReplyStore {
         delivery TEXT UNIQUE NOT NULL, preview TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'pending', reply TEXT
       );
       CREATE INDEX IF NOT EXISTS channel_reply_intentions ON channel_replies(scope,"group",source,digest);
+      CREATE UNIQUE INDEX IF NOT EXISTS channel_reply_dispatch ON channel_replies(scope,"group",source,digest)
+        WHERE status IN ('sending','accepted','sent');
+      CREATE TABLE IF NOT EXISTS channel_reply_confirmations (
+        scope TEXT NOT NULL, event TEXT NOT NULL, draft TEXT NOT NULL REFERENCES channel_replies(id),
+        preview TEXT NOT NULL, PRIMARY KEY(scope,event)
+      );
     `);
   }
 
@@ -56,18 +62,50 @@ export class ChannelReplyStore {
   }
 
   expirePreviews(now: number): void {
-    this.db.prepare('DELETE FROM outbox WHERE id IN (SELECT delivery FROM channel_replies WHERE expires<=?)').run(now);
+    this.db.prepare("DELETE FROM outbox WHERE id IN (SELECT delivery FROM channel_replies WHERE expires<=? OR status<>'pending')").run(now);
     this.db.prepare("UPDATE channel_replies SET text='' WHERE status='pending' AND expires<=? AND text<>''").run(now);
   }
 
+  invalidatePreview(delivery: string): void {
+    this.db.prepare("UPDATE channel_replies SET status='stale',text='' WHERE delivery=? AND status='pending'").run(delivery);
+  }
+
+  competing(scope: ChannelReplyScope, draft: ChannelReply): ChannelReply | undefined {
+    return this.db.prepare(`SELECT * FROM channel_replies WHERE scope=? AND "group"=? AND source=? AND digest=?
+      AND status IN ('sending','accepted','sent')`).get(this.scope(scope), draft.group, draft.source, draft.digest) as ChannelReply | undefined;
+  }
+
+  retainConfirmation(scope: ChannelReplyScope, event: string, draft: string, preview: string): void {
+    this.db.prepare('INSERT INTO channel_reply_confirmations VALUES (?,?,?,?)').run(this.scope(scope), event, draft, preview);
+  }
+
+  clearConfirmation(scope: ChannelReplyScope, event: string): void {
+    this.db.prepare('DELETE FROM channel_reply_confirmations WHERE scope=? AND event=?').run(this.scope(scope), event);
+  }
+
+  interruptedConfirmations(scope: ChannelReplyScope): { event: string; draft: string }[] {
+    return this.db.prepare('SELECT event,draft FROM channel_reply_confirmations WHERE scope=?').all(this.scope(scope)) as
+      { event: string; draft: string }[];
+  }
+
   claim(scope: ChannelReplyScope, id: string, preview: string, now: number): boolean {
-    return Boolean(this.db.prepare(`UPDATE channel_replies SET status='sending',text='' WHERE id=? AND scope=? AND preview=?
-      AND status='pending' AND expires>?`).run(id, this.scope(scope), preview, now).changes);
+    const claimed = Boolean(this.db.prepare(`UPDATE channel_replies SET status='sending',text='' WHERE id=? AND scope=? AND preview=?
+      AND status='pending' AND expires>?
+      AND NOT EXISTS (SELECT 1 FROM channel_replies AS existing WHERE existing.scope=channel_replies.scope
+        AND existing."group"=channel_replies."group" AND existing.source=channel_replies.source
+        AND existing.digest=channel_replies.digest AND existing.status IN ('sending','accepted','sent'))`).run(id, this.scope(scope), preview, now).changes);
+    if (claimed) this.db.prepare(`UPDATE channel_replies SET status='stale',text='' WHERE status='pending'
+      AND (scope,"group",source,digest)=(SELECT scope,"group",source,digest FROM channel_replies WHERE id=?)`).run(id);
+    return claimed;
   }
 
   stale(scope: ChannelReplyScope, id: string): void {
     this.db.prepare("UPDATE channel_replies SET status='stale',text='' WHERE scope=? AND id=? AND status='pending'")
       .run(this.scope(scope), id);
+  }
+
+  notSent(scope: ChannelReplyScope, id: string): void {
+    this.db.prepare("UPDATE channel_replies SET status='not_sent' WHERE scope=? AND id=? AND status='sending'").run(this.scope(scope), id);
   }
 
   accepted(scope: ChannelReplyScope, id: string, reply: string): void {

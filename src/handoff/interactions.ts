@@ -524,6 +524,7 @@ export class PilotInteractions {
 
   async recover(): Promise<void> {
     this.transport.state.visualReviews.recoverLaunches();
+    this.channelReplies?.recover();
     await this.native.recover();
     this.matters.sync();
     this.admission.store.finishTaskReplies();

@@ -837,12 +837,22 @@ export class State {
       visualImages: row.visualImages ? JSON.parse(row.visualImages) as VisualImage[] : undefined }));
   }
 
+  private exactChannelReplyPreview(id: string): boolean {
+    if (!this.channelReplies.isPreview(id)) return true;
+    const preview = this.db.prepare('SELECT body FROM outbox WHERE id=?').get(id) as { body: string } | undefined;
+    if (preview && this.redact(preview.body) === preview.body) return true;
+    this.channelReplies.invalidatePreview(id);
+    this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
+    return false;
+  }
+
   deliveryReady(id: string): boolean {
     if (this.db.prepare('SELECT 1 FROM held_live_deliveries WHERE id=?').get(id)) return false;
     // Recheck each selected status just before HTTP; another chat may have
     // blocked delivery while this task finished. In-flight requests cannot be recalled.
     const now = Date.now();
     this.channelReplies.expirePreviews(now);
+    if (!this.exactChannelReplyPreview(id)) return false;
     const current = this.db.prepare(`SELECT visual_expires FROM outbox WHERE id=? AND (task IS NULL OR EXISTS
       (SELECT 1 FROM tasks WHERE tasks.id=outbox.task AND tasks.status IN ('queued','running'))) AND (prompt_id IS NULL OR EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?)))`).get(id,now) as { visual_expires: number | null } | undefined;
     if (current?.visual_expires != null && current.visual_expires <= now) {
@@ -856,6 +866,7 @@ export class State {
   delivered(id: string, message?: string, visualImages?: VisualAttachment[]): void {
     if (this.channelReplies.isPreview(id)) {
       this.transaction(() => {
+        if (!this.exactChannelReplyPreview(id)) return;
         this.channelReplies.bindPreview(id, message);
         this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
       });

@@ -88,6 +88,7 @@ export function notificationPost(text: string, mentions: Mention[]) {
   return { zh_cn: { content: [pieces] } };
 }
 
+export class ChannelReplyNotSent extends Error {}
 export class ReplyTargetUnavailable extends Error {}
 export class VisualReplyRejected extends Error {}
 export class RefundCardRejected extends Error {

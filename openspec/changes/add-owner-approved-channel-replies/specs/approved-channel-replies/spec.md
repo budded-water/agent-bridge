@@ -18,3 +18,4 @@ The gateway SHALL commit its send intent before requesting delivery and distingu
 - **WHEN** a confirmation is repeated or a delivery is interrupted
 - **THEN** the relay does not submit a second group reply
 - **AND** an already known reply ID can be checked by a bounded read-only query
+- **AND** interrupted confirmation events retain a private notification path after restart

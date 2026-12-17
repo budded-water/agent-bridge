@@ -1,3 +1,4 @@
+import { ChannelReplyNotSent } from '../reply.js';
 import { replyDigest, type ChannelReply, type ChannelReplyDraft } from '../channel-reply-store.js';
 import type { Config } from '../config.js';
 import type { State } from '../state.js';
@@ -80,17 +81,40 @@ export class OwnerChannelReplies {
     });
   }
 
+  recover(): void {
+    const scope = this.admission.scope;
+    const store = this.state.channelReplies;
+    this.state.transaction(() => {
+      for (const receipt of store.interruptedConfirmations(scope)) {
+        const draft = store.get(scope, receipt.draft);
+        if (draft) this.state.send(scope.chat, '上次确认在网关停机时中断。\n' + this.summary(draft));
+        store.clearConfirmation(scope, receipt.event);
+      }
+    });
+  }
+
   receive(message: IncomingMessage) {
     const scope = this.admission.scope;
     if (!this.config.enableGroups || this.closing || !isMaintenanceOwner(scope, this.config, message) ||
       (this.config.allowedTenant && this.config.allowedTenant !== message.tenant)) return { status: 'ignored' as const };
-    if (!this.state.remember(message)) return { status: 'duplicate' as const };
     const parsed = command.exec(message.text.trim());
-    if (!parsed || message.unsupported || message.attachment || message.imageKeys?.length) {
+    const confirm = parsed?.[1]?.toLowerCase() === 'confirm';
+    const id = parsed?.[2]?.toLowerCase();
+    const validInput = Boolean(id && !message.unsupported && !message.attachment && !message.imageKeys?.length);
+    const newEvent = this.state.transaction(() => {
+      if (!this.state.remember(message)) return false;
+      const draft = validInput && confirm && id ? this.state.channelReplies.get(scope, id) : undefined;
+      if (draft?.status === 'pending' && draft.preview && draft.preview === message.parentId && draft.expires > Date.now()) {
+        this.state.channelReplies.retainConfirmation(scope, message.id, draft.id, draft.preview);
+      }
+      return true;
+    });
+    if (!newEvent) return { status: 'duplicate' as const };
+    if (!validInput || !id) {
       this.notice(message, '请引用预览并发送 /channel-reply-confirm 草稿编号，或发送 /channel-reply-status 草稿编号。');
       return { status: 'channel-reply' as const };
     }
-    this.track(this.handle(message, parsed[2]!.toLowerCase(), parsed[1]!.toLowerCase() === 'confirm').catch(() => {
+    this.track(this.handle(message, id, confirm).catch(() => {
       this.notice(message, '暂时无法确认群回复的状态。请通过 /channel-reply-status 核对。');
     }));
     return { status: 'channel-reply' as const };
@@ -113,7 +137,7 @@ export class OwnerChannelReplies {
     }
     const checked = await this.port.inspectChannelSource(draft.group, draft.source, scope.tenant, draft.expires);
     this.assertActive();
-    if (checked?.revision !== draft.revision || replyDigest(draft.text) !== draft.digest) {
+    if (checked?.revision !== draft.revision || replyDigest(draft.text) !== draft.digest || this.state.redact(draft.text) !== draft.text) {
       store.stale(scope, id);
       this.notice(message, '原消息或群权限已变化。请重新提交草稿。');
       return;
@@ -122,11 +146,15 @@ export class OwnerChannelReplies {
       try {
         const reply = await this.port.sendChannelReply(draft, id, draft.expires, () => this.assertActive());
         store.accepted(scope, id, reply);
-      } catch { /* The durable send intent requires inspection and never authorizes another attempt. */ }
+      } catch (error) {
+        if (error instanceof ChannelReplyNotSent) store.notSent(scope, id);
+        // Other failures retain the durable send intent and require inspection.
+      }
       const accepted = store.get(scope, id);
       if (accepted?.status === 'accepted') await this.readback(accepted);
     }
-    this.notice(message, this.summary(store.get(scope, id) ?? draft));
+    const current = store.get(scope, id) ?? draft;
+    this.notice(message, this.summary(current.status === 'pending' ? store.competing(scope, current) ?? current : current));
   }
 
   private async readback(draft: ChannelReply): Promise<void> {
@@ -142,11 +170,15 @@ export class OwnerChannelReplies {
     if (draft.status === 'sent') return '飞书已确认回复 · ' + draft.reply;
     if (draft.status === 'accepted') return '飞书已接受请求，回复仍待回读核对 · ' + draft.reply;
     if (draft.status === 'sending') return '群回复发送结果未确认 · ' + draft.id + '\n请查看原消息的回复串。此草稿不会自动重发。';
-    if (draft.status === 'stale') return '原消息或群权限已变化。这条草稿已失效。';
+    if (draft.status === 'not_sent') return '已确认未发送。若要再试，请重新提交草稿并确认。';
+    if (draft.status === 'stale') return '原消息、群权限或有效草稿已变化。这次确认已失效。';
     return draft.expires <= Date.now() ? '群回复预览已过期。' : '群回复等待本人引用预览确认 · ' + draft.id;
   }
 
   private notice(message: IncomingMessage, text: string): void {
-    this.state.send(message.chat, text, { replyTo: message.id });
+    this.state.transaction(() => {
+      this.state.send(message.chat, text, { replyTo: message.id });
+      this.state.channelReplies.clearConfirmation(this.admission.scope, message.id);
+    });
   }
 }
