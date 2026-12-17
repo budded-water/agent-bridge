@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-17 Read-only channel review pilot
+
+The standalone review candidate used the installed gateway's Feishu application identity to list three group memberships and request each group's history for 19:52–20:52 Asia/Shanghai. All three histories completed without API or coverage errors and returned no new messages in the window. Fixtures exercised positive text and error cases.
+
+In an existing signed-in Chrome support tab, Computer Use exposed two engineer messages in one visible transcript. The operator's Codex session mapped those observations to the CLI input and verified both message references and timestamps in the visible-only report. A later capture attempt returned a native window error. Repeatable browser capture and positive Feishu text in a live window remain open. The session did not send messages or start a background monitor.
+
 ## 2026-12-11 M6 Auto Loop package upgrade
 
 The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.

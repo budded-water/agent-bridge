@@ -78,6 +78,8 @@ This is an independent project that can route work to multiple local repositorie
 
 ## Components
 
+The standalone [channel review](channel-review.md) entry reads a fixed Feishu history window or validates a browser transcript supplied by the active Codex session. Reports carry per-conversation coverage and message references for operator triage. The entry runs outside the gateway and Auto Loop.
+
 | Component | Responsibility |
 | --- | --- |
 | Feishu adapter | Maintain the outbound SDK connection, normalize private text messages, and deliver native rich-post replies. |
