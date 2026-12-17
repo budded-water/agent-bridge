@@ -2,9 +2,9 @@
 
 ## 2026-12-17 WeChat desktop empty-window replay
 
-The operator selected one group. Two Computer Use reads of the WeChat 4.2.1 desktop window at 19:27 Asia/Shanghai agreed on the group label and latest activity. The matching sidebar and latest visible system rows placed that activity before the 18:27–19:27 window. The local `watch:wechat` replay reported complete desktop-visible coverage for that window, a comparable repeat, zero in-window message rows, and zero unreadable rows. The input retained only the selected label and timing facts needed for the private replay.
+The operator selected one group. Two Computer Use reads of the WeChat 4.2.1 desktop window at 19:27 Asia/Shanghai agreed on the group label and visible activity. The matching sidebar preview and visible system rows placed that activity before the 18:27–19:27 window. The live interaction did not independently establish the conversation bottom. The local `watch:wechat` replay reported zero observed in-window message rows, partial coverage with `latest-position-unverified`, and uncertain repeat comparison. The input retained only the selected label and timing facts needed for the private replay.
 
-This verifies the empty case on the selected desktop client. In-window ordinary messages and duplicate text are exercised by fixtures. A live positive read, a scheduled capture and sending remain outside this acceptance. See the [change tasks](../openspec/changes/add-wechat-watch-snapshots/tasks.md).
+This verifies the zero-visible-result and coverage gap on the selected desktop client. In-window ordinary messages and duplicate text are exercised by fixtures. A live positive read, a scheduled capture and sending remain outside this acceptance. See the [change tasks](../openspec/changes/add-wechat-watch-snapshots/tasks.md).
 
 ## 2026-12-11 M6 Auto Loop package upgrade
 

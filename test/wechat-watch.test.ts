@@ -148,3 +148,17 @@ test('an unreadable row with unknown window membership is reported as both uncer
   assert.equal(report.unreadableRows, 0);
   assert.equal(report.uncertainUnreadableRows, 1);
 });
+
+test('system and unreadable rows may omit content that the client does not disclose', () => {
+  const latest = snapshot([
+    { kind: 'system', at: first.at, text: 'A message was recalled' },
+    { kind: 'unreadable', at: recall.at },
+  ]);
+  const report = replayWechatWatch({ conversation, from, to, latest });
+  assert.equal(report.systemRows, 1);
+  assert.equal(report.unreadableRows, 1);
+  assert.deepEqual(report.coverage.gaps, ['unreadable-rows']);
+  assert.throws(() => replayWechatWatch({ conversation, from, to, latest: snapshot([
+    { kind: 'text', at: first.at },
+  ]) }), /require a sender and body/);
+});

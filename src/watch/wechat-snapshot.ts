@@ -33,15 +33,16 @@ function readSnapshot(value: unknown, conversation: string): Snapshot {
   const rows = input.rows.map((value): Row => {
     const { kind, at, sender, text } = record(value);
     if (kind !== 'text' && kind !== 'system' && kind !== 'unreadable') throw new Error('Invalid visible row kind');
-    if (typeof sender !== 'string' || typeof text !== 'string' || (kind === 'text' && (!sender.trim() || !text.trim()))) {
+    if ((sender !== undefined && typeof sender !== 'string') || (text !== undefined && typeof text !== 'string')) {
       throw new Error('Invalid visible row content');
     }
+    if (kind === 'text' && (!sender?.trim() || !text?.trim())) throw new Error('Text rows require a sender and body');
     const time = at === null ? null : minuteTimestamp(at, 'row');
     if (time !== null) {
       if (time < preceding || time > capturedAt) throw new Error('Visible row is unordered or outside the capture');
       preceding = time;
     }
-    return { kind, at: time, sender, text };
+    return { kind, at: time, sender: sender ?? '', text: text ?? '' };
   });
   return { capturedAt, visibleFrom, atLatest: input.atLatest, rows };
 }

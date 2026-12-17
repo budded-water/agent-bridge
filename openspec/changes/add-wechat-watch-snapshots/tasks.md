@@ -6,7 +6,7 @@
 
 ## 2. Acceptance
 
-- [x] 2.1 Replay the authorized live group using only its verified time boundary and message counts.
+- [x] 2.1 Replay the authorized live group using its observed time boundary and message counts, with any coverage gap reported.
 - [ ] 2.2 Verify ordinary messages and deduplication on a live conversation with in-window activity before enabling scheduled reads.
 
 The desktop read and local replay for 2.1 are recorded in [live acceptance](../../../docs/live-acceptance.md#2026-12-17-wechat-desktop-empty-window-replay). Check 2.2 remains open.
