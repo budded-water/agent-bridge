@@ -4644,7 +4644,7 @@ test('a late owner denied at publication preserves the unknown execution and its
 test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
   const threadId = randomUUID(), submission = randomUUID();
   let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
-  let delayAck: Promise<void> | undefined;
+  let delayAck: Promise<void> | undefined, closedClients = 0;
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
     registry: personalSessions({
@@ -4653,7 +4653,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
     }),
     assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
     connect: () => ({
-      async start() {}, async close() {},
+      async start() {}, async close() { closedClients++; },
       async request<T>(method: string, input: unknown): Promise<T> {
         const params = input as Record<string, unknown>;
         calls.push({ method, params });
@@ -4779,6 +4779,34 @@ test('owner Codex commands validate binding, report stored progress and queue on
   h.interactions.receive(recovered);
   await drain(h);
   assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 3);
+  state.finishPersonalQueue = finish;
+
+  let expectedDispatches = 3;
+  for (const nativeRejection of [false, true]) {
+    loseAck = nativeRejection;
+    delayAck = new Promise<void>(resolve => { releaseNative = resolve; });
+    const late = h.actor('/codex-queue login verify late native acknowledgement');
+    h.interactions.receive(late);
+    expectedDispatches++;
+    await until(() => calls.filter(call => call.method === 'thread/queue/add').length === expectedDispatches);
+    await flushUntil(late.id, /等待 Codex 确认/u);
+
+    const beforeClose = closedClients;
+    ownsGateway = false;
+    releaseNative();
+    await until(() => closedClients === beforeClose + 1);
+    await drain(h);
+    const pending = h.interactions.transport.state.personalQueuePending(late.tenant, late.user, late.chat);
+    assert.deepEqual(pending.map(row => row.id), [late.id], 'A late native result must leave the receipt for the new owner');
+    assert.equal(h.sent.filter(row => row.options?.replyTo === late.id).length, 1);
+
+    ownsGateway = true;
+    await h.restart();
+    await flushUntil(late.id, /入队结果尚未确认/u);
+    h.interactions.receive(late);
+    await drain(h);
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
+  }
   assert.equal(h.admission.store.requests().length, 0);
 });
 
