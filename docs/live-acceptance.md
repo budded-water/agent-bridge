@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-17 WeChat desktop empty-window replay
+
+The operator selected one group. Two Computer Use reads of the WeChat 4.2.1 desktop window at 19:27 Asia/Shanghai agreed on the group label and latest activity. The matching sidebar and latest visible system rows placed that activity before the 18:27–19:27 window. The local `watch:wechat` replay reported complete desktop-visible coverage for that window, a comparable repeat, zero in-window message rows, and zero unreadable rows. The input retained only the selected label and timing facts needed for the private replay.
+
+This verifies the empty case on the selected desktop client. In-window ordinary messages and duplicate text are exercised by fixtures. A live positive read, a scheduled capture and sending remain outside this acceptance. See the [change tasks](../openspec/changes/add-wechat-watch-snapshots/tasks.md).
+
 ## 2026-12-11 M6 Auto Loop package upgrade
 
 The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.

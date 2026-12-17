@@ -76,6 +76,8 @@ The bridge owns the transport and user interaction. Codex owns task reasoning, i
 
 This is an independent project that can route work to multiple local repositories. Do not embed it inside a target application repository.
 
+The standalone [WeChat desktop replay](wechat-watch.md) validates a selected conversation and the observed time window from Computer Use snapshots. It produces references for Codex task extraction and drafting. It runs outside the gateway and task admission paths.
+
 ## Components
 
 | Component | Responsibility |

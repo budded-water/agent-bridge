@@ -1,0 +1,103 @@
+import { record } from '../types.js';
+
+type Row = { kind: 'text' | 'system' | 'unreadable'; at: number | null; sender: string; text: string };
+type Snapshot = { capturedAt: number; visibleFrom: number | null; atLatest: boolean; rows: Row[] };
+type Window = { conversation: string; from: number; to: number };
+type Scope = ReturnType<typeof view>;
+const hour = 60 * 60_000;
+
+function timestamp(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 8.64e15) {
+    throw new Error(`Invalid ${field} timestamp`);
+  }
+  return value;
+}
+
+function readSnapshot(value: unknown, conversation: string): Snapshot {
+  const input = record(value);
+  if (input.conversation !== conversation) throw new Error('Snapshot conversation differs from the selected conversation');
+  const capturedAt = timestamp(input.capturedAt, 'capture');
+  const visibleFrom = input.visibleFrom === null ? null : timestamp(input.visibleFrom, 'visible start');
+  if (visibleFrom !== null && visibleFrom > capturedAt) throw new Error('Visible start is after the capture');
+  if (typeof input.atLatest !== 'boolean' || !Array.isArray(input.rows)) throw new Error('Invalid snapshot evidence');
+
+  let preceding = visibleFrom ?? 0;
+  const rows = input.rows.map((value): Row => {
+    const { kind, at, sender, text } = record(value);
+    if (kind !== 'text' && kind !== 'system' && kind !== 'unreadable') throw new Error('Invalid visible row kind');
+    if (typeof sender !== 'string' || typeof text !== 'string' || (kind === 'text' && (!sender.trim() || !text.trim()))) {
+      throw new Error('Invalid visible row content');
+    }
+    const time = at === null ? null : timestamp(at, 'row');
+    if (time !== null) {
+      if (time < preceding || time > capturedAt) throw new Error('Visible row is unordered or outside the capture');
+      preceding = time;
+    }
+    return { kind, at: time, sender, text };
+  });
+  return { capturedAt, visibleFrom, atLatest: input.atLatest, rows };
+}
+
+function view(snapshot: Snapshot, window: Window) {
+  const through = Math.min(snapshot.capturedAt, window.to);
+  const from = snapshot.visibleFrom === null ? null : Math.max(snapshot.visibleFrom, window.from);
+  const rows = snapshot.rows.filter(row => row.at !== null && row.at >= window.from && row.at < window.to);
+  const unreadable = snapshot.rows.filter(row =>
+    row.at === null || (row.kind === 'unreadable' && row.at >= window.from && row.at < window.to)).length;
+  const gaps: string[] = [];
+  if (!snapshot.atLatest) gaps.push('latest-position-unverified');
+  if (from !== window.from) gaps.push('window-start-unverified');
+  if (through < window.from) gaps.push('capture-before-window');
+  if (unreadable) gaps.push('unreadable-or-untimed-rows');
+
+  const coveredPrefix = !gaps.length;
+  if (through < window.to) gaps.push('window-end-unobserved');
+  const range = snapshot.atLatest && from !== null && from <= through ? { from, to: through } : null;
+  return { rows, unreadable, coveredPrefix, coverage: { status: gaps.length ? 'partial' : 'complete', range, gaps } };
+}
+
+function compare(previous: Scope, latest: Scope) {
+  if (!previous.coveredPrefix || !latest.coveredPrefix ||
+      !previous.rows.every((row, index) => {
+        const current = latest.rows[index];
+        return current?.kind === row.kind && current.at === row.at &&
+          current.sender === row.sender && current.text === row.text;
+      })) {
+    return { status: 'uncertain' } as const;
+  }
+  return { status: 'comparable', previousCount: previous.rows.length } as const;
+}
+
+export function replayWechatWatch(value: unknown) {
+  const input = record(value);
+  const { conversation } = input;
+  if (typeof conversation !== 'string' || !conversation.trim()) throw new Error('Select an exact conversation label');
+  const from = timestamp(input.from, 'window start');
+  const to = timestamp(input.to, 'window end');
+  if (to <= from || to - from > hour) throw new Error('Select a positive window of up to one hour');
+  const window = { conversation, from, to };
+
+  const snapshot = readSnapshot(input.latest, conversation);
+  const latest = view(snapshot, window);
+  const previous = input.previous === undefined ? undefined : readSnapshot(input.previous, conversation);
+  if (previous && previous.capturedAt > snapshot.capturedAt) throw new Error('Previous capture is newer than the latest capture');
+  const comparison = previous ? compare(view(previous, window), latest) : { status: 'first-observation' } as const;
+  const messages = latest.rows.flatMap((row, index) => row.kind === 'text' ? [{
+    row: index + 1,
+    at: row.at,
+    sender: row.sender,
+    text: row.text,
+    ...(comparison.status === 'comparable' ? { newlyObserved: index >= comparison.previousCount } : {}),
+  }] : []);
+
+  return {
+    source: 'wechat-desktop-visible',
+    window,
+    capturedAt: snapshot.capturedAt,
+    coverage: latest.coverage,
+    comparison: comparison.status,
+    messages,
+    systemRows: latest.rows.filter(row => row.kind === 'system').length,
+    unreadableRows: latest.unreadable,
+  };
+}

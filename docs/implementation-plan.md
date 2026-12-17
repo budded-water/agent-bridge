@@ -222,3 +222,7 @@ Native rich-post rendering and runtime-owned section/copy-block helpers now cove
 ## Operational readiness checkpoint
 
 The actual installed service definitions and restart policy were inspected. A drained closed private capture now includes the current verification fixture/report tree as well as state, Hub data/configuration, services and evidence inventory. A fresh isolated copy passed payload/database/native/report integrity checks using the pinned upstream SQL function; original services regained managed readiness and admission reopened. No live state was replaced. [Operational readiness](operational-readiness.md) defines the reproducible procedure, external dependencies and prepared host exercises. Configured autostart is not login acceptance, and isolated restore is not a live disaster-recovery proof. Host login/wake/network and business-task acceptance remain pending within their stated scopes.
+
+## 微信群消息只读试点
+
+独立回放入口使用 Computer Use 观察，校验时间窗口并比较重复读取。使用说明见 [微信试点](wechat-watch.md)，源代码与现场验收记录见 [观察变更](../openspec/changes/add-wechat-watch-snapshots/tasks.md)。

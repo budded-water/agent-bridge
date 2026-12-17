@@ -27,6 +27,7 @@
     "verify:bounded-repair": "npm run build && node scripts/verify-bounded-repair.mjs",
     "metrics": "node --env-file-if-exists=.env --import tsx scripts/metrics.ts",
     "sls:refund": "node --import tsx src/sls-refund/cli.ts",
+    "watch:wechat": "node --import tsx src/watch/wechat-cli.ts",
     "handoff": "node --import tsx src/handoff/migrate-cli.ts"
   },
   "dependencies": {
