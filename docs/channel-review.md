@@ -82,3 +82,19 @@ const rows = Array.from(transcript.matchAll(replies), ([, author, day, time, tex
 if (!rows.length) throw new Error('No engineer replies recognized in this observation');
 nodeRepl.write({ url: expected, capturedAt, rows });
 ```
+
+## 确认后回复飞书群
+
+适用于已登记本人私聊、启用群能力且本人是该私聊审批人的 managed P1 网关。已安装并运行该版本的网关时，当前 Codex session 可以把群回复草稿提交给本人私聊。群聊里的原消息和草稿都有明确的来源。这个入口提交的是预览，发送来自单独的本人确认。
+
+```bash
+npm run --silent handoff -- channel-reply-draft /path/to/managed-state <<'JSON'
+{"group":"oc_example","source":"om_example","text":"收到，我会核对这两项并在群里同步进展。"}
+JSON
+```
+
+1. Bridge 通过飞书读取群成员范围和原消息版本后，在登记的本人私聊显示完整草稿、目标群、原消息 ID 和截止时间。
+2. 在截止前引用那条预览，发送 `/channel-reply-confirm <草稿编号>`。群权限或原消息变化时需要重新提交草稿。草稿仅支持纯文本，要修改正文可重新提交并确认新编号。
+3. 用 `/channel-reply-status <草稿编号>` 核对状态。Bridge 使用原消息的回复串，先记录发送意图，再用同一操作 ID 提交一次。有飞书回复 ID 时可只读核对。如果发送结果没有确认，先查看原消息的回复串。重复确认、状态查询和进程重新启动都不会再次发送。
+
+截止时间沿用 `approvalTimeoutSeconds`。浏览器端现阶段提供可见的客服转录，供当前会话整理待办和草稿。

@@ -39,7 +39,7 @@ The renderer separates the two large fill-width once/reject controls from a stan
 
 ## Read-only channel review
 
-The review entry covers one-shot Feishu and browser observations plus bounded foreground Feishu follow. [Usage](channel-review.md) documents the current flow and the [change tasks](../openspec/changes/add-readonly-channel-review/tasks.md) record the repeated browser capture and positive live Feishu message acceptance.
+The review entry covers one-shot Feishu and browser observations plus bounded foreground Feishu follow. The P1 owner-approved Feishu reply path stages an exact private preview and enforces one original-thread write after explicit, authenticated confirmation. [Usage](channel-review.md) documents the current flow and the [change tasks](../openspec/changes/add-readonly-channel-review/tasks.md) record the repeated browser capture and positive live Feishu message acceptance.
 
 ## Browser access handoff
 

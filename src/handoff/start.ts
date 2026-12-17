@@ -71,6 +71,13 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
           lease.assertHeld();
           return interactions.followupTick();
         }
+        if (request.command === 'channel-reply-draft') {
+          if (stopping || !interactions.channelReplies || request.task !== undefined || typeof request.reference !== 'string') {
+            throw Error('Channel reply drafts are unavailable');
+          }
+          lease.assertHeld();
+          return interactions.channelReplies.propose(JSON.parse(request.reference));
+        }
         if (request.command === 'visual-receipt') {
           const deadline = performance.now() + visualReceiptValidationMs;
           if (stopping) throw Error('Pilot is closing');
@@ -96,7 +103,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       native = new NativeExecutions(admission, config, undefined, profiles, { nativePermissions: nativePermissions(value.nativePermissions), deferredFollowups });
       const source = new SourceOutbox(admission, new AutoloopSource(hubUrl, sourceKey));
       interactions = new PilotInteractions(admission, config, source, native, feishu, feishu,
-        [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter);
+        [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, feishu);
       admission.store.bindChannel('feishu', await feishu.botIdentity());
       await interactions.start();
     })();
