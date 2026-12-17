@@ -1887,13 +1887,22 @@ test('topic headings retain their wording and ignore colons in time and file ref
 
 test('generic lead-ins keep separate matter subjects routable without a duplicate-title prompt', t => {
   const h = setup(t);
-  const first = h.interactions.receive(h.actor('换个话题。请检查：退款批次'));
-  const second = h.interactions.receive(h.actor('换个话题。请检查：出库记录'));
-  assert.ok('request' in first && 'request' in second);
-  assert.notEqual(first.request.conversation, second.request.conversation);
-  const followup = h.interactions.receive(h.actor('检查出库记录'));
-  assert.ok('request' in followup, 'One matching subject should not require a choice between generic titles');
-  assert.equal(followup.request.conversation, second.request.conversation);
+  for (const { firstSubject, secondSubject, followupText } of [
+    { firstSubject: '退款批次', secondSubject: '出库记录', followupText: '检查出库记录' },
+    { firstSubject: '检查报告', secondSubject: '研究报告', followupText: '研究报告：请更新' },
+  ]) {
+    const firstMessage = h.actor('换个话题。请检查：' + firstSubject);
+    const first = h.interactions.receive(firstMessage);
+    const second = h.interactions.receive(h.actor('换个话题。请检查：' + secondSubject));
+    assert.ok('request' in first && 'request' in second);
+    assert.notEqual(first.request.conversation, second.request.conversation);
+    const scope = { owner: ownerKey(firstMessage), project: h.admission.project };
+    assert.equal(h.admission.store.matters.named(scope, firstSubject)?.id, first.request.conversation);
+    assert.equal(h.admission.store.matters.named(scope, secondSubject)?.id, second.request.conversation);
+    const followup = h.interactions.receive(h.actor(followupText));
+    assert.ok('request' in followup, followupText + ' should match one subject');
+    assert.equal(followup.request.conversation, second.request.conversation, followupText);
+  }
 });
 
 test('an explicit new topic admits its first request once and preserves the older quote and PR binding', async t => {
