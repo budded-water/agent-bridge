@@ -14,6 +14,11 @@ The replay SHALL validate the exact selected conversation label and a requested 
 - **WHEN** the reading lacks a verified boundary or a potentially relevant message cannot be read
 - **THEN** the report marks the coverage partial and identifies the reason
 
+#### Scenario: Timed rows establish window membership for untimed text
+
+- **WHEN** the surrounding evidence places an untimed readable row entirely inside the window
+- **THEN** the report includes its text with an unknown exact time and cites its original row number
+
 ### Requirement: Compare observations without collapsing identical message rows
 
 The replay SHALL report appended rows only when verified observations of the same conversation and window can be compared by an ordered prefix. It SHALL preserve distinct occurrences of identical text in the latest observation.

@@ -51,8 +51,9 @@ test('an unreadable or untimed row prevents a full coverage claim', () => {
     { ...first, at: null },
   ]) });
   assert.equal(report.coverage.status, 'partial');
-  assert.deepEqual(report.coverage.gaps, ['unreadable-or-untimed-rows']);
-  assert.equal(report.unreadableRows, 2);
+  assert.deepEqual(report.coverage.gaps, ['unreadable-rows', 'window-membership-unverified']);
+  assert.equal(report.unreadableRows, 1);
+  assert.equal(report.uncertainTimeRows, 1);
   assert.deepEqual(report.messages.map(message => message.text), [first.text]);
 });
 
@@ -93,4 +94,27 @@ test('invalid window, conversation and capture data fail at the input boundary',
     capturedAt: to + 1,
   }) }), /newer/);
   assert.throws(() => replayWechatWatch({ conversation, from, to, latest: snapshot([recall, first]) }), /unordered/);
+});
+
+test('timed anchors place readable untimed rows without inventing timestamps or renumbering them', () => {
+  const older = { ...recall, at: from - 30_000 };
+  const untimed = { ...first, at: null, text: 'Please add the checklist' };
+  const report = replayWechatWatch({ conversation, from, to, latest: snapshot([older, first, untimed, recall]) });
+  assert.equal(report.coverage.status, 'complete');
+  assert.equal(report.uncertainTimeRows, 0);
+  assert.deepEqual(report.messages.map(message => [message.row, message.at, message.text]), [
+    [2, first.at, first.text], [3, null, untimed.text],
+  ]);
+});
+
+test('untimed rows known to be outside the window leave its coverage complete', () => {
+  const older = { ...recall, at: from - 30_000 };
+  const later = { ...recall, at: to };
+  const untimed = { ...first, at: null };
+  const report = replayWechatWatch({
+    conversation, from, to, latest: snapshot([untimed, older, first, later, untimed]),
+  });
+  assert.equal(report.coverage.status, 'complete');
+  assert.equal(report.uncertainTimeRows, 0);
+  assert.deepEqual(report.messages.map(message => message.row), [3]);
 });

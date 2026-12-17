@@ -10,3 +10,5 @@
 - [ ] 2.2 Verify ordinary messages and deduplication on a live conversation with in-window activity before enabling scheduled reads.
 
 The desktop read and local replay for 2.1 are recorded in [live acceptance](../../../docs/live-acceptance.md#2026-12-17-wechat-desktop-empty-window-replay). Check 2.2 remains open.
+
+The in-window and out-of-window untimed-row regression cases fail against the initial implementation and pass with timestamp bounds and preserved source row numbers.

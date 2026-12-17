@@ -1,6 +1,7 @@
 import { record } from '../types.js';
 
 type Row = { kind: 'text' | 'system' | 'unreadable'; at: number | null; sender: string; text: string };
+type SourceRow = Row & { row: number };
 type Snapshot = { capturedAt: number; visibleFrom: number | null; atLatest: boolean; rows: Row[] };
 type Window = { conversation: string; from: number; to: number };
 type Scope = ReturnType<typeof view>;
@@ -38,22 +39,47 @@ function readSnapshot(value: unknown, conversation: string): Snapshot {
   return { capturedAt, visibleFrom, atLatest: input.atLatest, rows };
 }
 
+function windowRows(snapshot: Snapshot, window: Window) {
+  const upperBounds: (number | null)[] = new Array(snapshot.rows.length);
+  let next = snapshot.atLatest ? snapshot.capturedAt : null;
+  for (let index = snapshot.rows.length - 1; index >= 0; index--) {
+    next = snapshot.rows[index]?.at ?? next;
+    upperBounds[index] = next;
+  }
+
+  const rows: SourceRow[] = [];
+  let lower = snapshot.visibleFrom;
+  let uncertainTime = 0;
+  let unreadable = 0;
+  for (const [index, row] of snapshot.rows.entries()) {
+    lower = row.at ?? lower;
+    const upper = upperBounds[index] ?? null;
+    if ((lower !== null && lower >= window.to) || (upper !== null && upper < window.from)) continue;
+    if (lower === null || lower < window.from || upper === null || upper >= window.to) {
+      uncertainTime++;
+      continue;
+    }
+    if (row.kind === 'unreadable') unreadable++;
+    rows.push({ ...row, row: index + 1 });
+  }
+  return { rows, unreadable, uncertainTime };
+}
+
 function view(snapshot: Snapshot, window: Window) {
   const through = Math.min(snapshot.capturedAt, window.to);
   const from = snapshot.visibleFrom === null ? null : Math.max(snapshot.visibleFrom, window.from);
-  const rows = snapshot.rows.filter(row => row.at !== null && row.at >= window.from && row.at < window.to);
-  const unreadable = snapshot.rows.filter(row =>
-    row.at === null || (row.kind === 'unreadable' && row.at >= window.from && row.at < window.to)).length;
+  const evidence = windowRows(snapshot, window);
   const gaps: string[] = [];
   if (!snapshot.atLatest) gaps.push('latest-position-unverified');
   if (from !== window.from) gaps.push('window-start-unverified');
   if (through < window.from) gaps.push('capture-before-window');
-  if (unreadable) gaps.push('unreadable-or-untimed-rows');
+  if (evidence.unreadable) gaps.push('unreadable-rows');
+  if (evidence.uncertainTime) gaps.push('window-membership-unverified');
 
   const coveredPrefix = !gaps.length;
   if (through < window.to) gaps.push('window-end-unobserved');
   const range = snapshot.atLatest && from !== null && from <= through ? { from, to: through } : null;
-  return { rows, unreadable, coveredPrefix, coverage: { status: gaps.length ? 'partial' : 'complete', range, gaps } };
+  return { ...evidence, coveredPrefix, coverage: { status: gaps.length ? 'partial' : 'complete', range, gaps } };
 }
 
 function compare(previous: Scope, latest: Scope) {
@@ -83,7 +109,7 @@ export function replayWechatWatch(value: unknown) {
   if (previous && previous.capturedAt > snapshot.capturedAt) throw new Error('Previous capture is newer than the latest capture');
   const comparison = previous ? compare(view(previous, window), latest) : { status: 'first-observation' } as const;
   const messages = latest.rows.flatMap((row, index) => row.kind === 'text' ? [{
-    row: index + 1,
+    row: row.row,
     at: row.at,
     sender: row.sender,
     text: row.text,
@@ -99,5 +125,6 @@ export function replayWechatWatch(value: unknown) {
     messages,
     systemRows: latest.rows.filter(row => row.kind === 'system').length,
     unreadableRows: latest.unreadable,
+    uncertainTimeRows: latest.uncertainTime,
   };
 }
