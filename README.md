@@ -1,10 +1,10 @@
-# Codex Feishu Bridge
+# Agent Bridge
+
+把聊天渠道接到你的 Agent 工作流。当前支持通过飞书向本机 Codex 派单、审批和续接任务。你或同事可通过私聊或在群内 `@机器人` 提交工作。
 
 P1 网关支持可选的私聊定时续接。操作者可以指定已完成的任务和后续指令，由 Auto Loop 到时唤醒，沿用原 Codex 会话。 [定时续接](docs/deferred-followups.md)
 
 The opt-in [owner native-permissions feature](docs/native-permissions.md) is merged and deployed on the managed owner-private pilot with native Auto-review policy, proposal-bound Remember, rule inspection/revocation and explicit denied-command retry. Owner-private rule/review queries and one real read-only network command approved by native Auto-review without human intervention are accepted. Native Remember/save and approval-free reuse of one disclosed GitHub read prefix are also accepted; the temporary user-reviewer window is closed and Auto-review restored. Its [change](openspec/changes/enable-owner-native-permissions/tasks.md) remains active for owned revocation/renewed review and genuine Auto-review denial/retry acceptance.
-
-把安装在你电脑上的 Codex 接到飞书，让你或同事通过私聊、群内 `@机器人` 提交工作。
 
 P1 会核对 Auto Loop 已结束但尚未取得执行授权的请求，并保留任务历史。原生执行器未能在启动窗口内登记时，任务进入待检查状态。 [排队查看与恢复](docs/usage.md#p1-排队查看与撤回)
 
