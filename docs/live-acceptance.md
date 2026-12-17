@@ -1,5 +1,11 @@
 # Live acceptance evidence
 
+## 2026-12-11 M6 owner-private deferred follow-up activation
+
+The coordinated M6 cutover activated Bridge revision `4e653c63376622f8e22105ba50c400fd9dd05651` for both the gateway and the Worker runner with Auto Loop v1.12.3. That Bridge revision includes the queue reconciliation change in [PR #77](https://github.com/budded-water/agent-bridge/pull/77). Admission was paused and drained before the old processes and control endpoint closed. The compatible pilot lease was acquired for a private closed backup. Revalidation matched all 1,381 payloads and checked integrity and foreign keys in 98 copied SQLite databases using the pinned Hub SQL function.
+
+The gateway connected to Feishu under its enrolled identity, the Worker renewed its heartbeat, and pilot admission reopened drained. The owner-private wakeup ran from the configured five-minute Auto Loop rule and completed before any booking existed. The deployment receipt is `owner-deferred-followup-rollout.json` in the private M6 inventory. Its separate closed-backup verification is recorded in `owner-deferred-followup-backup-validation.json`. The genuine owner-private Feishu booking and original-thread reply remain pending.
+
 ## 2026-12-11 M6 Auto Loop package upgrade
 
 The managed scheduler moved from v1.9.5 to the [official v1.12.3 release](https://github.com/KKKKhazix/agent-autoloop/releases/tag/v1.12.3) under its existing launchd label. Admission was quiesced with ordinary work drained, and the prior scheduler database, authority and service definition were captured in a private closed backup. In an isolated copy of the pre-upgrade scheduler state, both the new Hub and the previous Hub subsequently opened the same database. The existing fact prefix was unchanged, and integrity and foreign-key checks passed using the copied key and pinned SQL function.
