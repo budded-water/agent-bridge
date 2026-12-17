@@ -4,6 +4,10 @@ This MVP is implemented and covered by simulated behavior tests. Application set
 
 User-facing onboarding: [installation](installation.md), [configuration](configuration.md), [usage](usage.md), [tools and identities](integrations.md), and [troubleshooting](troubleshooting.md).
 
+## Owner-created local sessions
+
+The managed handoff gateway's optional `personalCodexSessions` registry binds an enrolled private owner and local alias to a native thread UUID and canonical directory. An isolated app-server client reads stored metadata and one turn header. Native queue submission uses the actual Feishu message as its durable transport identity and keeps uncertain writes from replaying. Native Codex owns queue consumption. This route makes no Autoloop request or execution grant.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.
@@ -37,6 +41,8 @@ The standalone [SLS refund observer](sls-refund-observer.md) reads a configured 
 
 Final observations can retain a bounded same-batch companion row as supplemental diagnosis. The observer keeps the original assessment and cutoff, and the gateway uses the existing card outbox for the additional display. See the [active change](../openspec/changes/add-refund-diagnostic-companion/design.md).
 
+Refund cards place the incident summary above the retained evidence. An authenticated owner can book one fresh aggregate snapshot per confirmed notice. The request and result live in the observer ledger, and the managed observation loop uses the existing bounded evidence reader. A persisted result has a stable delivery identity and replies to the source card under the existing matter. Owner snapshots are informational and leave the incident assessment to automatic observation. [Refund card recheck](../openspec/changes/add-refund-card-recheck/proposal.md)
+
 P1 transport synchronization uses a read-only join over admission and transport facts before loading request payloads. Missing projections, changed status, pending notices, unprojected execution evidence and outstanding reference cleanup remain candidates after a restart. Source publication prepares missing group references and direct owner-private attachments for unstarted submissions. These reads retain the existing reconciliation, delivery and authorization paths. See [local metrics](operation.md#metrics-after-live-setup) for aggregate observation of the same runtime.
 
 OwnerTasks supplies P1 `/tasks [page]` and exact `/task` detail using owner/resource-scoped admission records. A separate authenticated read-only progress operation reads Bridge's in-memory activity without pending-message cleanup or native/admission writes; terminal timing uses evidence-qualified read-only journals, with legacy gaps preserved. Transport-only snapshot cards retain opaque selectors and confirmed platform IDs. Ordered durable refresh patches and query/callback receipt transactions never admit work. Detail reply associations retain exact-task controls; native approval policy remains independent. See [task progress](task-progress.md) and its [bounded change](../openspec/changes/archive/2026-11-16-add-owner-task-progress/design.md) for authority, compatibility and acceptance limits.
@@ -44,6 +50,8 @@ OwnerTasks supplies P1 `/tasks [page]` and exact `/task` detail using owner/reso
 The default view separates current counts/items and a short historical preview; explicit page numbers expose complete records. A narrow private rich-post query parser accepts only supported text queries, addressing actual copied-command delivery.
 
 The P1 owner-private task parser admits ordinary prose with same-message screenshots. The original event supplies the actor and resource identities. Matter routing uses the prose and the source outbox waits for the bound attachment snapshot. The Worker supplies image inputs separately from text. Incomplete snapshots end the request before a Codex turn. The gateway retires snapshot bodies after terminal projection or when a request becomes ineligible before launch. See [owner-private image task requirements](../openspec/specs/owner-private-image-tasks/spec.md).
+
+The optional P1 [semantic matter route](owner-matters.md#普通消息的语义判断) runs after deterministic owner-private routing and before admission. The gateway saves a normal matter hold and offers it as a selection if the bounded, tool-disabled Codex classifier cannot resolve it. A valid decision consumes the hold through its existing transaction, which assigns the original message to one request. The same hold remains recoverable if the gateway exits during inference. A changed focus, ordinary admission history or maintenance window invalidates permission to apply a pending decision automatically. The source outbox publishes only after admission.
 
 The P1 gateway also records owner-private file message identities without dispatch. Transport projects the registration acknowledgment from the durable record, including after restart. An explicit text reply to a registered file binds its exact message and resource key to the ordinary request. A verified task or final-answer quote on the upload supplies the original routing anchor. The gateway stores the bounded downloaded bytes in the existing reference ledger. Immediately before the model turn the Worker materializes an execution-scoped, private read-only copy and passes only its name, size, and path as reference metadata. Model tools keep their existing permissions. Terminal projection or an inspected release of an uncertain execution removes the working copy and retires its payload while preserving the execution outcome.
 
@@ -66,7 +74,7 @@ path commits the confirmed merge and one task-linked release question in the sam
 transport transaction. Existing project-specific upload flows retain their
 separate approval. See [review actions](project-verification.md#review-actions-on-new-receipts).
 
-Expose the Codex already installed on the owner's computer through a Feishu application bot for colleagues using private text or group @mentions. Keep project execution, Codex configuration, and local tools on that computer.
+Agent Bridge currently exposes the Codex installed on the owner's computer through a Feishu application bot for colleagues using private text or group @mentions. Project execution, Codex configuration, and local tools stay on that computer.
 
 The bridge owns the transport and user interaction. Codex owns task reasoning, its tool loop, and execution under its configured permissions. Model inference continues to use Codex's configured provider. Optional `codexReasoningEffort` is deployment-scoped: the Codex adapter supplies `effort` on every `turn/start`, including resumed and routing threads, without changing the host configuration or any other request. Null/omitted leaves inheritance to Codex; a previously overridden thread may retain its effort. A restart applies changes to subsequent requests; in-flight turns are unchanged. Supported levels depend on the selected model and unsupported values fail rather than silently falling back.
 

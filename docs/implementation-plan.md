@@ -6,9 +6,15 @@ P1 reconciles terminal scheduler runs before grant and bounds the first native o
 
 Owner-private matter routing is merged, deployed to M6 and verified with real Feishu interaction. The [delivered specification](../openspec/specs/owner-matter-routing/spec.md) defines the contract, and the [live evidence](live-acceptance.md#2026-11-19-m6-owner-private-matter-routing) records the bounded acceptance. The follow-up refinement for short continuations and conflicting answer references is [deployed and verified in the M6 owner private chat](live-acceptance.md#2026-11-19-m6-matter-follow-up-rollout). Both choices resumed existing threads and the default selection was restored.
 
+The [implicit owner matter routing change](../openspec/changes/route-implicit-owner-matters/tasks.md) implements an opt-in gateway classifier before admission. Managed activation and live Feishu acceptance remain tracked in the change.
+
 [Natural topic creation](../openspec/changes/archive/2026-11-21-start-matters-from-chat/tasks.md) is deployed and verified in the managed M6 private chat. One-message creation, held-message selection, cross-topic quote and PR continuation and prior-message routing each have [live evidence](live-acceptance.md#2026-11-21-m6-natural-topic-routing).
 
 Owner-private Feishu quoted-task replies are deployed on the managed M6 gateway and Worker. A genuine owner chat verified merging before assignment, steering the exact running turn, and a linked follow-up in the same Codex thread. The [delivered specification](../openspec/specs/owner-task-replies/spec.md) records the contract and the [dated rollout record](live-acceptance.md#2026-11-18-m6-owner-private-quoted-task-replies) records the tested scope.
+
+## Owner-created Codex sessions
+
+The [scoped change](../openspec/changes/attach-owner-codex-sessions/tasks.md) adds an opt-in managed-gateway route for exact local session registration, progress and Codex-native queue submission. A pinned-binary loopback fixture confirms queue consumption by the original thread across two local app-server instances. Deployed desktop and Feishu acceptance are tracked separately.
 
 ## Owner-private screenshot and file input
 
@@ -72,7 +78,8 @@ The independent [Autoloop v1.9.2 service upgrade](live-acceptance.md#2026-11-18-
 | Single-action visual review | An authorized click can merge the reviewed candidate through a registered project workflow. The confirmed merge queues one release question in the original conversation. | Source, project enrollment and live validation are tracked in the [single-action change](../openspec/changes/add-single-action-visual-merge/tasks.md). |
 | WeChat visual receipt | Existing scenario evidence can be queued as a screenshot review card for the original owner-private task. New cards record visual acceptance and offer opt-in repository delivery actions. | Owner-private desktop acceptance and same-thread quotation are [live-verified](live-acceptance.md#2026-11-21-m6-screenshot-review-action). Actual project delivery remains in the [review-action change](../openspec/changes/add-visual-review-actions/tasks.md) |
 | Browser access | Owner-selected persistent settings, explicit origin change, historical refusal detail and one same-thread ordinary continuation accepted | Observed access covers the declared origins; authentication, universal site coverage and business delivery remain separate |
-| Autonomous follow-up | Explicit bounded repair, historical findings view and scoped SLS observation delivered | M6 verified SLS subscription, owner-private incident delivery and owner-initiated continuation. The [diagnostic supplement](../openspec/changes/add-refund-diagnostic-companion/tasks.md) tracks source verification and separate live acceptance. Machine-triggered task admission remains a separate decision. [Live evidence](live-acceptance.md#2026-11-19-m6-sls-refund-subscription) |
+| Autonomous follow-up | Explicit bounded repair, historical findings view and scoped SLS observation delivered | M6 verified SLS subscription, owner-private incident delivery and owner-initiated continuation. The [diagnostic supplement](../openspec/changes/add-refund-diagnostic-companion/tasks.md) tracks source verification and separate live acceptance. The [refund diagnosis change](../openspec/changes/report-refund-incident-diagnosis/tasks.md) tracks source and managed acceptance for reporting verified fault samples during repeated firings. Machine-triggered task admission remains a separate decision. [Live evidence](live-acceptance.md#2026-11-19-m6-sls-refund-subscription) |
+| Refund card summary and recheck | Owner-private summary, expandable evidence and a one-click read through the managed observer | [Source and live acceptance](../openspec/changes/add-refund-card-recheck/tasks.md) |
 
 See [main specs and active work](../openspec/README.md), [operation](operation.md) and [dated acceptance](live-acceptance.md). Older dated delivery statements below are snapshots; this checkpoint and later acceptance entries describe current status. Specification synchronization does not change runtime code/configuration or broaden live acceptance.
 

@@ -3,8 +3,10 @@ import { execFile } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import { record } from '../types.js';
-import { alertStatuses, channels, freshBacklog, isSecond, type BacklogSample, type Binding, type Channel,
-  type Evaluation, type Evidence, type RecoverySample } from './observer.js';
+import {
+  alertStatuses, batchSample, channels, freshBacklog, isSecond, mergeBacklogBatch, mergeRecoveryBatch, validBacklog,
+  type BacklogBatches, type BacklogSample, type Binding, type Evaluation, type Evidence, type RecoveryBatch, type RecoverySample,
+} from './observer.js';
 
 const exec = promisify(execFile);
 const maxRows = 100;
@@ -41,7 +43,7 @@ export function parseObserverConfig(value: unknown, mode: Binding['mode']): Obse
   return { binding, aliyun: { executable, profile } };
 }
 
-function completeRows(value: unknown): Record<string, unknown>[] {
+function completeRows(value: unknown): unknown[] {
   let payload: Record<string, unknown>;
   try { payload = record(typeof value === 'string' ? JSON.parse(value) : value); }
   catch { throw new Error('SLS response is not valid JSON'); }
@@ -52,87 +54,143 @@ function completeRows(value: unknown): Record<string, unknown>[] {
     (meta.count !== undefined && second(meta.count) !== rows.length)) {
     throw new Error('SLS response is incomplete or reached the bounded query limit');
   }
-  return rows.map(value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid SLS log row');
-    return record(value);
-  });
+  return rows;
+}
+
+function logRow(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid SLS log row');
+  return record(value);
 }
 
 export function readEvaluations(value: unknown, binding: Binding): Evaluation[] {
   return completeRows(value).map(row => {
-    const { AlertID: id, AlertName: name, AlertStatus: status } = row;
+    const { AlertID: id, AlertName: name, AlertStatus: status, __time__: at } = logRow(row);
     if (name !== binding.rule || typeof id !== 'string' || !oneOf(status, alertStatuses)) {
       throw new Error('SLS evaluation identity or status is outside the registered rule');
     }
-    return { id, at: second(row.__time__), status };
+    return { id, at: second(at), status };
   });
 }
 
-export function readEvidence(value: unknown, supplement?: { run: string; from: number; through: number }): Evidence {
+function readChannelErrors(value: unknown, total: number): RecoverySample['queryErrorsByChannel'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result: NonNullable<RecoverySample['queryErrorsByChannel']> = {};
+  let sum = 0;
+  for (const [channel, counts] of Object.entries(value).sort(([left], [right]) => left.localeCompare(right))) {
+    if (!oneOf(channel, channels) || !counts || typeof counts !== 'object' || Array.isArray(counts)) return undefined;
+    let count = 0;
+    for (const item of Object.values(counts)) {
+      if (!isSecond(item) || item === 0) return undefined;
+      count += item;
+      if (count > total) return undefined;
+    }
+    if (count === 0) return undefined;
+    sum += count;
+    result[channel] = count;
+  }
+  return sum > 0 && sum === total ? result : undefined;
+}
+
+export type EvidenceWindow = { from: number; through: number; run?: string };
+
+function retainSample<T>(batch: { observedSamples?: T[] }, sample: T): void {
+  const samples = batch.observedSamples ??= [];
+  if (!samples.some(row => JSON.stringify(row) === JSON.stringify(sample))) samples.push(sample);
+}
+
+export function readEvidence(value: unknown, window?: EvidenceWindow): Evidence {
+  const supplement = window?.run === undefined ? undefined : { ...window, run: window.run };
   const backlog: ({ run: string } & BacklogSample)[] = [];
   let failedBacklogAt = -1;
+  let invalidBacklogRead = false;
+  let invalidRecoveryRead = false;
   const terminal: ({ run: string } & RecoverySample)[] = [];
-  for (const row of completeRows(value)) {
-    if (typeof row.content !== 'string') throw new Error('Missing refund observation content');
-    const body = row.content.replace(/^\S+ (?:stdout|stderr) F /, '').trim();
-    let entry: Record<string, unknown>;
-    try { entry = record(JSON.parse(body)); }
-    catch { throw new Error('Malformed refund observation'); }
-    if (entry.scope !== refundScope) throw new Error('Unexpected refund observation scope');
-    const at = second(row.__time__);
-    if (entry.event === 'merchant_refund_backlog') {
-      if (supplement) {
-        if (!name(entry.run_id)) throw new Error('Unidentified backlog batch in supplemental window');
-        if (fingerprint(entry.run_id) !== supplement.run) continue;
-      }
-      if (entry.outcome === 'failed') {
-        if (supplement) return { backlog: [], unavailable: 'invalid-or-incomplete-source' };
-        failedBacklogAt = Math.max(at, failedBacklogAt);
+  for (const valueRow of completeRows(value)) {
+    let recoveryRow = false;
+    let unrelatedSupplement = false;
+    try {
+      const row = logRow(valueRow);
+      const at = second(row.__time__);
+      if (window && (at < window.from || at >= window.through)) {
+        if (supplement) throw new Error('Out-of-window refund supplement');
         continue;
       }
-      if (!oneOf(entry.channel, channels) || entry.outcome !== 'completed' || !name(entry.run_id)) {
-        throw new Error('Unexpected refund backlog observation');
-      }
-      const sample = { run: entry.run_id, channel: entry.channel, at, pending: second(entry.pending),
-        queryable: second(entry.queryable), missing: second(entry.missing_channel_identity), oldestSeconds: second(entry.oldest_age_seconds) };
-      if (supplement && !freshBacklog(sample, supplement.through, supplement.from, supplement.through)) {
-        return { backlog: [], unavailable: 'invalid-or-incomplete-source' };
-      }
-      backlog.push(sample);
-    } else if (entry.event === 'merchant_refund_recovery') {
-      if (supplement || entry.outcome === 'started') continue;
-      if (!oneOf(entry.outcome, recoveryOutcomes) || !name(entry.run_id)) throw new Error('Unexpected refund recovery outcome');
-      terminal.push({ run: entry.run_id, at, outcome: entry.outcome, queryErrors: second(entry.query_errors), deferred: second(entry.deferred) });
-    } else throw new Error('Unexpected refund observation event');
-  }
-  const recent = backlog.reduce<typeof backlog[number] | undefined>((latest, value) => !latest || value.at > latest.at ? value : latest, undefined);
-  const accepted = new Map<Channel, BacklogSample>();
-  const conflicts = new Set<Channel>();
-  if (recent && backlog.some(sample => sample.at === recent.at && sample.run !== recent.run)) {
-    return { backlog: [], unavailable: 'invalid-or-incomplete-source' };
-  }
-  if (recent && recent.at > failedBacklogAt) {
-    for (const { run, ...sample } of backlog) {
-      if (run !== recent.run || sample.at <= failedBacklogAt) continue;
-      const prior = accepted.get(sample.channel);
-      if (!prior || sample.at > prior.at) {
-        accepted.set(sample.channel, sample);
-        conflicts.delete(sample.channel);
-      } else if (sample.at === prior.at && JSON.stringify(sample) !== JSON.stringify(prior)) {
-        conflicts.add(sample.channel);
-      }
+      if (typeof row.content !== 'string') throw new Error('Missing refund observation content');
+      const body = row.content.replace(/^\S+ (?:stdout|stderr) F /, '').trim();
+      let entry: Record<string, unknown>;
+      try { entry = record(JSON.parse(body)); }
+      catch { throw new Error('Malformed refund observation'); }
+      if (entry.scope !== refundScope) throw new Error('Unexpected refund observation scope');
+      if (entry.event === 'merchant_refund_backlog') {
+        const run = name(entry.run_id) ? fingerprint(entry.run_id) : undefined;
+        unrelatedSupplement = Boolean(supplement && run && run !== supplement.run);
+        if (entry.outcome === 'failed') {
+          if (!supplement) failedBacklogAt = Math.max(at, failedBacklogAt);
+          else if (!unrelatedSupplement) invalidBacklogRead = true;
+          continue;
+        }
+        if (!oneOf(entry.channel, channels) || entry.outcome !== 'completed' || !run) {
+          throw new Error('Unexpected refund backlog observation');
+        }
+        const sample = { run, channel: entry.channel, at, pending: second(entry.pending),
+          queryable: second(entry.queryable), missing: second(entry.missing_channel_identity), oldestSeconds: second(entry.oldest_age_seconds) };
+        if (supplement ? !freshBacklog(sample, supplement.through, supplement.from, supplement.through) : !validBacklog(sample)) {
+          throw new Error('Invalid refund backlog counters');
+        }
+        backlog.push(sample);
+      } else if (entry.event === 'merchant_refund_recovery') {
+        recoveryRow = true;
+        if (entry.outcome === 'started') continue;
+        if (!oneOf(entry.outcome, recoveryOutcomes) || !name(entry.run_id)) throw new Error('Unexpected refund recovery outcome');
+        const queryErrors = second(entry.query_errors);
+        const queryErrorsByChannel = readChannelErrors(entry.query_errors_by_channel, queryErrors);
+        terminal.push({ run: fingerprint(entry.run_id), at, outcome: entry.outcome, queryErrors, deferred: second(entry.deferred),
+          ...(queryErrorsByChannel && { queryErrorsByChannel }) });
+      } else throw new Error('Unexpected refund observation event');
+    } catch {
+      if (recoveryRow) invalidRecoveryRead = true;
+      else if (!unrelatedSupplement) invalidBacklogRead = true;
     }
   }
+  const target = supplement ? backlog.filter(sample => sample.run === supplement.run) : backlog;
+  const recent = target.reduce<typeof backlog[number] | undefined>((latest, value) => !latest || value.at > latest.at ? value : latest, undefined);
+  const backlogBatches: BacklogBatches = {};
+  for (const { run, ...sample } of backlog) {
+    const batch = backlogBatches[run] ??= {};
+    batch[sample.channel] = mergeBacklogBatch(batch[sample.channel], sample);
+  }
+  for (const { run, ...sample } of backlog) {
+    const batch = backlogBatches[run]?.[sample.channel];
+    if (batch) retainSample(batch, sample);
+  }
+  const tiedBacklog = recent && target.some(sample => sample.at === recent.at && sample.run !== recent.run);
+  const selected = recent ? Object.values(backlogBatches[recent.run] ?? {}).filter(sample => sample.at > failedBacklogAt) : [];
   const latestTerminalAt = Math.max(-1, ...terminal.map(sample => sample.at));
   const recentTerminal = terminal.filter(sample => sample.at === latestTerminalAt);
   const terminalSample = recentTerminal[0];
-  const unambiguous = terminalSample && recentTerminal.every(sample => JSON.stringify(sample) === JSON.stringify(terminalSample));
-  if (conflicts.size) return { backlog: [], unavailable: 'invalid-or-incomplete-source' };
-  const batch = { backlog: [...accepted.values()], ...(recent && accepted.size > 0 && { backlogRun: fingerprint(recent.run) }) };
-  if (terminalSample && !unambiguous) return { ...batch, unavailable: 'invalid-or-incomplete-source' };
-  if (!unambiguous) return batch;
-  const { run, ...recovery } = terminalSample;
-  return { ...batch, recovery, recoveryRun: fingerprint(run) };
+  const recoveryBatches: Record<string, RecoveryBatch> = {};
+  for (const { run, ...sample } of terminal) {
+    recoveryBatches[run] = mergeRecoveryBatch(recoveryBatches[run], sample);
+  }
+  for (const { run, ...sample } of terminal) {
+    const batch = recoveryBatches[run];
+    if (batch) retainSample(batch, sample);
+  }
+  const invalidBacklog = invalidBacklogRead || tiedBacklog || selected.some(sample => sample.disputed);
+  const batch: Evidence = invalidBacklog
+    ? { backlog: [], unavailable: 'invalid-or-incomplete-source' }
+    : { backlog: selected.map(batchSample), ...(recent && selected.length > 0 && { backlogRun: recent.run }) };
+  batch.backlogBatches = backlogBatches;
+  if (!supplement && invalidRecoveryRead) batch.unavailable = 'invalid-or-incomplete-source';
+  if (!terminalSample) return batch;
+  batch.recoveryBatches = recoveryBatches;
+  if (supplement) return batch;
+  const recoveryRun = terminalSample.run;
+  const outcome = recoveryBatches[recoveryRun]!;
+  if (outcome.disputed || recentTerminal.some(sample => sample.run !== terminalSample.run)) {
+    return { ...batch, unavailable: 'invalid-or-incomplete-source' };
+  }
+  return { ...batch, recovery: batchSample(outcome), recoveryRun };
 }
 
 export async function readSls(config: ObserverConfig, kind: 'evaluations' | 'evidence', from: number, to: number): Promise<string> {

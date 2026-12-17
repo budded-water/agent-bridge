@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { matterCard, normalizeMatterClick, type MatterClick } from './matter-card.js';
+import { matterCard, normalizeMatterClick, refundRecheckMinutes, type MatterClick } from './matter-card.js';
 import { mkdtemp, open, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { attachImages, contextText, mentionText, postRows } from './chat-images.
 import { MAX_CONTEXT_IMAGES, MAX_CONTEXT_MESSAGES, CONTEXT_WINDOW_MS } from './context-limits.js';
 import { naturalControl } from './ux.js';
 import { RECEIVED_EMOJI, type ReactionPort } from './feedback.js';
-import { markdownPost, notificationPost, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
+import { markdownPost, notificationPost, RefundCardRejected, ReplyTargetUnavailable, safeMentionText, VisualReplyRejected } from './reply.js';
 import { record, string, type IncomingMessage, type ContextPort, type Session, type Task, type ChatContext, type DeliveryOptions, type FileAttachment } from './types.js';
 import { approvalCard, normalizeApprovalClick, type ApprovalPresentation, type ApprovalView, type ApprovalClick, type CardResult } from './approval.js';
 import { taskCard, normalizeTaskRefresh, type TaskPresentation, type TaskRefreshClick } from './task-card.js';
@@ -125,11 +125,21 @@ function reactionGone(value: unknown): boolean {
 export const FEISHU_START_TIMEOUT_MS = 30_000;
 export const FEISHU_HANDSHAKE_TIMEOUT_MS = 10_000;
 
+// Documented IM send/reply refusals and platform request limits. A missing
+// source and an in-progress reply take separate paths.
+const rejectedRefundReplies = new Set([
+  230001, 230002, 230006, 230013, 230015, 230017, 230018, 230019, 230020,
+  230022, 230025, 230027, 230028, 230029, 230034, 230035, 230036, 230038,
+  230050, 230053, 230054, 230055, 230071, 230072, 230075, 230099, 230111, 232009,
+  99991400, 99991401, 99991403,
+]);
+const rejectedRefundPayloads = new Set([230001, 230002, 230022, 230025, 230028, 230054, 230055, 230099]);
+
 const silentLogger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
 export class Feishu implements ContextPort, ReactionPort {
   private client: lark.Client;
-  private readonly deliveryWindow = new AsyncLocalStorage<number | undefined>();
+  private readonly deliveryWindow = new AsyncLocalStorage<{ deadline?: number; recordRefundDispatch?: () => void }>();
   private socket: lark.WSClient;
   private enableGroups: boolean;
   private imageLimit: number;
@@ -148,11 +158,14 @@ export class Feishu implements ContextPort, ReactionPort {
     const sdkHttp = lark.defaultHttpInstance as unknown as SdkHttpInstance;
     const httpInstance: SdkHttpInstance = Object.create(sdkHttp);
     httpInstance.request = request => {
-      const deliverBefore = this.deliveryWindow.getStore();
-      if (deliverBefore === undefined) return sdkHttp.request(request);
+      const tracking = this.deliveryWindow.getStore();
+      if (!tracking || (tracking.deadline === undefined && !tracking.recordRefundDispatch)) return sdkHttp.request(request);
       // The SDK awaits tenant authentication before dispatch. Redirects would
       // allow the HTTP client to issue a second POST after this check.
-      assertDeliveryWindow(deliverBefore);
+      assertDeliveryWindow(tracking.deadline);
+      if (request.method === 'POST' && /\/open-apis\/im\/v1\/messages(?:\/[^/]+\/reply)?$/.test(request.url ?? '')) {
+        tracking.recordRefundDispatch?.();
+      }
       const bounded = { ...request, maxRedirects: 0 };
       return sdkHttp.request(bounded);
     };
@@ -214,6 +227,9 @@ export class Feishu implements ContextPort, ReactionPort {
                 if (click && cardAction && !this.closed) result = cardAction(click);
               }
             } catch { console.error('Card decision could not be confirmed'); }
+            if (matter?.recheck) return { toast: { type: result === 'rejected' ? 'warning' : 'info', content:
+              result === 'accepted' ? '已预约约 ' + refundRecheckMinutes + ' 分钟后复查。'
+                : result === 'duplicate' ? '这张卡片已预约过复查。' : '当前无法预约，请核对卡片或稍后再试。' } };
             return { toast: { type: result === 'rejected' ? 'warning' : 'info', content: result === 'rejected'
               ? '请求可能已处理、过期或尚未核实，请查看任务状态。' : visual ?
                 (result === 'duplicate' ? '此决定已记录，请查看卡片状态。' : '已记录本次决定，请查看卡片进度。')
@@ -248,27 +264,56 @@ export class Feishu implements ContextPort, ReactionPort {
       : options.taskView ? taskCard(options.taskView)
       : options.approval ? approvalCard(options.approval)
       : options.visualImages ? visualReceiptCard(text, options.visualImages, options.visualReview) : undefined;
-    const content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
+    let content = JSON.stringify(card ?? notificationPost(styled, options.mentions ?? []));
     const msg_type = card ? 'interactive' : 'post';
     const { replyTo, deliverBefore } = options;
-    if (replyTo) {
-      assertDeliveryWindow(deliverBefore);
-      const response = await this.deliveryWindow.run(deliverBefore, () =>
+    const refundCard = options.matterCard?.source === 'sls-refund';
+    const refundRecheck = Boolean(replyTo && refundCard);
+    const checkRefundRejection = (code?: number) => {
+      // Explicit provider refusals prove that this attempt did not deliver a card.
+      if (refundCard && code !== undefined && rejectedRefundReplies.has(code)) {
+        throw new RefundCardRejected(code, rejectedRefundPayloads.has(code));
+      }
+    };
+    if (replyTo && !(refundRecheck && options.refundStandalone)) {
+      const attempt = options.prepareRefundDeliveryAttempt?.();
+      const deadline = attempt?.deliverBefore ?? deliverBefore;
+      assertDeliveryWindow(deadline);
+      const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
         this.client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type, content, uuid: idempotencyKey } })).catch(error => {
         const code = Number(record(record(record(error).response).data).code ?? record(error).code);
+        checkRefundRejection(code);
         if ([230011,230110].includes(code) || (options.visualImages && code === 230028)) return {code,data:undefined};
         throw error;
       });
-      if (response.code === 0) return response.data?.message_id;
+      if (response.code === 0) {
+        if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
+        return response.data?.message_id;
+      }
+      checkRefundRejection(response.code);
       if (options.visualImages && response.code === 230028) throw new VisualReplyRejected('Feishu explicitly denied visual receipt content');
       // Only explicit recalled/deleted responses permit changing endpoints; uncertain errors retry the original UUID.
-      if (![230011,230110].includes(response.code ?? -1)) throw new Error('Feishu rejected message delivery');
+      if (response.code !== 230011 && response.code !== 230110) throw new Error('Feishu rejected message delivery');
       if (options.visualImages) throw new ReplyTargetUnavailable('Original visual receipt message is unavailable');
+      if (options.matterCard?.source === 'sls-refund') {
+        if (attempt?.earlierUnconfirmed) throw new RefundCardRejected(response.code, true);
+        options.persistRefundStandalone?.(response.code);
+      }
     }
-    assertDeliveryWindow(deliverBefore);
-    const response = await this.deliveryWindow.run(deliverBefore, () =>
-      this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }));
+    if (refundRecheck && options.matterCard) {
+      content = JSON.stringify(matterCard(options.matterCard, '原告警消息已撤回或删除，这份结果仍归入原事项。'));
+    }
+    const deadline = options.prepareRefundDeliveryAttempt?.().deliverBefore ?? deliverBefore;
+    assertDeliveryWindow(deadline);
+    const response = await this.deliveryWindow.run({ deadline, recordRefundDispatch: options.recordRefundDeliveryDispatch }, () =>
+      this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type, content, uuid: idempotencyKey } }))
+      .catch(error => {
+        checkRefundRejection(Number(record(record(record(error).response).data).code ?? record(error).code));
+        throw error;
+      });
+    checkRefundRejection(response.code);
     if (response.code !== 0) throw new Error('Feishu rejected message delivery');
+    if (refundCard && !response.data?.message_id) throw new Error('Feishu did not confirm the refund card message identity');
     return response.data?.message_id;
   }
 

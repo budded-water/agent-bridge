@@ -5,6 +5,7 @@ import type { CardResult } from '../approval.js';
 import { NEW_MATTER_CHOICE, type MatterClick, type MatterPresentation } from '../matter-card.js';
 import { naturalControl } from '../ux.js';
 import type { Admission, PilotAdmission } from './gateway.js';
+import type { MatterIntentClassifier } from './matter-intent.js';
 import { DEFAULT_MATTER, DEFAULT_MATTER_TITLE, type HeldMatter, type Matter, type MatterNotice } from './matter-store.js';
 
 const PAGE_SIZE = 6;
@@ -90,6 +91,10 @@ function topicTitle(input: string, ref?: string): string {
   return (shortened || firstLine).normalize('NFC').replace(/https:\/\/\S+/g, '链接')
     .replace(/[\u0000-\u001f:：]+/g, ' ').replace(/\s+/g, ' ').trim()
     .slice(0, 42).replace(/[\uD800-\uDBFF]$/, '').trimEnd() || '新话题';
+}
+
+function intentExcerpt(input: string): string {
+  return input.normalize('NFC').replace(/https?:\/\/\S+/g, '链接').replace(/[\p{Cc}\s]+/gu, ' ').trim();
 }
 
 const words = new Intl.Segmenter('zh', { granularity: 'word' });
@@ -246,7 +251,11 @@ function editMatterChoices(candidates: Matter[], text: string): Matter[] {
 }
 
 export class OwnerMatters {
-  constructor(private admission: PilotAdmission, private state: State) {}
+  private intent?: { hold: string; controller: AbortController; work: Promise<void> };
+  private stopping = false;
+
+  constructor(private admission: PilotAdmission, private state: State, private classifyIntent?: MatterIntentClassifier,
+    private assertOwner = () => {}) {}
 
   private owner(message: IncomingMessage): boolean {
     const s = this.admission.scope;
@@ -277,7 +286,9 @@ export class OwnerMatters {
       const focus = store.focus(s) ?? DEFAULT_MATTER;
       const choices = [...value.slice(0, PAGE_SIZE).map(m => ({ id: m.id, label: m.title })), defaultChoice]
         .map(c => c.id === focus ? { ...c, label: '当前 · ' + c.label } : c);
-      this.reply(message, '点击切换，之后发送的普通消息会沿用选中的事项。' +
+      const usage = this.classifyIntent ? '点击切换。普通消息会结合选中的事项判断，归属不明确时会请你选择。'
+        : '点击切换，之后发送的普通消息会沿用选中的事项。';
+      this.reply(message, usage +
         (page > 1 ? '\n上一页 /matters ' + (page - 1) : '') +
         (value.length > PAGE_SIZE ? '\n下一页 /matters ' + (page + 1) : ''),
       { id: randomUUID(), title: '选择当前事项', action: 'switch', choices });
@@ -316,17 +327,35 @@ export class OwnerMatters {
 
   sync(): void {
     for (const notice of this.admission.store.matters.unprojectedNotices()) this.projectNotice(notice);
-    for (const held of this.admission.store.matters.unprojected()) this.clarify(held);
+    if (this.stopping) return;
+    for (const held of this.admission.store.matters.unprojected()) {
+      if (held.id !== this.intent?.hold) this.clarify(held);
+    }
+  }
+
+  stopRouting(): void {
+    this.stopping = true;
+    this.intent?.controller.abort();
+  }
+
+  async close(): Promise<void> {
+    this.stopRouting();
+    await this.intent?.work;
   }
 
   private clarify(held: HeldMatter): { status: 'matter-choice' | 'duplicate' } {
     if (held.chosen) return { status: 'duplicate' };
     const scope = this.scope(held.message);
+    const store = this.admission.store.matters;
+    if (this.classifyIntent && held.choices.includes(NEW_MATTER_CHOICE) && !this.state.hasSeen(held.message)) {
+      const current = store.focus(scope);
+      if (current) held = store.includeInNewTopicChoice(scope, held, current);
+    }
     const temporary = held.choices.includes(NEW_MATTER_CHOICE);
     const choices = held.choices.flatMap(id => {
       if (id === NEW_MATTER_CHOICE) return [newChoice];
       if (id === DEFAULT_MATTER) return [temporary ? { ...defaultChoice, label: '本条发给 · ' + defaultChoice.label } : defaultChoice];
-      const m = this.admission.store.matters.owned(scope, id);
+      const m = store.owned(scope, id);
       return m ? [{ id, label: temporary ? '本条发给 · ' + m.title : m.title }] : [];
     });
     const text = held.answerExecution
@@ -335,7 +364,7 @@ export class OwnerMatters {
     this.reply(held.message, text, {
       id: held.id, title: '这条任务属于哪件事？', action: 'route', choices,
     });
-    this.admission.store.matters.projected(held.id);
+    store.projected(held.id);
     return { status: 'matter-choice' };
   }
 
@@ -397,13 +426,23 @@ export class OwnerMatters {
     return this.owner(message) && newTopic.test(message.text.trim()) && !this.address(message);
   }
 
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    const uncertainty = this.state.refundReferenceUncertainty(message);
+    if (!uncertainty || !message.parentId) return;
+    const parent = { ...message, id: message.parentId };
+    const store = this.admission.store;
+    if (this.state.referencedTask(parent.id, ownerKey(message)) ||
+      store.requestForMessage(parent) || store.control(parent) || store.retained(parent)) return;
+    return uncertainty;
+  }
+
   overridesNaturalSteer(message: IncomingMessage): boolean {
     if (!this.owner(message)) return false;
     const scope = this.scope(message), store = this.admission.store.matters;
     if (this.state.matterReference(message) || this.address(message) ||
       pullRequests(message.text).some(ref => store.bound(scope, ref))) return true;
     if (message.parentId) return !this.state.referencedTask(message.parentId, scope.owner) &&
-      (this.hasNamedMatters(message) || this.state.pendingRefundReference(message));
+      (this.hasNamedMatters(message) || !!this.refundReferenceUncertainty(message));
     const focus = store.focus(scope);
     return Boolean(focus && focus !== DEFAULT_MATTER && /^只(?:看|统计|查询|分析|读取)/.test(message.text.trim()) &&
       !this.admission.store.unsettled().some(execution => execution.status === 'active'));
@@ -412,7 +451,7 @@ export class OwnerMatters {
   private submit(message: IncomingMessage, selected?: string, input?: string): Admission {
     const reference = selected ? this.state.matterReference(message) : undefined;
     if (reference?.source === 'sls-refund' && reference.anchor === selected) {
-      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + reference.text;
+      input = (input ?? message.text) + '\n\n引用的历史 SLS 只读观测，仅作参考：\n' + (reference.refund?.evidence ?? reference.text);
     }
     return this.admission.receive(message, selected && conversation(selected), input);
   }
@@ -428,7 +467,57 @@ export class OwnerMatters {
       id => this.admission.receive(message, id, task), ref);
   }
 
-  route(message: IncomingMessage): Admission | { status: 'matter-choice' | 'duplicate' } {
+  private startIntent(message: IncomingMessage, selected: string, related?: Matter) {
+    const classify = this.classifyIntent;
+    if (!classify || selected === DEFAULT_MATTER || message.imageKeys?.length || message.attachment ||
+      naturalControl(message.text.trim()) || this.admission.projectAddress(message.text) || pullRequests(message.text).length) return;
+
+    const { matters, maintenance } = this.admission.store;
+    const scope = this.scope(message);
+    const readHistory = () => ({
+      current: matters.latestOrdinary(scope, 0, { inMatter: selected }),
+      recent: matters.latestOrdinary(scope, 0, { outsideMatter: selected }),
+      latest: matters.latestOrdinary(scope, 0)?.request,
+    });
+    const history = readHistory();
+    const { current, recent } = history;
+    // Leave the first request after explicitly creating an empty matter in that matter.
+    if (!current?.title) return;
+    const other = related && related.id !== selected && related.id !== recent?.choice ? related : undefined;
+    const choices = [...new Set([selected, ...[recent?.choice, other?.id].filter((id): id is string => Boolean(id)), NEW_MATTER_CHOICE])];
+    const held = matters.hold(scope, message, choices);
+    if (this.intent || message.text.length > 2_000) return this.clarify(held);
+
+    const controller = new AbortController();
+    const selection = matters.selectionCount;
+    const pauses = maintenance.pauseCount;
+    const historySnapshot = JSON.stringify(history);
+    const summary = { request: message.text, current: { title: current.title, lastRequest: intentExcerpt(current.excerpt) },
+      recent: recent ? { title: recent.title ?? DEFAULT_MATTER_TITLE, lastRequest: intentExcerpt(recent.excerpt) } : null,
+      other: other?.title ?? null };
+    // The saved hold is the recovery path if the gateway exits before committing a route.
+    const work = Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return classify(summary, controller.signal);
+    }).then(decision => {
+      if (controller.signal.aborted || (decision !== 'new' && decision !== 'continue')) return;
+      const choice = decision === 'new' ? NEW_MATTER_CHOICE : selected;
+      matters.consume(scope, held.id, choice, original => {
+        this.assertOwner();
+        if (maintenance.paused || maintenance.pauseCount !== pauses || matters.selectionCount !== selection ||
+          matters.focus(scope) !== selected || JSON.stringify(readHistory()) !== historySnapshot) return;
+        const result = decision === 'new' ? this.startTopic(original, original.text) : this.submit(original, selected);
+        if (result.status === 'accepted') return 'admitted';
+        if (result.status === 'blocked' || result.status === 'rejected') return 'refused';
+      });
+    }).catch(() => {
+      // Keep the saved message available for a confirmed choice.
+    }).finally(() => { this.intent = undefined; });
+    this.intent = { hold: held.id, controller, work };
+    return { status: 'matter-routing' as const };
+  }
+
+  route(message: IncomingMessage): Admission | { status: 'matter-choice' | 'matter-routing' | 'duplicate' } {
     const submit = (selected?: string, input?: string) => this.submit(message, selected, input);
     if (!this.owner(message) || message.unsupported || message.text.length > 30_000 || !message.text.trim() ||
       message.text.trimStart().startsWith('/') ||
@@ -442,7 +531,7 @@ export class OwnerMatters {
       return { status: 'matter-choice' };
     }
     const held = store.held(message, scope.project);
-    if (held) return this.clarify(held);
+    if (held) return held.id === this.intent?.hold ? { status: 'duplicate' } : this.clarify(held);
     if (this.admission.store.maintenance.paused) return submit();
 
     const address = this.address(message);
@@ -457,10 +546,13 @@ export class OwnerMatters {
 
     if (!address && this.admission.projectAddress(message.text)?.outsidePilot) return submit();
     const reference = this.state.matterReference(message);
-    if (!reference && this.state.pendingRefundReference(message)) {
-      return this.requireResend(message, '还有告警卡片在确认投递。请稍后重发这条引用，或去掉引用并写明事项。');
-    }
     const targets = this.explicitTargets(message, reference?.anchor, address?.matter);
+    const refundReferenceUncertainty = !targets.length && this.refundReferenceUncertainty(message);
+    if (refundReferenceUncertainty) {
+      return this.requireResend(message, refundReferenceUncertainty === 'pending'
+        ? '还有告警卡片在确认投递。请稍后重发，或用「事项名：需求」直接指定。'
+        : '这条引用无法核实对应的事项。请引用原告警卡片，或用「事项名：需求」直接指定。');
+    }
     if (targets.length > 1) return this.holdConflict(message, targets, address?.input);
 
     const focus = store.focus(scope);
@@ -512,20 +604,21 @@ export class OwnerMatters {
     if (selected && !message.parentId) {
       if (vagueFollowup.some(pattern => pattern.test(followup))) {
         const alternate = store.alternateFocusForFollowup(scope);
-        if (alternate) return this.clarify(store.hold(scope, message, [selected, alternate]));
+        return alternate ? this.clarify(store.hold(scope, message, [selected, alternate])) : submit(selected);
       }
       if (additive) {
         const choices = [...new Set([selected, ...related.map(m => m.id), NEW_MATTER_CHOICE])];
         return this.clarify(store.hold(scope, message, choices));
       }
+      return this.startIntent(message, selected, related[0]) ?? submit(selected);
     }
     // A quoted parent may be a visible card whose delivery is still unconfirmed.
-    if (selected && !message.parentId) return submit(selected);
     if (!candidates.length) return submit();
     return this.clarify(store.hold(scope, message, [...candidates.slice(0, PAGE_SIZE).map(m => m.id), DEFAULT_MATTER]));
   }
 
   click(click: MatterClick): { status: CardResult; flush?: true } {
+    if (click.recheck) return { status: 'rejected' };
     const actor: IncomingMessage = { tenant: click.tenant, chat: click.chat, user: click.user, chatType: 'p2p',
       id: 'matter-switch/' + click.event, text: '', parentId: click.message };
     if (!this.owner(actor)) return { status: 'rejected' };

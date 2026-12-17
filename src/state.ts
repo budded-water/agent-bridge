@@ -23,6 +23,7 @@ export interface Delivery {
   attempts: number;
   next: number;
   replyTo?: string;
+  refundStandalone?: number;
   mentions?: string | null;
   taskId?: string;
   final?: number;
@@ -37,7 +38,8 @@ export interface Delivery {
 }
 
 // Keep automatic retries inside Feishu's one-hour message UUID window.
-const visualDeliveryWindowMs = 55 * 60_000;
+const feishuMessageDeliveryWindowMs = 55 * 60_000;
+const refundAttemptNotStarted = -1;
 
 type VisualReceiptFailure = 'target-unavailable' | 'content-rejected' | 'delivery-unconfirmed';
 
@@ -61,6 +63,10 @@ export class State {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS migration_reconciliations (task TEXT PRIMARY KEY, reference TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS seen (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE IF NOT EXISTS pending_personal_queue (
+          tenant TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL,
+          PRIMARY KEY (tenant,id)
+        );
         CREATE TABLE IF NOT EXISTS sessions (
           id TEXT PRIMARY KEY, owner TEXT, tenant TEXT, user TEXT, chat TEXT,
           project TEXT, directory TEXT, thread TEXT
@@ -104,6 +110,16 @@ export class State {
       `);
       if (!(this.db.prepare('PRAGMA table_info(selections)').all() as { name: string }[]).some(column => column.name === 'revision')) this.db.exec('ALTER TABLE selections ADD COLUMN revision INTEGER DEFAULT 0');
       if (!(this.db.prepare('PRAGMA table_info(routing)').all() as { name: string }[]).some(column => column.name === 'source')) this.db.exec('ALTER TABLE routing ADD COLUMN source TEXT');
+      const matterCardColumns = this.db.prepare('PRAGMA table_info(matter_cards)').all() as { name: string }[];
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_error')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_error INTEGER');
+      }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_unconfirmed')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_unconfirmed INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!matterCardColumns.some(column => column.name === 'refund_delivery_expired_at')) {
+        this.db.exec('ALTER TABLE matter_cards ADD COLUMN refund_delivery_expired_at INTEGER');
+      }
       const taskColumns = this.db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[];
       if (!taskColumns.some(column => column.name === 'source')) this.db.exec('ALTER TABLE tasks ADD COLUMN source TEXT');
       if (!taskColumns.some(column => column.name === 'routed')) this.db.exec('ALTER TABLE tasks ADD COLUMN routed INTEGER DEFAULT 0');
@@ -112,6 +128,23 @@ export class State {
       if (!taskColumns.some(column => column.name === 'routing_origin')) this.db.exec('ALTER TABLE tasks ADD COLUMN routing_origin TEXT');
       const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
       if (!outboxColumns.some(column => column.name === 'task')) this.db.exec('ALTER TABLE outbox ADD COLUMN task TEXT');
+      const hasRefundAttemptWindow = outboxColumns.some(column => column.name === 'refund_attempt_started');
+      this.transaction(() => {
+        // A zero value identifies a card enqueued by a gateway without send-window tracking.
+        if (outboxColumns.some(column => column.name === 'matter_card') &&
+          this.db.prepare(`SELECT 1 FROM outbox WHERE json_extract(matter_card,'$.source')='sls-refund'
+            ${hasRefundAttemptWindow ? 'AND refund_attempt_started=0' : ''} LIMIT 1`).get()) {
+          throw new Error('Drain queued refund cards with the previous gateway before upgrading');
+        }
+        if (!hasRefundAttemptWindow) this.db.exec('ALTER TABLE outbox ADD COLUMN refund_attempt_started INTEGER NOT NULL DEFAULT 0');
+        if (!outboxColumns.some(column => column.name === 'refund_retry_started')) {
+          this.db.exec(`ALTER TABLE outbox ADD COLUMN refund_retry_started INTEGER NOT NULL DEFAULT 0;
+            UPDATE outbox SET refund_retry_started=refund_attempt_started WHERE refund_attempt_started>0;`);
+        }
+      });
+      if (!outboxColumns.some(column => column.name === 'refund_reply_standalone')) {
+        this.db.exec('ALTER TABLE outbox ADD COLUMN refund_reply_standalone INTEGER NOT NULL DEFAULT 0');
+      }
       for (const [name, definition] of Object.entries({ reply_to: 'TEXT', mentions: 'TEXT', response_task: 'TEXT', final: 'INTEGER DEFAULT 0', prompt_id: 'TEXT', approval: 'TEXT', update_message: 'TEXT', approval_view: 'TEXT', task_view: 'TEXT', review_card: 'TEXT', matter_card: 'TEXT', visual_images: 'TEXT', visual_expires: 'INTEGER', ordinary_answer: 'INTEGER NOT NULL DEFAULT 0' })) {
         if (!outboxColumns.some(column => column.name === name)) this.db.exec(`ALTER TABLE outbox ADD COLUMN ${name} ${definition}`);
       }
@@ -140,6 +173,7 @@ export class State {
       outbox: count('SELECT COUNT(*) AS n FROM outbox WHERE NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=outbox.id)') + this.cardChanges(Date.now()).length + this.visualReviews.outstanding(),
       reactions: count('SELECT COUNT(*) AS n FROM feedback'),
       clarifications: count('SELECT COUNT(*) AS n FROM routing WHERE pending IS NOT NULL'),
+      personalQueue: count('SELECT COUNT(*) AS n FROM pending_personal_queue'),
     };
   }
 
@@ -303,7 +337,7 @@ export class State {
       this.db.prepare('INSERT INTO projected_control_notices VALUES (?,?,?)').run(origin, 'observed', id);
       this.db.prepare('INSERT INTO projected_deliveries VALUES (?,?,0)').run(id, request.execution);
       if (receipt.binding) this.visualReviews.register(id, request.message, this.redact(receipt.body), receipt.binding);
-      const deadline = Date.now() + visualDeliveryWindowMs;
+      const deadline = Date.now() + feishuMessageDeliveryWindowMs;
       this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_images,visual_expires) VALUES (?,?,?,?,?,1,?,?)')
         .run(id, request.message.chat, this.redact(receipt.body), request.message.id, request.execution, JSON.stringify(images), deadline);
       return { delivery: id, status: 'registered' };
@@ -335,7 +369,7 @@ export class State {
     this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,response_task,ordinary_answer,visual_expires) VALUES (?,?,?,?,?,1,?)')
       .run(id, notice.chat, `已合并 · ${notice.repository} PR #${notice.pullRequest} · ${notice.mergeCommit.slice(0, 12)}
 接下来要部署或发版吗？`,
-        notice.message, source.execution, Date.now() + visualDeliveryWindowMs);
+        notice.message, source.execution, Date.now() + feishuMessageDeliveryWindowMs);
   }
 
   saveVisualImages(delivery: string, images: VisualImage[]): void {
@@ -409,6 +443,28 @@ export class State {
   }
   seen(message: Pick<IncomingMessage, 'tenant' | 'id'>): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM seen WHERE tenant=? AND id=?').get(message.tenant, message.id));
+  }
+
+  reservePersonalQueue(message: IncomingMessage, alias: string): boolean {
+    return this.transaction(() => {
+      if (!this.remember(message)) return false;
+      this.db.prepare('INSERT INTO pending_personal_queue VALUES (?,?,?,?,?)').run(message.tenant, message.id, message.user, message.chat, alias);
+      this.send(message.chat, `Codex 会话 · ${alias}\nZhe 已收到排队请求，等待 Codex 确认。`, { replyTo: message.id });
+      return true;
+    });
+  }
+
+  personalQueuePending(tenant: string, user: string, chat: string): { id: string; alias: string }[] {
+    return this.db.prepare('SELECT id, alias FROM pending_personal_queue WHERE tenant=? AND user=? AND chat=? ORDER BY rowid')
+      .all(tenant, user, chat) as { id: string; alias: string }[];
+  }
+
+  finishPersonalQueue(message: Pick<IncomingMessage, 'tenant' | 'id' | 'user' | 'chat'>, text: string): void {
+    this.transaction(() => {
+      const removed = this.db.prepare('DELETE FROM pending_personal_queue WHERE tenant=? AND id=? AND user=? AND chat=?')
+        .run(message.tenant, message.id, message.user, message.chat);
+      if (removed.changes) this.send(message.chat, text, { replyTo: message.id });
+    });
   }
 
   selected(message: IncomingMessage): Session | undefined {
@@ -613,8 +669,8 @@ export class State {
       if (p.chat !== chat) throw Error('Matter presentation target differs');
       const insert = () => {
         const id = randomUUID();
-        this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,matter_card) VALUES (?,?,?,?,?)')
-          .run(id, chat, p.text, options.replyTo ?? null, JSON.stringify(p));
+        this.db.prepare('INSERT INTO outbox(id,chat,body,reply_to,matter_card,refund_attempt_started) VALUES (?,?,?,?,?,?)')
+          .run(id, chat, p.text, options.replyTo ?? null, JSON.stringify(p), p.source === 'sls-refund' ? refundAttemptNotStarted : 0);
         this.db.prepare('INSERT INTO matter_cards(id,delivery,payload) VALUES (?,?,?)').run(p.id, id, JSON.stringify(p));
       };
       if (this.db.isTransaction) insert(); else this.transaction(insert);
@@ -682,23 +738,27 @@ export class State {
     return p?.id === click.id && p.choices.some(c => c.id === click.choice) ? p : undefined;
   }
 
-  enqueueRefundMatter(card: MatterPresentation): void {
+  enqueueRefundMatter(card: MatterPresentation, replyTo?: string): void {
     if (card.source !== 'sls-refund') throw Error('Expected refund incident card');
     this.transaction(() => {
       const row = this.db.prepare('SELECT payload FROM matter_cards WHERE id=?').get(card.id) as { payload: string } | undefined;
-      if (!row) return this.send(card.chat, card.text, { matterCard: card });
+      if (!row) return this.send(card.chat, card.text, { matterCard: card, replyTo });
       const previous = parseMatterPresentation(JSON.parse(row.payload));
       if (previous.source !== card.source || previous.anchor !== card.anchor || previous.tenant !== card.tenant ||
         previous.user !== card.user || previous.chat !== card.chat) throw Error('Refund card identity conflicts');
     });
   }
 
-  pendingRefundReference(message: IncomingMessage): boolean {
-    if (!message.parentId) return false;
-    return Boolean(this.db.prepare(`SELECT 1 FROM matter_cards WHERE message IS NULL
-      AND json_extract(payload,'$.source')='sls-refund' AND json_extract(payload,'$.tenant')=?
-      AND json_extract(payload,'$.user')=? AND json_extract(payload,'$.chat')=? LIMIT 1`)
-      .get(message.tenant, message.user, message.chat));
+  refundReferenceUncertainty(message: IncomingMessage): 'pending' | 'settled' | undefined {
+    if (!message.parentId || this.hasSeen({ tenant: message.tenant, id: message.parentId }) ||
+      this.confirmedMatter(message.parentId, message)) return;
+    const row = this.db.prepare(`SELECT CASE WHEN o.id IS NULL THEN 'settled' ELSE 'pending' END AS status
+      FROM matter_cards m LEFT JOIN outbox o ON o.id=m.delivery WHERE m.message IS NULL
+      AND (m.refund_delivery_unconfirmed=1 OR o.refund_attempt_started>0)
+      AND json_extract(m.payload,'$.source')='sls-refund' AND json_extract(m.payload,'$.tenant')=?
+      AND json_extract(m.payload,'$.user')=? AND json_extract(m.payload,'$.chat')=?
+      ORDER BY o.id IS NULL LIMIT 1`).get(message.tenant, message.user, message.chat) as { status: 'pending' | 'settled' } | undefined;
+    return row?.status;
   }
 
   matterReference(message: IncomingMessage): MatterPresentation | undefined {
@@ -768,21 +828,26 @@ export class State {
 
   pending(now = Date.now(), visual = false): Delivery[] {
     if (visual) this.expireVisualDeliveries(now);
+    else this.expireRefundDeliveries(now);
     this.queueCardUpdates(Date.now());
     // A delayed status must never appear after its task has finished.
     this.db.prepare(`DELETE FROM outbox WHERE task IS NOT NULL AND task IN
       (SELECT id FROM tasks WHERE status NOT IN ('queued','running'))`).run();
     this.db.prepare(`DELETE FROM outbox WHERE prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?))`).run(Date.now());
-    // Visual supplements wait for earlier ordinary messages. Retrying a
-    // supplement cannot delay an ordinary reply or native prompt.
-    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo, mentions, response_task AS taskId, final, approval,
+    // Refund cards preserve incident order while ordinary chat delivery can proceed.
+    const rows = this.db.prepare(`SELECT id, chat, body, attempts, next, reply_to AS replyTo,
+      refund_reply_standalone AS refundStandalone, mentions, response_task AS taskId, final, approval,
       update_message AS updateMessage,approval_view AS approvalView,task_view AS taskView, review_card AS reviewCard, matter_card AS matterCard,
       visual_images AS visualImages, visual_expires AS visualExpires FROM outbox AS current WHERE next<=?
       AND (current.visual_images IS NOT NULL OR current.visual_expires IS NOT NULL)=?
       AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=current.id)
       AND NOT EXISTS (SELECT 1 FROM outbox AS previous WHERE previous.chat=current.chat AND previous.sequence<current.sequence
         AND NOT EXISTS (SELECT 1 FROM held_live_deliveries WHERE id=previous.id)
-        AND ((previous.visual_images IS NULL AND previous.visual_expires IS NULL) OR (? AND previous.next<=?)))
+        AND ((previous.visual_images IS NULL AND previous.visual_expires IS NULL
+          AND (json_extract(previous.matter_card,'$.source') IS NOT 'sls-refund'
+            OR (json_extract(current.matter_card,'$.source')='sls-refund'
+              AND json_extract(previous.matter_card,'$.anchor')=json_extract(current.matter_card,'$.anchor'))))
+          OR (? AND previous.next<=?)))
       ORDER BY sequence LIMIT 20`).all(now, Number(visual), Number(visual), now) as unknown as (Omit<Delivery, 'approval' | 'taskView' | 'visualImages'> & { approval: string | null; taskView: string | null; visualImages: string | null })[];
     return rows.map(row => ({ ...row, approval: row.approval ? parseApproval(JSON.parse(row.approval)) : undefined,
       reviewCard: row.reviewCard ? parseReviewPresentation(JSON.parse(row.reviewCard as unknown as string)) : undefined, taskView: row.taskView ? parseTaskPresentation(JSON.parse(row.taskView)) : undefined,
@@ -908,11 +973,62 @@ export class State {
     return { task: row.task, target: p.target, message: cardMessage(click, p), prompt: p.prompt };
   }
 
-  retry(delivery: Delivery): void {
+  prepareRefundDeliveryAttempt(delivery: string): { earlierUnconfirmed: boolean; deliverBefore?: number } {
+    const row = this.db.prepare('SELECT refund_attempt_started AS attempt,refund_retry_started AS started FROM outbox WHERE id=?')
+      .get(delivery) as { attempt: number; started: number } | undefined;
+    if (!row) throw new Error('Refund card delivery is no longer queued');
+    return { earlierUnconfirmed: row.attempt > 0, deliverBefore: row.started ? row.started + feishuMessageDeliveryWindowMs : undefined };
+  }
+
+  recordRefundDeliveryDispatch(delivery: string): void {
+    const now = Date.now();
+    const marked = this.db.prepare(`UPDATE outbox SET
+      refund_attempt_started=CASE WHEN refund_attempt_started>0 THEN refund_attempt_started ELSE ? END,
+      refund_retry_started=CASE WHEN refund_retry_started>0 THEN refund_retry_started ELSE ? END WHERE id=?`).run(now, now, delivery);
+    if (!marked.changes) throw new Error('Refund card delivery is no longer queued');
+  }
+
+  switchRefundReplyToStandalone(delivery: string, providerCode: number): void {
+    this.transaction(() => {
+      const marked = this.db.prepare('UPDATE outbox SET refund_reply_standalone=1,refund_attempt_started=? WHERE id=?')
+        .run(refundAttemptNotStarted, delivery);
+      if (!marked.changes) throw new Error('Refund recheck delivery is no longer queued');
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL').run(providerCode, delivery);
+    });
+  }
+
+  settleRefundDeliveryRefusal(delivery: string, providerCode: number, earlierUnconfirmed: boolean): void {
+    this.transaction(() => {
+      const recorded = this.db.prepare(`UPDATE matter_cards SET refund_delivery_error=?, refund_delivery_unconfirmed=?
+        WHERE delivery=? AND message IS NULL`).run(providerCode, Number(earlierUnconfirmed), delivery);
+      if (!recorded.changes) throw new Error('Refund recheck card is no longer queued');
+      this.db.prepare('DELETE FROM outbox WHERE id=?').run(delivery);
+    });
+  }
+
+  private expireRefundDeliveries(now: number): void {
+    const cutoff = now - feishuMessageDeliveryWindowMs;
+    const expired = 'SELECT id FROM outbox WHERE refund_retry_started>0 AND refund_retry_started<=?';
+    this.transaction(() => {
+      this.db.prepare(`UPDATE matter_cards SET refund_delivery_expired_at=?,
+        refund_delivery_unconfirmed=(SELECT refund_attempt_started>0 FROM outbox WHERE id=matter_cards.delivery)
+        WHERE delivery IN (${expired}) AND message IS NULL`).run(now, cutoff);
+      this.db.prepare(`DELETE FROM outbox WHERE id IN (${expired})`).run(cutoff);
+    });
+  }
+
+  retry(delivery: Delivery, refundRefusal?: { code: number; earlierUnconfirmed: boolean }): void {
     const attempts = delivery.attempts + 1;
-    this.db.prepare('UPDATE outbox SET attempts=?, next=? WHERE id=?').run(
-      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)), delivery.id,
-    );
+    const postpone = () => this.db.prepare(`UPDATE outbox SET attempts=?, next=?,
+      refund_attempt_started=CASE WHEN ? THEN ? ELSE refund_attempt_started END WHERE id=?`).run(
+      attempts, Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(attempts, 6)),
+      Number(refundRefusal?.earlierUnconfirmed === false), refundAttemptNotStarted, delivery.id);
+    if (!refundRefusal) { postpone(); return; }
+    this.transaction(() => {
+      this.db.prepare('UPDATE matter_cards SET refund_delivery_error=? WHERE delivery=? AND message IS NULL')
+        .run(refundRefusal.code, delivery.id);
+      postpone();
+    });
   }
 
   reviewCard(click: ReviewClick): ReviewPresentation | undefined {

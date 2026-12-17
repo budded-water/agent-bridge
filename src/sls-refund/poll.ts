@@ -1,32 +1,42 @@
-import { freshBacklog, type BacklogSupplement, type DueSample, type RefundObserver, type Evidence } from './observer.js';
-import { readEvaluations, readEvidence, readSls, type ObserverConfig } from './sls-source.js';
+import { backlogSupplementSeconds, evidenceMaxAgeSeconds, freshBacklog, type BacklogSupplement, type DueSample,
+  type RefundObserver, type Evidence } from './observer.js';
+import { readEvaluations, readEvidence, readSls, type EvidenceWindow, type ObserverConfig } from './sls-source.js';
 
 const overlapSeconds = 120;
 const maxCatchupSeconds = 15 * 60;
-const diagnosticSeconds = 15;
 export const logDelaySeconds = 60;
 
-export function evidenceFrom(value: unknown): Evidence {
+export function evidenceFrom(value: unknown, window?: EvidenceWindow): Evidence {
   if (value === undefined) return { backlog: [] };
-  try { return readEvidence(value); }
+  try { return readEvidence(value, window); }
   catch { return { backlog: [], unavailable: 'invalid-or-incomplete-source' }; }
 }
 
+export async function readRefundEvidence(config: ObserverConfig, from: number, through: number, read = readSls): Promise<Evidence> {
+  if (from >= through) return { backlog: [] };
+  try {
+    return evidenceFrom(await read(config, 'evidence', from, through), { from, through });
+  } catch {
+    return { backlog: [], unavailable: 'source-query-failed' };
+  }
+}
+
 async function readBacklogSupplement(evidence: Evidence, sample: DueSample, now: number, config: ObserverConfig,
-  read: typeof readSls, canContinue: () => boolean): Promise<BacklogSupplement | undefined> {
+  read: typeof readSls, canContinue: () => boolean): Promise<Pick<Evidence, 'backlogSupplement' | 'supplementBacklogBatches' | 'supplementRecoveryBatches'> | undefined> {
   const [known] = evidence.backlog;
   const from = sample.evidenceThrough;
-  const through = Math.min(now, from + diagnosticSeconds);
+  const through = Math.min(now, from + backlogSupplementSeconds);
   if (sample.slot !== 2 || !evidence.backlogRun || evidence.backlog.length !== 1 || !known ||
     !freshBacklog(known, now, sample.firing + 1, from) || from >= through || !canContinue()) return;
   const channel = known.channel === 'wechat_pay' ? 'alipay' : 'wechat_pay';
   const target = { through, channel } as const;
   try {
     const extra = readEvidence(await read(config, 'evidence', from, through), { run: evidence.backlogRun, from, through });
-    if (extra.unavailable) return { ...target, status: 'unavailable' };
     const row = extra.backlog.find(row => row.channel === channel);
-    return row ? { ...target, status: 'matched', row } : { ...target, status: 'not-found' };
-  } catch { return { ...target, status: 'unavailable' }; }
+    const backlogSupplement: BacklogSupplement = extra.unavailable ? { ...target, status: 'unavailable' }
+      : row ? { ...target, status: 'matched', row } : { ...target, status: 'not-found' };
+    return { backlogSupplement, supplementBacklogBatches: extra.backlogBatches, supplementRecoveryBatches: extra.recoveryBatches };
+  } catch { return { backlogSupplement: { ...target, status: 'unavailable' } }; }
 }
 
 export async function pollRefundObserver(observer: RefundObserver, config: ObserverConfig,
@@ -56,14 +66,10 @@ export async function pollRefundObserver(observer: RefundObserver, config: Obser
   if (caughtUp && observer.notificationReadDue(to)) observer.finishNotificationReads(now);
   const sample = caughtUp ? observer.nextSample(now, true) : undefined;
   if (sample) {
-    let evidence: Evidence = { backlog: [] };
-    const from = Math.max(0, now - 5 * 60);
-    if (from < sample.evidenceThrough) {
-      try { evidence = evidenceFrom(await read(config, 'evidence', from, sample.evidenceThrough)); }
-      catch { evidence = { backlog: [], unavailable: 'source-query-failed' }; }
-    }
-    const backlogSupplement = await readBacklogSupplement(evidence, sample, now, config, read, canContinue);
-    observer.observe(sample, now, backlogSupplement ? { ...evidence, backlogSupplement } : evidence,
+    const from = Math.max(0, now - evidenceMaxAgeSeconds);
+    const evidence = await readRefundEvidence(config, from, sample.evidenceThrough, read);
+    const supplement = await readBacklogSupplement(evidence, sample, now, config, read, canContinue);
+    observer.observe(sample, now, { ...evidence, ...supplement },
       subscription ? now + overlapSeconds : undefined);
   }
   return caughtUp;
