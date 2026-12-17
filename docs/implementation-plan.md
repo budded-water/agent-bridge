@@ -42,6 +42,10 @@ The active [owner-permission change](../openspec/changes/enable-owner-native-per
 
 The renderer separates the two large fill-width once/reject controls from a standalone full-width Remember button. Pending action text remains complete/expanded; the exact native prefix is literal plain text without a one-line code panel, and user-wide scope precedes Remember. Secondary request metadata/manual commands fold. Settled cards lead with submission/expiry and expose no live decisions while retaining inspectable details. Native decisions, identity/target checks, expiry, policy persistence and evidence storage are unchanged. See the dated [presentation evidence](live-acceptance.md) for official-preview versus genuine-client limits.
 
+## Read-only channel review
+
+The review entry covers one-shot Feishu and browser observations plus bounded foreground Feishu follow. The P1 owner-approved Feishu reply path stages an exact private preview and enforces one original-thread write after explicit, authenticated confirmation. [Usage](channel-review.md) documents the current flow and the [change tasks](../openspec/changes/add-readonly-channel-review/tasks.md) record the repeated browser capture and positive live Feishu message acceptance.
+
 ## Browser access handoff
 
 The delivered [browser specification](../openspec/specs/browser-access-handoff/spec.md) adds structured provider-denial observations, bounded owner-private views/remediation and an explicit source-bound ordinary continuation. Browser policy remains external; current supported interfaces have no remote site-grant mutation. Native completion, historical denial and actual delivery stay separate. Existing verification/repair plans, native permission policy and deferred gates are unchanged. Source checks, deployment and genuine owner acceptance are tracked separately in the change and dated record. PR #38 is merged and managed M6 activation/readiness is verified; bounded genuine owner local-change/continuation and historical detail acceptance are verified in the dated record.

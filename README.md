@@ -47,6 +47,8 @@ npm start
 
 ## 功能与实际边界
 
+试验版只读巡查支持读取机器人所在飞书群的历史窗口或按指定截止时间连续读取，也可在当前 Codex session 接收已登录客服页面的可见转录，供整理待办和回复草稿。Managed P1 还可在已登记的本人私聊预览并确认一条飞书群回复。见[渠道巡查与回复](docs/channel-review.md)。
+
 部署者可按实际运行入口查看 [默认队列或 P1 Autoloop 的本机只读指标](docs/operation.md#metrics-after-live-setup)。
 
 | 功能 | 当前行为 |

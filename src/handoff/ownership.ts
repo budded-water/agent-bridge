@@ -1,3 +1,4 @@
+import { channelReplyDraftTimeoutMs } from './channel-replies.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, readFileSync, writeFileSync, renameSync, lstatSync } from 'node:fs';
@@ -73,7 +74,8 @@ export type RootLease = Awaited<ReturnType<typeof acquireRoot>>;
 export async function openRuntimeControl(lease: RootLease, handle: (request: Record<string, unknown>) => unknown) {
   const epoch = randomUUID(), token = randomUUID();
   const channel = await openOwnerChannel(token, epoch, handle,
-    request => request.command === 'visual-receipt' && lease.role === 'pilot' ? visualReceiptControlMs : undefined);
+    request => lease.role === 'pilot' && request.command === 'channel-reply-draft' ? channelReplyDraftTimeoutMs
+      : request.command === 'visual-receipt' && lease.role === 'pilot' ? visualReceiptControlMs : undefined);
   const descriptor = { version: 1, protocol: CODEX_VERSION, epoch, token, socket: channel.path,
     root: lease.root, role: lease.role, data: lease.data, pid: process.pid, phase: 'active' };
   try { writePrivate(join(lease.root, controllerFile), descriptor); }
@@ -101,6 +103,14 @@ export async function manageRuntime(root: string, command: string, task?: string
   const value = privateRecord(join(root, controllerFile));
   if (value.version !== 1 || value.protocol !== CODEX_VERSION || value.root !== root || value.phase !== 'active' || typeof value.socket !== 'string' ||
     typeof value.token !== 'string' || typeof value.epoch !== 'string') throw new Error('No active managed runtime');
+  if (command === 'channel-reply-draft') {
+    if (value.role !== 'pilot') throw Error('Channel reply drafts require the managed pilot');
+    try { return await requestOwner(value.socket, value.token, value.epoch, { command, task, reference }, channelReplyDraftTimeoutMs); }
+    catch (error) {
+      if (error instanceof OwnerRequestRejected) throw Error('Channel reply draft was rejected by the gateway');
+      throw Error('Channel reply draft submission unconfirmed. Reuse the exact draft to check for an existing preview.');
+    }
+  }
   if (command !== 'visual-receipt') return requestOwner(value.socket, value.token, value.epoch, { command, task, reference });
   if (value.role !== 'pilot') throw Error('Visual receipt requires the managed pilot');
   try { return await requestOwner(value.socket, value.token, value.epoch, { command, task, reference }, visualReceiptControlMs); }

@@ -1,3 +1,4 @@
+import { ChannelReplyStore } from './channel-reply-store.js';
 import { taskReceipt } from './presentation.js';
 import { parseMatterPresentation, redactMatterPresentation, type MatterClick, type MatterPresentation } from './matter-card.js';
 import { readBrowserAccessBlocks, type BrowserAccessBlock } from './browser-access.js';
@@ -54,6 +55,7 @@ export class State {
   private secrets: string[];
   readonly maintenance: Maintenance;
   readonly visualReviews: VisualReviewStore;
+  readonly channelReplies: ChannelReplyStore;
 
   constructor(directory: string, secrets: string[] = []) {
     this.secrets = secrets.filter(secret => secret.length > 4).sort((a, b) => b.length - a.length);
@@ -61,6 +63,7 @@ export class State {
     try {
       this.maintenance = new Maintenance(this.db);
       this.visualReviews = new VisualReviewStore(this.db);
+      this.channelReplies = new ChannelReplyStore(this.db);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS migration_reconciliations (task TEXT PRIMARY KEY, reference TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS seen (tenant TEXT, id TEXT, PRIMARY KEY (tenant, id));
@@ -722,6 +725,11 @@ export class State {
     }
   }
 
+  channelReplyPreview(delivery: string, chat: string, body: string): void {
+    if (this.redact(body) !== body || splitReply(body).length !== 1) throw new Error('Reply draft cannot be shown exactly');
+    this.db.prepare('INSERT INTO outbox(id,chat,body) VALUES (?,?,?)').run(delivery, chat, body);
+  }
+
   redact(body: string): string {
     for (const secret of this.secrets) body = body.split(secret).join('[redacted]');
     return body;
@@ -828,6 +836,7 @@ export class State {
   }
 
   pending(now = Date.now(), visual = false): Delivery[] {
+    this.channelReplies.expirePreviews(now);
     if (visual) this.expireVisualDeliveries(now);
     else this.expireRefundDeliveries(now);
     this.queueCardUpdates(Date.now());
@@ -856,11 +865,22 @@ export class State {
       visualImages: row.visualImages ? JSON.parse(row.visualImages) as VisualImage[] : undefined }));
   }
 
+  private exactChannelReplyPreview(id: string): boolean {
+    if (!this.channelReplies.isPreview(id)) return true;
+    const preview = this.db.prepare('SELECT body FROM outbox WHERE id=?').get(id) as { body: string } | undefined;
+    if (preview && this.redact(preview.body) === preview.body) return true;
+    this.channelReplies.invalidatePreview(id);
+    this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
+    return false;
+  }
+
   deliveryReady(id: string): boolean {
     if (this.db.prepare('SELECT 1 FROM held_live_deliveries WHERE id=?').get(id)) return false;
     // Recheck each selected status just before HTTP; another chat may have
     // blocked delivery while this task finished. In-flight requests cannot be recalled.
     const now = Date.now();
+    this.channelReplies.expirePreviews(now);
+    if (!this.exactChannelReplyPreview(id)) return false;
     const current = this.db.prepare(`SELECT visual_expires FROM outbox WHERE id=? AND (task IS NULL OR EXISTS
       (SELECT 1 FROM tasks WHERE tasks.id=outbox.task AND tasks.status IN ('queued','running'))) AND (prompt_id IS NULL OR EXISTS (SELECT 1 FROM approvals WHERE approvals.id=outbox.prompt_id AND status='pending' AND (expires IS NULL OR expires>?)))`).get(id,now) as { visual_expires: number | null } | undefined;
     if (current?.visual_expires != null && current.visual_expires <= now) {
@@ -872,6 +892,14 @@ export class State {
   }
 
   delivered(id: string, message?: string, visualImages?: VisualAttachment[]): void {
+    if (this.channelReplies.isPreview(id)) {
+      this.transaction(() => {
+        if (!this.exactChannelReplyPreview(id)) return;
+        this.channelReplies.bindPreview(id, message);
+        this.db.prepare('DELETE FROM outbox WHERE id=?').run(id);
+      });
+      return;
+    }
     const card = this.db.prepare(`SELECT update_message,approval_view,task_view,review_card,matter_card,response_task,chat,
       ordinary_answer AND EXISTS(SELECT 1 FROM projected_deliveries WHERE projected_deliveries.id=outbox.id) AS ordinary_answer
       FROM outbox WHERE id=?`).get(id) as {

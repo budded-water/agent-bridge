@@ -135,3 +135,5 @@ P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现
 ## Optional owner-native permissions
 
 The private handoff entry may opt into [nativePermissions](native-permissions.md#configuration-and-authority). Omission preserves prior behavior; both bridge installation JSON examples retain their existing defaults. Only enrolled owner-private execution is affected. The configured sandbox/reviewer override is explicit for those generations; model, effort and subscription credentials are unchanged. Persisted command prefixes remain native user-wide rules and can affect other clients using that CODEX_HOME; review that scope before choosing Remember.
+
+Managed P1 安装可在私有 `HANDOFF_CONFIG` 以 `"ownerChannelReplies": true` 启用[本人确认后回复飞书群](channel-review.md#确认后回复飞书群)，默认关闭。
