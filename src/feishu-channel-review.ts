@@ -43,12 +43,12 @@ async function readPages<T extends object>(
   let malformedRow = false;
   const visited = new Set<string>(token ? [token] : []);
   for (let pages = 0; pages < limit; pages++) {
-    if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
+    if (signal?.aborted) return { pages, issue: 'feishu_review_stopped', next: token };
     let response: Page<T>;
     try { response = await (signal ? requestCancellation.run(signal, () => read(token)) : read(token)); } catch {
-      return { pages, issue: signal?.aborted ? 'feishu_review_stopped' : 'feishu_request_failed' };
+      return { pages, issue: signal?.aborted ? 'feishu_review_stopped' : 'feishu_request_failed', next: pages > 0 ? token : undefined };
     }
-    if (signal?.aborted) return { pages, issue: 'feishu_review_stopped' };
+    if (signal?.aborted) return { pages, issue: 'feishu_review_stopped', next: token };
     if (!response || typeof response !== 'object' || Array.isArray(response)) return { pages, issue: 'feishu_invalid_response' };
     if (response.code !== 0) {
       const issue = Number.isSafeInteger(response.code) ? `feishu_api_${response.code}` : 'feishu_invalid_response';
@@ -150,11 +150,12 @@ export async function backfillFeishuGroup(
   const group = { id: current.conversation, name: current.name };
   const previous = state.get(group.id) ?? { window };
   const { review, next } = await readGroup(api.message, group, previous.window, { signal, limit: 2, cursor: previous.cursor });
-  if (signal.aborted) return review;
-  if (next) state.set(group.id, { window: previous.window, cursor: next });
-  else if (review.issues.includes('feishu_request_failed') && !previous.retried) {
-    state.set(group.id, { ...previous, retried: true });
-  } else state.delete(group.id);
+  if (next && next !== previous.cursor) state.set(group.id, { window: previous.window, cursor: next });
+  else if (!signal.aborted) {
+    if (review.issues.includes('feishu_request_failed') && !previous.retried) {
+      state.set(group.id, { ...previous, retried: true });
+    } else state.delete(group.id);
+  }
 
   if (review.coverage === 'complete') review.coverage = 'partial';
   return review;

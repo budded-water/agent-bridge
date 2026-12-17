@@ -39,6 +39,7 @@ export async function* followFeishu(
       return true;
     }) };
   }
+  let pendingBackfill: { from: string; to: string; older: ConversationReview } | undefined;
   let lastObservationTo: string | undefined;
   for (let nextRead = from + 1; !signal.aborted && groups.length > 0;) {
     try {
@@ -58,6 +59,14 @@ export async function* followFeishu(
     lastObservationTo = new Date(to).toISOString();
     const bounds = { from: new Date(from).toISOString(), to: lastObservationTo };
     yield { event: 'observation', ...bounds, conversations: conversations.map(newRows) } as const;
+    if (pendingBackfill && !signal.aborted && clock.now() < until) {
+      const { older, ...olderBounds } = pendingBackfill;
+      pendingBackfill = undefined;
+      const supplement = newRows(older);
+      if (supplement.messages.length) {
+        yield { event: 'observation', ...olderBounds, phase: 'backfill', conversations: [supplement] } as const;
+      }
+    }
 
     // History can use idle time only. Cancel its HTTP requests before the next fresh poll.
     const nextFresh = to >= finalRead ? until : Math.min(to + intervalMs, finalRead);
@@ -71,7 +80,11 @@ export async function* followFeishu(
           continue;
         }
         const older = await backfillFeishuGroup(api, current, { from, to }, backfill, historySignal);
-        if (historySignal.aborted || clock.now() >= nextFresh) break;
+        if (signal.aborted || clock.now() >= until) break;
+        if (historySignal.aborted || clock.now() >= nextFresh) {
+          pendingBackfill = { ...bounds, older };
+          break;
+        }
         const supplement = newRows(older);
         if (supplement.messages.length || supplement.issues.some(issue => issue !== 'feishu_page_limit')) {
           yield { event: 'observation', ...bounds, phase: 'backfill', conversations: [supplement] } as const;

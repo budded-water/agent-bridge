@@ -344,3 +344,41 @@ test('slow supplemental reads across multiple groups cannot start ahead of a due
   assert.ok(last?.event === 'observation');
   assert.deepEqual(last.conversations.map(conversation => conversation.messages[0]?.ref), targets.map(() => 'late'));
 });
+
+test('a completed backfill page survives delaying its report until after the next fresh poll', async () => {
+  const now = Date.parse(from);
+  const until = now + 12_000;
+  let time = now;
+  const oldest = message('completed-page', now);
+  const rows = Array.from({ length: 500 }, (_, index) => message(`m${index}`, now));
+  const historyTokens: (string | undefined)[] = [];
+  const events = [];
+  for await (const event of followFeishu({
+    chat: { list: async () => page([{ chat_id: 'oc_first' }]) },
+    message: { list: async request => {
+      assert.ok(request);
+      const token = request.params.page_token;
+      const offset = Number(token ?? 0);
+      if (request.params.sort_type === 'ByCreateTimeAsc') {
+        historyTokens.push(token);
+        if (!token) return page([oldest], '50');
+        if (time < until - 3_000) {
+          time = until - 3_000;
+          throw new Error('history request did not complete within its budget');
+        }
+        return page([oldest]);
+      }
+      const candidates = time < until - 3_000 ? [...rows, oldest] : [message('final-fresh', time - 1), ...rows, oldest];
+      return page(candidates.slice(offset, offset + 50), offset + 50 < candidates.length ? String(offset + 50) : undefined);
+    } },
+  }, 'all', { from: now, until }, new AbortController().signal, {
+    now: () => time,
+    sleep: async delay => { time += delay; },
+  })) events.push(event);
+  const observations = events.filter(event => event.event === 'observation');
+  assert.equal(observations.length, 3);
+  assert.deepEqual(observations[1]?.conversations[0]?.messages.map(row => row.ref), ['final-fresh']);
+  assert.deepEqual(observations[2]?.conversations[0]?.messages.map(row => row.ref), ['completed-page']);
+  assert.deepEqual(historyTokens, [undefined, '50', '50']);
+  assert.equal(events.at(-1)?.event, 'finished');
+});
