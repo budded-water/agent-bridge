@@ -123,6 +123,7 @@ export class State {
       outbox: count('SELECT COUNT(*) AS n FROM outbox') + this.cardChanges(Date.now()).length,
       reactions: count('SELECT COUNT(*) AS n FROM feedback'),
       clarifications: count('SELECT COUNT(*) AS n FROM routing WHERE pending IS NOT NULL'),
+      personalQueue: count('SELECT COUNT(*) AS n FROM pending_personal_queue'),
     };
   }
 

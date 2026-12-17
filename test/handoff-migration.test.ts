@@ -8,6 +8,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { State } from '../src/state.js';
 import { Bridge } from '../src/bridge.js';
+import { OwnerCodexSessions } from '../src/handoff/personal-sessions.js';
 import { PilotAdmission } from '../src/handoff/gateway.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
@@ -447,4 +448,34 @@ test('rollback requires withdrawn-request notice delivery and preserves skipped 
   assert.deepEqual({ ...verification }, { profile: 'withdrawn-fixture', phase: 'skipped', observation: null });
   const retainedCard = read(join(h.plan.bundleDirectory, operation.archive, 'transport.db'), db => db.prepare('SELECT id,execution,message FROM task_views').get());
   assert.deepEqual({ ...retainedCard }, { id: card.id, execution: card.execution, message: 'task-card-before-rollback' });
+});
+
+test('rollback waits for interrupted personal Codex queue receipts to be reported and delivered', async t => {
+  const h = await fixture(t); await stageHandoff(h.plan);
+  const directory = join(h.plan.pilotDirectory, 'transport');
+  const message = { ...h.message, id: 'personal-queue-before-crash', chatType: 'p2p' as const, text: '/codex-queue login run checks' };
+  const transport = new State(directory);
+  assert.ok(transport.reservePersonalQueue(message, 'login'));
+  transport.delivered(transport.pending()[0]!.id, 'personal-queue-received');
+  assert.equal(transport.drainStatus().outbox, 0);
+  assert.equal(transport.drainStatus().personalQueue, 1);
+  transport.close();
+
+  await assert.rejects(rollbackHandoff(h.plan), /drained/);
+  const admission = new PilotAdmission(h.plan.pilotDirectory, h.plan.scope);
+  const recovery = new State(directory);
+  new OwnerCodexSessions(admission, h.plan.config, recovery).recover();
+  assert.equal(recovery.drainStatus().personalQueue, 0);
+  const notice = recovery.pending().find(row => row.replyTo === message.id)!;
+  assert.match(notice.body, /入队结果尚未确认/u);
+  recovery.close(); admission.close();
+
+  await assert.rejects(rollbackHandoff(h.plan), /drained/);
+  const delivered = new State(directory);
+  delivered.delivered(notice.id, 'personal-queue-unknown');
+  delivered.close();
+  assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
+  const restored = new State(h.plan.legacyDirectory);
+  assert.equal(restored.remember(message), false);
+  restored.close();
 });

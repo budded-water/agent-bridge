@@ -17,6 +17,6 @@ export async function pilotMaintenance(admission: PilotAdmission, native: Native
     admission.store.reconcileLocal(request.nonce, execution.id, request.reference);
   } else if (request.command !== 'status') throw new Error('Unsupported pilot maintenance operation');
   const delivery = transport.drainStatus();
-  return { ...admission.store.drainStatus(), outbox: delivery.outbox, reactions: delivery.reactions, prompts: delivery.prompts,
+  return { ...admission.store.drainStatus(), outbox: delivery.outbox, reactions: delivery.reactions, prompts: delivery.prompts, personalQueue: delivery.personalQueue,
     uncertain: admission.store.unsettled().filter(execution => execution.status === 'unknown').map(execution => execution.id) };
 }
