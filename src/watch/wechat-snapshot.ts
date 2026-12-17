@@ -5,7 +5,8 @@ type SourceRow = Row & { row: number };
 type Snapshot = { capturedAt: number; visibleFrom: number | null; atLatest: boolean; rows: Row[] };
 type Window = { conversation: string; from: number; to: number };
 type Scope = ReturnType<typeof view>;
-const hour = 60 * 60_000;
+const minute = 60_000;
+const hour = 60 * minute;
 
 function timestamp(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 8.64e15) {
@@ -14,11 +15,17 @@ function timestamp(value: unknown, field: string): number {
   return value;
 }
 
+function minuteTimestamp(value: unknown, field: string): number {
+  const time = timestamp(value, field);
+  if (time % minute !== 0) throw new Error(`Use a whole minute for ${field}`);
+  return time;
+}
+
 function readSnapshot(value: unknown, conversation: string): Snapshot {
   const input = record(value);
   if (input.conversation !== conversation) throw new Error('Snapshot conversation differs from the selected conversation');
   const capturedAt = timestamp(input.capturedAt, 'capture');
-  const visibleFrom = input.visibleFrom === null ? null : timestamp(input.visibleFrom, 'visible start');
+  const visibleFrom = input.visibleFrom === null ? null : minuteTimestamp(input.visibleFrom, 'visible start');
   if (visibleFrom !== null && visibleFrom > capturedAt) throw new Error('Visible start is after the capture');
   if (typeof input.atLatest !== 'boolean' || !Array.isArray(input.rows)) throw new Error('Invalid snapshot evidence');
 
@@ -29,7 +36,7 @@ function readSnapshot(value: unknown, conversation: string): Snapshot {
     if (typeof sender !== 'string' || typeof text !== 'string' || (kind === 'text' && (!sender.trim() || !text.trim()))) {
       throw new Error('Invalid visible row content');
     }
-    const time = at === null ? null : timestamp(at, 'row');
+    const time = at === null ? null : minuteTimestamp(at, 'row');
     if (time !== null) {
       if (time < preceding || time > capturedAt) throw new Error('Visible row is unordered or outside the capture');
       preceding = time;
@@ -40,10 +47,11 @@ function readSnapshot(value: unknown, conversation: string): Snapshot {
 }
 
 function windowRows(snapshot: Snapshot, window: Window) {
-  const upperBounds: (number | null)[] = new Array(snapshot.rows.length);
-  let next = snapshot.atLatest ? snapshot.capturedAt : null;
+  const upperBounds: number[] = new Array(snapshot.rows.length);
+  let next = snapshot.capturedAt;
   for (let index = snapshot.rows.length - 1; index >= 0; index--) {
-    next = snapshot.rows[index]?.at ?? next;
+    const at = snapshot.rows[index]?.at;
+    if (at != null) next = Math.min(at + minute - 1, snapshot.capturedAt);
     upperBounds[index] = next;
   }
 
@@ -51,29 +59,31 @@ function windowRows(snapshot: Snapshot, window: Window) {
   let lower = snapshot.visibleFrom;
   let uncertainTime = 0;
   let unreadable = 0;
+  let uncertainUnreadable = 0;
   for (const [index, row] of snapshot.rows.entries()) {
     lower = row.at ?? lower;
-    const upper = upperBounds[index] ?? null;
-    if ((lower !== null && lower >= window.to) || (upper !== null && upper < window.from)) continue;
-    if (lower === null || lower < window.from || upper === null || upper >= window.to) {
+    const upper = upperBounds[index] ?? snapshot.capturedAt;
+    if ((lower !== null && lower >= window.to) || upper < window.from) continue;
+    if (lower === null || lower < window.from || upper >= window.to) {
       uncertainTime++;
+      if (row.kind === 'unreadable') uncertainUnreadable++;
       continue;
     }
     if (row.kind === 'unreadable') unreadable++;
     rows.push({ ...row, row: index + 1 });
   }
-  return { rows, unreadable, uncertainTime };
+  return { rows, unreadable, uncertainTime, uncertainUnreadable };
 }
 
 function view(snapshot: Snapshot, window: Window) {
   const through = Math.min(snapshot.capturedAt, window.to);
-  const from = snapshot.visibleFrom === null ? null : Math.max(snapshot.visibleFrom, window.from);
+  const from = snapshot.visibleFrom === null ? null : Math.max(snapshot.visibleFrom + minute, window.from);
   const evidence = windowRows(snapshot, window);
   const gaps: string[] = [];
   if (!snapshot.atLatest) gaps.push('latest-position-unverified');
   if (from !== window.from) gaps.push('window-start-unverified');
   if (through < window.from) gaps.push('capture-before-window');
-  if (evidence.unreadable) gaps.push('unreadable-rows');
+  if (evidence.unreadable || evidence.uncertainUnreadable) gaps.push('unreadable-rows');
   if (evidence.uncertainTime) gaps.push('window-membership-unverified');
 
   const coveredPrefix = !gaps.length;
@@ -101,6 +111,7 @@ export function replayWechatWatch(value: unknown) {
   const from = timestamp(input.from, 'window start');
   const to = timestamp(input.to, 'window end');
   if (to <= from || to - from > hour) throw new Error('Select a positive window of up to one hour');
+  if (from % minute !== 0 || to % minute !== 0) throw new Error('Align the window to whole minutes');
   const window = { conversation, from, to };
 
   const snapshot = readSnapshot(input.latest, conversation);
@@ -126,5 +137,6 @@ export function replayWechatWatch(value: unknown) {
     systemRows: latest.rows.filter(row => row.kind === 'system').length,
     unreadableRows: latest.unreadable,
     uncertainTimeRows: latest.uncertainTime,
+    uncertainUnreadableRows: latest.uncertainUnreadable,
   };
 }

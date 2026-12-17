@@ -72,7 +72,7 @@ test('an older-history gap and a missing latest position suppress comparison', (
 
 test('two valid scans during an ongoing window can establish newly observed rows', () => {
   const previous = snapshot([first], { capturedAt: from + 90_000 });
-  const second = { ...first, at: from + 130_000, text: 'I can check' };
+  const second = { ...first, at: from + 120_000, text: 'I can check' };
   const current = snapshot([first, second], { capturedAt: from + 180_000 });
   const report = replayWechatWatch({ conversation, from, to, previous, latest: current });
   assert.deepEqual(report.coverage, {
@@ -97,7 +97,7 @@ test('invalid window, conversation and capture data fail at the input boundary',
 });
 
 test('timed anchors place readable untimed rows without inventing timestamps or renumbering them', () => {
-  const older = { ...recall, at: from - 30_000 };
+  const older = { ...recall, at: from - 60_000 };
   const untimed = { ...first, at: null, text: 'Please add the checklist' };
   const report = replayWechatWatch({ conversation, from, to, latest: snapshot([older, first, untimed, recall]) });
   assert.equal(report.coverage.status, 'complete');
@@ -108,7 +108,7 @@ test('timed anchors place readable untimed rows without inventing timestamps or 
 });
 
 test('untimed rows known to be outside the window leave its coverage complete', () => {
-  const older = { ...recall, at: from - 30_000 };
+  const older = { ...recall, at: from - 60_000 };
   const later = { ...recall, at: to };
   const untimed = { ...first, at: null };
   const report = replayWechatWatch({
@@ -117,4 +117,34 @@ test('untimed rows known to be outside the window leave its coverage complete', 
   assert.equal(report.coverage.status, 'complete');
   assert.equal(report.uncertainTimeRows, 0);
   assert.deepEqual(report.messages.map(message => message.row), [3]);
+});
+
+test('window and row timestamps respect the precision of the desktop time labels', () => {
+  const latest = snapshot([first], { visibleFrom: from });
+  assert.throws(() => replayWechatWatch({ conversation, from: from + 30_000, to, latest }), /whole minutes/);
+  assert.throws(() => replayWechatWatch({ conversation, from, to, latest: snapshot([{ ...first, at: first.at + 1 }]) }), /whole minute/);
+  const report = replayWechatWatch({ conversation, from, to, latest });
+  assert.deepEqual(report.coverage, {
+    status: 'partial', range: { from: from + 60_000, to }, gaps: ['window-start-unverified'],
+  });
+});
+
+test('capture time bounds readable untimed text even when the viewport is away from the latest message', () => {
+  const latest = snapshot([first, { ...first, at: null }], {
+    atLatest: false, capturedAt: from + 90_000,
+  });
+  const report = replayWechatWatch({ conversation, from, to, latest });
+  assert.deepEqual(report.coverage.gaps, ['latest-position-unverified', 'window-end-unobserved']);
+  assert.deepEqual(report.messages.map(message => message.at), [first.at, null]);
+});
+
+test('an unreadable row with unknown window membership is reported as both uncertainties', () => {
+  const latest = snapshot([
+    { kind: 'unreadable', at: null, sender: '', text: '' },
+    first,
+  ]);
+  const report = replayWechatWatch({ conversation, from, to, latest });
+  assert.deepEqual(report.coverage.gaps, ['unreadable-rows', 'window-membership-unverified']);
+  assert.equal(report.unreadableRows, 0);
+  assert.equal(report.uncertainUnreadableRows, 1);
 });
