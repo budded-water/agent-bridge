@@ -4820,6 +4820,10 @@ test('owner personal Codex controls use an exact live turn and do not replay int
     execFileSync('/bin/chmod', ['+a', permission, socketRoot]);
     try { await send(`/codex-stop cli ${turnId}`, /无法核对共享/); }
     finally { execFileSync('/bin/chmod', ['-a', permission, socketRoot]); }
+    const readOnly = 'everyone allow readattr,readsecurity,directory_inherit';
+    execFileSync('/bin/chmod', ['+a', readOnly, socketRoot]);
+    try { await send('/codex-live cli', /正在运行/); }
+    finally { execFileSync('/bin/chmod', ['-a', readOnly, socketRoot]); }
     const denied = `${userInfo().username} deny readsecurity`;
     execFileSync('/bin/chmod', ['+a#', '0', denied, socketRoot]);
     try { await send(`/codex-stop cli ${turnId}`, /无法核对共享/); }
