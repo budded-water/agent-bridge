@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname } from 'node:path';
+import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { record } from '../types.js';
 import type { InitializeParams } from './generated/InitializeParams.js';
@@ -17,17 +18,45 @@ export class LocalCodexRejection extends Error {
   }
 }
 
-function checkDarwinAccessLists(paths: string[]): void {
+// Darwin returns ENOENT for a missing ACL; other failures do not establish socket ownership.
+const darwinAclReader = `
+ObjC.bindFunction('acl_get_file', ['void *', ['char *', 'int']]);
+ObjC.bindFunction('acl_to_text', ['char *', ['void *', 'void *']]);
+ObjC.bindFunction('acl_free', ['int', ['void *']]);
+ObjC.bindFunction('__error', ['int *', []]);
+function run(paths) {
+  return JSON.stringify(paths.map(path => {
+    const errno = $.__error();
+    errno[0] = 0;
+    const acl = $.acl_get_file(path, 0x100);
+    const code = errno[0];
+    if (code === 2) return null;
+    if (code !== 0) throw Error('Could not read a Codex socket access list');
+    const entries = $.acl_to_text(acl, null);
+    $.acl_free(acl);
+    if (typeof entries !== 'string') throw Error('Could not render a Codex socket access list');
+    return entries;
+  }));
+}`;
+
+async function checkDarwinAccessLists(paths: string[]): Promise<void> {
   if (process.platform !== 'darwin') return;
-  const listing = execFileSync('/bin/ls', ['-ldeB', ...paths], {
+  const { stdout } = await promisify(execFile)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', darwinAclReader, ...paths], {
     encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 3_000, maxBuffer: 1024 * 1024,
   });
-  const readOnly = new Set(['list', 'search', 'read', 'execute', 'readattr', 'readextattr', 'readsecurity', 'synchronize',
-    'file_inherit', 'directory_inherit', 'limit_inherit', 'only_inherit']);
-  for (const line of listing.split('\n')) {
-    const permissions = /^\s*\d+: .*?\ballow\s+(.+)$/u.exec(line)?.[1];
-    if (permissions?.split(',').some(permission => !readOnly.has(permission.trim()))) {
-      throw new Error('The Codex socket path has a writable access control entry');
+  const accessLists: unknown = JSON.parse(stdout);
+  if (!Array.isArray(accessLists) || accessLists.length !== paths.length) throw new Error('Invalid Codex socket access lists');
+  const readOnly = new Set(['list', 'search', 'read', 'execute', 'readattr', 'readextattr', 'readsecurity', 'synchronize']);
+  for (const list of accessLists) {
+    if (list === null) continue;
+    if (typeof list !== 'string') throw new Error('Invalid Codex socket access list');
+    const [header, ...entries] = list.trimEnd().split('\n');
+    if (header !== '!#acl 1') throw new Error('Unknown Codex socket access list format');
+    for (const entry of entries) {
+      const ace = /:(allow|deny)(?:,[^:]*)?:([^:]*)$/u.exec(entry);
+      if (!ace || (ace[1] === 'allow' && !ace[2]?.split(',').every(permission => readOnly.has(permission)))) {
+        throw new Error('The Codex socket path has an unverified or writable access control entry');
+      }
     }
   }
 }
@@ -49,7 +78,7 @@ export async function connectLocalCodex(socketPath: string) {
     socketPathEntries.push(ancestor);
     if (ancestor === dirname(ancestor)) break;
   }
-  checkDarwinAccessLists(socketPathEntries);
+  await checkDarwinAccessLists(socketPathEntries);
 
   const connection = new WebSocket('ws://localhost/', {
     createConnection: () => connect({ path }), handshakeTimeout: timeoutMs,

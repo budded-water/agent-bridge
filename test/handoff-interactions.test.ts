@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync, unlinkSync, type ReadStream } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
@@ -4820,6 +4820,10 @@ test('owner personal Codex controls use an exact live turn and do not replay int
     execFileSync('/bin/chmod', ['+a', permission, socketRoot]);
     try { await send(`/codex-stop cli ${turnId}`, /无法核对共享/); }
     finally { execFileSync('/bin/chmod', ['-a', permission, socketRoot]); }
+    const denied = `${userInfo().username} deny readsecurity`;
+    execFileSync('/bin/chmod', ['+a#', '0', denied, socketRoot]);
+    try { await send(`/codex-stop cli ${turnId}`, /无法核对共享/); }
+    finally { execFileSync('/bin/chmod', ['-N', socketRoot]); }
   }
   serverVersion = '0.0.0';
   await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
