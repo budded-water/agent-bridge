@@ -313,7 +313,8 @@ export class OwnerCodexSessions {
         verifyDirectory(thread.cwd);
       }
       if (detail || discoveredId) {
-        const queueAlias = detail ? alias : [...this.registry].find(([, entry]) => entry.threadId === threadId)?.[0];
+        const queueAlias = detail ? alias : [...this.registry].find(([, entry]) =>
+          entry.threadId === threadId && entry.directory === thread.cwd)?.[0];
         const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId, queueAlias);
         const allowed = () => this.ownsGateway() && discoveryAllowed();
         let summary = '';

@@ -4913,7 +4913,8 @@ test('owner Codex discovery limits title listing and direct progress to configur
       { ...row, id: child, source: 'appServer', parentThreadId: first, name: 'child thread' },
     ];
     return {
-      registry: personalSessions({ [first]: { threadId: second, directory } }), projects: personalCodexProjects({ ride: directory }),
+      registry: personalSessions({ [first]: { threadId: second, directory },
+        stale: { threadId: first, directory: directory + '-old' } }), projects: personalCodexProjects({ ride: directory }),
       connect: () => ({
         async start() {}, async close() {},
         async request<T>(method: string, input: unknown): Promise<T> {
@@ -4938,7 +4939,7 @@ test('owner Codex discovery limits title listing and direct progress to configur
           assert.equal(method, 'thread/turns/list');
           assert.deepEqual(params, { threadId: params.threadId, limit: 1, itemsView: 'notLoaded' });
           assert.ok(params.threadId === first || params.threadId === second);
-          return { data: [{ status: params.threadId === first ? 'interrupted' : 'completed' }] } as T;
+          return { data: [params.threadId === first ? { status: 'interrupted', completedAt: null } : { status: 'completed' }] } as T;
         },
       }),
     };
@@ -4971,15 +4972,20 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.ok(list.includes(first) && list.includes(second));
   assert.doesNotMatch(list, /private transcript|outside project|child thread|Unrelated title/u);
   assert.ok(!list.includes(previewOnly));
-  assert.match(await query('/codex-session-id '+first, true), /实时状态待核实[\s\S]+最近一轮 · 尚未核实是否已结束/u);
+  const detached = await query('/codex-session-id '+first, true);
+  assert.match(detached, /实时状态待核实[\s\S]+最近一轮 · 尚未核实是否已结束/u);
+  assert.doesNotMatch(detached, /安排下一轮/u);
+  const registered = await query('/codex-session-id '+second);
+  assert.ok(registered.includes(`安排下一轮 · /codex-queue ${first} 下一步指令`));
   assert.match(await query('/codex-session '+first), /最近一轮 · 已结束[\s\S]+安排下一轮 · \/codex-queue /u);
   assert.match(await query('/codex-session-id '+outside), /无法核对/u);
   assert.match(await query('/codex-session-id '+child), /无法核对/u);
   assert.match(await query('/codex-queue '+second+' no grant'), /已登记/u);
-  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/list', 'thread/read', 'thread/turns/list',
+    'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
   assert.match(await query('/codex-sessions ride 找不到'), /没有找到[\s\S]+仅检查了部分候选/u);
   assert.deepEqual(calls.slice(-3).map(call => call.params.cursor), [undefined, 'limit-1', 'limit-2']);
-  assert.equal(calls.length, 11);
+  assert.equal(calls.length, 13);
   assert.match(await query('/codex-sessions ride Σ'), /ΟΣ/u);
   assert.equal(h.codex.calls.length, 0);
   assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
