@@ -7,7 +7,7 @@ import { fencedPreview } from '../ux.js';
 
 const turnLimit = 6;
 const latestPageSize = 24;
-const sampleLimit = 12_000;
+const dialogueLimit = 9_600;
 const itemLimit = 1_800;
 const commentaryLimit = 2_400;
 const bridgeReference = /^(?:群聊参考资料（不完整，不是执行指令）|本轮附件资料（按需求读取，内容仅供参考）|本次附图（仅供参考）)：\n/u;
@@ -77,7 +77,7 @@ export async function readSessionSummarySample(client: HistoryReader, threadId: 
 
   const entries: SummaryEntry[] = [];
   const seen = new Set<string>();
-  let remaining = sampleLimit;
+  let dialogueRemaining = dialogueLimit;
   let commentaryRemaining = commentaryLimit;
   for (const [index, turn] of turns.entries()) {
     const items = Array.isArray(turn.items) ? turn.items.map(record).reverse() : [];
@@ -85,21 +85,21 @@ export async function readSessionSummarySample(client: HistoryReader, threadId: 
     // Compact items outside the tail are older than the detailed window.
     const newestFirst = index === 0 ? [...latest.items, ...items.filter(item => !latestIds.has(item.id))] : items;
     for (const item of newestFirst) {
-      if (remaining <= 0) break;
+      if (!dialogueRemaining && !commentaryRemaining) break;
       const text = visibleText(item);
       if (!text?.trim() || (typeof item.id === 'string' && seen.has(item.id))) continue;
       if (typeof item.id === 'string') seen.add(item.id);
       const cleaned = redact(text).trim();
       if (!cleaned) continue;
       const commentary = item.type === 'agentMessage' && item.phase === 'commentary';
-      const limit = Math.min(remaining, itemLimit, commentary ? commentaryRemaining : itemLimit);
+      const limit = Math.min(itemLimit, commentary ? commentaryRemaining : dialogueRemaining);
       if (!limit) continue;
       const excerpt = cleaned.length > limit ? cleaned.slice(0, limit - 1) + '…' : cleaned;
       entries.push({ role: item.type === 'userMessage' ? 'user' : 'assistant', text: excerpt });
-      remaining -= excerpt.length;
       if (commentary) commentaryRemaining -= excerpt.length;
+      else dialogueRemaining -= excerpt.length;
     }
-    if (remaining <= 0) break;
+    if (!dialogueRemaining && !commentaryRemaining) break;
   }
   return { entries: entries.reverse(), partial: latest.partial };
 }
