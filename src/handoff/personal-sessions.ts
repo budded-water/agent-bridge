@@ -14,6 +14,7 @@ import { record, type IncomingMessage } from '../types.js';
 import type { PilotAdmission } from './gateway.js';
 import { fencedPreview } from '../ux.js';
 import { isMaintenanceOwner } from './owner-access.js';
+import { isPersonalSummarySource, readSessionSummarySample, renderSessionSummary, sessionSummaryGenerator, type SessionSummaryGenerator } from './personal-session-summary.js';
 
 const aliasPattern = /^[a-z0-9][a-z0-9_-]{0,39}$/u;
 const discoverySources = ['cli', 'vscode', 'appServer'] as const;
@@ -35,7 +36,9 @@ const discoveryUsage = '发送 /codex-sessions 项目 [标题] 查找会话，/c
 type Binding = { threadId: string; directory: string };
 export type PersonalSessions = ReadonlyMap<string, Binding>;
 type Client = Pick<CodexClient, 'start' | 'close' | 'request'>;
-export type PersonalCodexOptions = { registry: PersonalSessions; projects?: ReadonlyMap<string, string>; connect?: () => Client; assertOwnership?: () => void };
+type DiscoveryProject = { directory: string; summarize: boolean };
+export type PersonalCodexOptions = { registry: PersonalSessions; projects?: ReadonlyMap<string, DiscoveryProject>; connect?: () => Client;
+  assertOwnership?: () => void; summarize?: SessionSummaryGenerator };
 
 export function personalSessions(value: unknown): PersonalSessions {
   const registry = new Map<string, Binding>();
@@ -52,17 +55,20 @@ export function personalSessions(value: unknown): PersonalSessions {
   return registry;
 }
 
-export function personalCodexProjects(value: unknown): ReadonlyMap<string, string> {
-  const projects = new Map<string, string>();
+export function personalCodexProjects(value: unknown): ReadonlyMap<string, DiscoveryProject> {
+  const projects = new Map<string, DiscoveryProject>();
   if (value === undefined) return projects;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid personal Codex project registry');
-  for (const [alias, directory] of Object.entries(value)) {
-    if (!aliasPattern.test(alias) || typeof directory !== 'string' || !isAbsolute(directory)) {
+  for (const [alias, setting] of Object.entries(value)) {
+    const details = record(setting);
+    const directory = typeof setting === 'string' ? setting : details.directory;
+    if (!aliasPattern.test(alias) || typeof directory !== 'string' || !isAbsolute(directory) ||
+        (details.summarize !== undefined && typeof details.summarize !== 'boolean')) {
       throw new Error('Invalid personal Codex project entry');
     }
     const canonical = resolve(directory);
     if (canonical === '/') throw new Error('Invalid personal Codex project entry');
-    projects.set(alias, canonical);
+    projects.set(alias, { directory: canonical, summarize: details.summarize === true });
   }
   return projects;
 }
@@ -96,7 +102,8 @@ export class OwnerCodexSessions {
   private inFlight?: string;
 
   private readonly registry: PersonalSessions;
-  private readonly projects: ReadonlyMap<string, string>;
+  private readonly projects: ReadonlyMap<string, DiscoveryProject>;
+  private readonly stopSummary = new AbortController();
 
   constructor(private admission: PilotAdmission, private config: Config, private state: State, private options?: PersonalCodexOptions) {
     this.registry = options?.registry ?? new Map();
@@ -128,7 +135,10 @@ export class OwnerCodexSessions {
   }
 
   idle(): Promise<void> { return this.work; }
-  stop(): void { this.stopping = true; }
+  stop(): void {
+    this.stopping = true;
+    this.stopSummary.abort();
+  }
 
   sync(): void {
     if (!this.ownsGateway()) return;
@@ -214,6 +224,21 @@ export class OwnerCodexSessions {
     ].join('\n');
   }
 
+  private async summarize(client: Client, threadId: string, directory: string, allowed: () => boolean): Promise<string> {
+    try {
+      const sample = await readSessionSummarySample(client, threadId, allowed, text => this.state.redact(text));
+      if (!sample.entries.length) return sample.partial ? '最近一轮读取不完整，暂时无法生成进度摘要。' : '最近保存的对话还没有可整理的正文。';
+      if (!allowed()) return '';
+      verifyDirectory(directory);
+      const generate = this.options?.summarize ?? sessionSummaryGenerator(this.config.codexExecutable);
+      const answer = await generate(sample.entries, this.stopSummary.signal);
+      const summary = renderSessionSummary(answer);
+      return sample.partial ? `${summary}\n\n最近一轮只读取了部分已保存记录。` : summary;
+    } catch {
+      return '暂时无法生成进度摘要。';
+    }
+  }
+
   private async handle(message: IncomingMessage): Promise<void> {
     if (!this.ownsGateway() || this.state.hasSeen(message)) return;
     const command = message.text.trim();
@@ -264,7 +289,7 @@ export class OwnerCodexSessions {
       await client.start();
       if (!this.ownsGateway()) return;
       if (project && list) {
-        const result = await this.list(client, list[1]!, project, list[2]?.trim());
+        const result = await this.list(client, list[1]!, project.directory, list[2]?.trim());
         if (this.ownsGateway() && discoveryAllowed()) this.once(message, result);
         return;
       }
@@ -274,19 +299,27 @@ export class OwnerCodexSessions {
       if (thread.id !== threadId || typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd)) {
         throw new Error('Codex thread does not match its identity');
       }
+      const candidates = discoveredId ? Array.from(this.projects.values()).filter(project => project.directory === thread.cwd) : [];
       if (binding) {
         if (realpathSync(thread.cwd) !== binding.directory) throw new Error('Registered Codex thread does not match its directory');
         verifyDirectory(binding.directory);
-      } else if (!discoveryAllowed() || !discoveryThread(thread) || !Array.from(this.projects.values()).includes(thread.cwd)) {
+      } else if (!discoveryAllowed() || !discoveryThread(thread) || !candidates.length) {
         throw new Error('Codex thread is outside the discovery scope');
       } else {
         verifyDirectory(thread.cwd);
       }
       if (detail || discoveredId) {
         const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId);
+        const allowed = () => this.ownsGateway() && discoveryAllowed();
+        let summary = '';
+        if (candidates.some(project => project.summarize)) {
+          summary = isPersonalSummarySource(thread)
+            ? await this.summarize(client, threadId, thread.cwd, allowed)
+            : '此会话来源仅支持查询已保存状态。';
+        }
         if (this.ownsGateway() && (binding || discoveryAllowed())) {
           if (discoveredId) verifyDirectory(thread.cwd);
-          this.once(message, progress);
+          this.once(message, summary ? `${summary}\n\n${progress}` : progress);
         }
         return;
       }

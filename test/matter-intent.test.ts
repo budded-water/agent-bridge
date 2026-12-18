@@ -53,7 +53,7 @@ test('classification rejects a fake target, the wrong turn, a stale answer, tool
     await t.test(failure, async () => {
       const client = new RoutingFixture();
       const operation = classifyMatterIntent(client, input, new AbortController().signal);
-      const rejected = assert.rejects(operation, /matter intent|classification turn/);
+      const rejected = assert.rejects(operation, /matter intent|clean turn/i);
       await until(() => client.calls.some(call => call.method === 'turn/start'));
       if (failure === 'tool') client.ask(7, 'item/commandExecution/requestApproval', {});
       if (failure === 'question') client.ask(7, 'item/tool/requestUserInput', {});

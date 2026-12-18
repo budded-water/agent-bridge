@@ -10,6 +10,8 @@ The managed handoff gateway's optional `personalCodexSessions` registry binds an
 
 The optional `personalCodexProjects` configuration enables owner-private discovery. `thread/list` queries the local state index for one exact, independently configured directory and returns bounded title, time and thread ID metadata. ID lookup checks the stored thread identity, source and directory before requesting its latest turn header. Explicit registration through `personalCodexSessions` still owns native queue authority. The discovery directory map does not participate in task admission.
 
+A discovery directory may explicitly enable content summaries. The exact-ID lookup loads a bounded saved text sample after owner, thread and directory validation. It includes recent user and assistant dialogue and limited latest-turn commentary. Known secret values are redacted before the sample enters a separate tool-disabled ephemeral Codex response. The original thread is never resumed. Transport persists the bounded summary only; the source sample stays in memory.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.
