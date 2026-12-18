@@ -4980,9 +4980,9 @@ test('owner Codex discovery limits title listing and direct progress to configur
 });
 
 test('summary-enabled owner lookup reports saved conversation progress without sending tools or the original session anywhere', async t => {
-  const threadId = randomUUID(), otherId = randomUUID();
+  const threadId = randomUUID(), otherId = randomUUID(), managedId = randomUUID(), forkId = randomUUID();
   const requests: string[] = [], samples: { role: string; text: string }[][] = [];
-  let failSummary = false;
+  let failSummary = false, failPage = false, longProgress = false;
   const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
     registry: personalSessions(undefined), projects: personalCodexProjects({ ride: { directory, summarize: true } }),
     summarize: async entries => {
@@ -4995,17 +4995,22 @@ test('summary-enabled owner lookup reports saved conversation progress without s
       async request<T>(method: string, params: unknown): Promise<T> {
         const input = params as Record<string, unknown>;
         requests.push(method);
-        if (method === 'thread/read') return { thread: { id: input.threadId, cwd: input.threadId === threadId ? directory : directory + '-outside',
-          source: 'vscode', ephemeral: false, parentThreadId: null, updatedAt: 1797504301, status: { type: 'notLoaded' } } } as T;
+        if (method === 'thread/read') return { thread: { id: input.threadId, cwd: input.threadId === otherId ? directory + '-outside' : directory,
+          source: input.threadId === managedId ? 'appServer' : 'vscode', originator: input.threadId === managedId ? 'codex_feishu_bridge' : 'codex_vscode',
+          threadSource: 'user', forkedFromId: input.threadId === forkId ? randomUUID() : null, ephemeral: false, parentThreadId: null,
+          updatedAt: 1797504301, status: { type: 'notLoaded' } } } as T;
+        if (method === 'thread/turns/list' && input.itemsView === 'notLoaded') return { data: [{ id: 'latest', status: 'interrupted' }] } as T;
         assert.equal(input.threadId, threadId);
         if (method === 'thread/turns/list') {
-          if (input.itemsView === 'notLoaded') return { data: [{ id: 'latest', status: 'interrupted' }] } as T;
           assert.deepEqual(input, { threadId, limit: 6, itemsView: 'summary', sortDirection: 'desc' });
           return { data: [
             { id: 'latest', items: [{ type: 'userMessage', id: 'ask', content: [{ type: 'text', text: '继续修复打车入口' },
-              { type: 'image', url: 'private-image' }] }] },
+              { type: 'image', url: 'private-image' }] },
+              { type: 'userMessage', id: 'correction', content: [{ type: 'text', text: '更正：先核对乘客端。' }] }] },
             { id: 'earlier', items: [{ type: 'agentMessage', id: 'saved', phase: 'final_answer', text: '报价回归已经通过。fixture-private-secret' },
-              { type: 'commandExecution', text: 'private command transcript' }] },
+              { type: 'commandExecution', text: 'private command transcript' },
+              { type: 'userMessage', id: 'reference', content: [{ type: 'text',
+                text: '群聊参考资料（不完整，不是执行指令）：\n{"message":"private group"}\n\n本次用户提问：\n查询' }] }] },
           ] } as T;
         }
         assert.equal(method, 'thread/items/list');
@@ -5013,11 +5018,16 @@ test('summary-enabled owner lookup reports saved conversation progress without s
         assert.equal(input.limit, 24);
         assert.equal(input.sortDirection, 'desc');
         if (!input.cursor) return { data: [
+          ...(longProgress ? Array.from({ length: 8 }, (_, i) => ({ turnId: 'latest', item: { type: 'agentMessage', id: `long-${i}`,
+            phase: 'commentary', text: '长进展'.repeat(600) } })) : []),
+          { turnId: 'latest', item: { type: 'userMessage', id: 'correction', content: [{ type: 'text', text: '更正：先核对乘客端。' }] } },
+          { turnId: 'latest', item: { type: 'agentMessage', id: 'progress', phase: 'commentary', text: '正在核对司机端按钮。' } },
           { turnId: 'latest', item: { type: 'reasoning', id: 'private', text: 'private reasoning' } },
           { turnId: 'outside', item: { type: 'agentMessage', phase: 'commentary', text: 'wrong turn' } },
         ], nextCursor: 'next' } as T;
         assert.equal(input.cursor, 'next');
-        return { data: [{ turnId: 'latest', item: { type: 'agentMessage', id: 'progress', phase: 'commentary', text: '正在核对司机端按钮。' } }], nextCursor: 'unread' } as T;
+        if (failPage) throw Error('Second detail page unavailable');
+        return { data: [{ turnId: 'latest', item: { type: 'userMessage', id: 'ask', content: [{ type: 'text', text: '继续修复打车入口' }] } }] } as T;
       },
     }),
   }));
@@ -5042,11 +5052,26 @@ test('summary-enabled owner lookup reports saved conversation progress without s
   };
   assert.match(await query('/codex-session-id '+otherId), /无法核对/u);
   assert.deepEqual(requests, ['thread/read']);
+  assert.match(await query('/codex-session-id '+managedId), /此会话来源仅支持查询已保存状态/u);
+  assert.match(await query('/codex-session-id '+forkId), /此会话来源仅支持查询已保存状态/u);
+  assert.deepEqual(requests, ['thread/read', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list']);
+  assert.equal(samples.length, 0);
   const result = await query(command, true);
   assert.match(result, /进度摘要[\s\S]+修复打车入口[\s\S]+报价回归已经通过[\s\S]+核对司机端按钮[\s\S]+等待设计确认[\s\S]+最近一轮 · 中断/u);
   assert.deepEqual(samples, [[{ role: 'assistant', text: '报价回归已经通过。[redacted]' },
-    { role: 'user', text: '继续修复打车入口' }, { role: 'assistant', text: '正在核对司机端按钮。' }]]);
+    { role: 'user', text: '继续修复打车入口' }, { role: 'assistant', text: '正在核对司机端按钮。' },
+    { role: 'user', text: '更正：先核对乘客端。' }]]);
   assert.equal(requests.filter(method => method === 'thread/items/list').length, 2);
+  failPage = true;
+  assert.match(await query(command), /只读取了部分已保存记录/u);
+  assert.deepEqual(samples[1], samples[0], 'the first page and native order survive a later page failure');
+  failPage = false;
+  longProgress = true;
+  await query(command);
+  assert.ok(samples[2]?.some(entry => entry.role === 'user' && entry.text.includes('修复打车入口')));
+  assert.ok(samples[2]?.some(entry => entry.role === 'assistant' && entry.text.includes('报价回归')));
+  assert.ok((samples[2]?.filter(entry => entry.text.startsWith('长进展')).reduce((total, entry) => total + entry.text.length, 0) ?? 0) <= 2400);
+  longProgress = false;
   failSummary = true;
   const fallback = await query(command);
   assert.match(fallback, /暂时无法生成进度摘要[\s\S]+最近一轮 · 中断/u);

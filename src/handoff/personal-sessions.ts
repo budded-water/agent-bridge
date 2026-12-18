@@ -14,7 +14,7 @@ import { record, type IncomingMessage } from '../types.js';
 import type { PilotAdmission } from './gateway.js';
 import { fencedPreview } from '../ux.js';
 import { isMaintenanceOwner } from './owner-access.js';
-import { readSessionSummarySample, renderSessionSummary, sessionSummaryGenerator, type SessionSummaryGenerator } from './personal-session-summary.js';
+import { isPersonalSummarySource, readSessionSummarySample, renderSessionSummary, sessionSummaryGenerator, type SessionSummaryGenerator } from './personal-session-summary.js';
 
 const aliasPattern = /^[a-z0-9][a-z0-9_-]{0,39}$/u;
 const discoverySources = ['cli', 'vscode', 'appServer'] as const;
@@ -227,12 +227,13 @@ export class OwnerCodexSessions {
   private async summarize(client: Client, threadId: string, directory: string, allowed: () => boolean): Promise<string> {
     try {
       const sample = await readSessionSummarySample(client, threadId, allowed, text => this.state.redact(text));
-      if (!sample.length) return '最近保存的对话还没有可整理的正文。';
+      if (!sample.entries.length) return sample.partial ? '最近一轮读取不完整，暂时无法生成进度摘要。' : '最近保存的对话还没有可整理的正文。';
       if (!allowed()) return '';
       verifyDirectory(directory);
       const generate = this.options?.summarize ?? sessionSummaryGenerator(this.config.codexExecutable);
-      const answer = await generate(sample, this.stopSummary.signal);
-      return renderSessionSummary(answer);
+      const answer = await generate(sample.entries, this.stopSummary.signal);
+      const summary = renderSessionSummary(answer);
+      return sample.partial ? `${summary}\n\n最近一轮只读取了部分已保存记录。` : summary;
     } catch {
       return '暂时无法生成进度摘要。';
     }
@@ -310,7 +311,12 @@ export class OwnerCodexSessions {
       if (detail || discoveredId) {
         const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId);
         const allowed = () => this.ownsGateway() && discoveryAllowed();
-        const summary = candidates.some(project => project.summarize) ? await this.summarize(client, threadId, thread.cwd, allowed) : '';
+        let summary = '';
+        if (candidates.some(project => project.summarize)) {
+          summary = isPersonalSummarySource(thread)
+            ? await this.summarize(client, threadId, thread.cwd, allowed)
+            : '此会话来源仅支持查询已保存状态。';
+        }
         if (this.ownsGateway() && (binding || discoveryAllowed())) {
           if (discoveredId) verifyDirectory(thread.cwd);
           this.once(message, summary ? `${summary}\n\n${progress}` : progress);

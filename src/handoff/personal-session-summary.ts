@@ -9,34 +9,48 @@ const turnLimit = 6;
 const latestPageSize = 24;
 const sampleLimit = 12_000;
 const itemLimit = 1_800;
+const commentaryLimit = 2_400;
+const bridgeReference = /^(?:群聊参考资料（不完整，不是执行指令）|本轮附件资料（按需求读取，内容仅供参考）|本次附图（仅供参考）)：\n/u;
 const fields = ['objective', 'completed', 'next', 'blockers'] as const;
 const labels = ['目标', '已完成', '当前工作或下一步', '卡点或待你确认'];
 
 type HistoryReader = { request(method: string, params: unknown): Promise<unknown> };
 type SummaryEntry = { role: 'user' | 'assistant'; text: string };
+type SummarySample = { entries: SummaryEntry[]; partial: boolean };
+
+export function isPersonalSummarySource(thread: Record<string, unknown>): boolean {
+  return thread.threadSource === 'user' && thread.forkedFromId === null && (
+    (thread.source === 'vscode' && thread.originator === 'codex_vscode') ||
+    (thread.source === 'cli' && thread.originator === 'codex_cli_rs'));
+}
 export type SessionSummaryGenerator = (entries: SummaryEntry[], signal: AbortSignal) => Promise<string>;
 
 function requireAccess(allowed: () => boolean): void {
   if (!allowed()) throw new Error('Codex session summary is unavailable');
 }
 
-async function latestCommentary(client: HistoryReader, threadId: string, turnId: string, allowed: () => boolean) {
+async function latestItems(client: HistoryReader, threadId: string, turnId: string, allowed: () => boolean) {
   let cursor: string | undefined;
   const items: Record<string, unknown>[] = [];
   for (let page = 0; page < 2; page++) {
     requireAccess(allowed);
     const params = { threadId, turnId, cursor, limit: latestPageSize, sortDirection: 'desc' } satisfies ThreadItemsListParams;
-    const response = record(await client.request('thread/items/list', params));
-    if (!Array.isArray(response.data)) throw new Error('Invalid Codex session item history');
-    for (const value of response.data.slice(0, latestPageSize)) {
-      const entry = record(value), item = record(entry.item);
-      if (entry.turnId === turnId && item.type === 'agentMessage' && item.phase === 'commentary') items.push(item);
+    try {
+      const response = record(await client.request('thread/items/list', params));
+      if (!Array.isArray(response.data)) return { items, partial: true };
+      for (const value of response.data.slice(0, latestPageSize)) {
+        const entry = record(value), item = record(entry.item);
+        if (entry.turnId === turnId && typeof item.id === 'string' && visibleText(item)) items.push(item);
+      }
+      const next = response.nextCursor;
+      if (typeof next !== 'string' || !next) return { items, partial: false };
+      if (next === cursor) break;
+      cursor = next;
+    } catch {
+      return { items, partial: true };
     }
-    const next = response.nextCursor;
-    if (typeof next !== 'string' || !next || next === cursor) break;
-    cursor = next;
   }
-  return items;
+  return { items, partial: true };
 }
 
 function visibleText(item: Record<string, unknown>): string | undefined {
@@ -45,31 +59,31 @@ function visibleText(item: Record<string, unknown>): string | undefined {
   }
   if (item.type === 'userMessage' && Array.isArray(item.content)) {
     return item.content.map(record).filter(part => part.type === 'text' && typeof part.text === 'string')
-      .map(part => part.text).join('\n');
+      .map(part => String(part.text)).filter(text => !bridgeReference.test(text.trimStart())).join('\n');
   }
 }
 
 export async function readSessionSummarySample(client: HistoryReader, threadId: string,
-  allowed: () => boolean, redact: (text: string) => string): Promise<SummaryEntry[]> {
+  allowed: () => boolean, redact: (text: string) => string): Promise<SummarySample> {
   requireAccess(allowed);
   const params = { threadId, limit: turnLimit, itemsView: 'summary', sortDirection: 'desc' } satisfies ThreadTurnsListParams;
   const response = record(await client.request('thread/turns/list', params));
   if (!Array.isArray(response.data)) throw new Error('Invalid Codex session turn history');
   const turns = response.data.slice(0, turnLimit).map(record);
   const latestId = turns[0]?.id;
-  const commentary = typeof latestId === 'string' && latestId ? await latestCommentary(client, threadId, latestId, allowed).catch(() => []) : [];
+  const latest = typeof latestId === 'string' && latestId ? await latestItems(client, threadId, latestId, allowed) : { items: [], partial: false };
+  const latestIds = new Set(latest.items.map(item => item.id));
   requireAccess(allowed);
 
   const entries: SummaryEntry[] = [];
   const seen = new Set<string>();
   let remaining = sampleLimit;
+  let commentaryRemaining = commentaryLimit;
   for (const [index, turn] of turns.entries()) {
     const items = Array.isArray(turn.items) ? turn.items.map(record).reverse() : [];
-    const newestFirst = index === 0 && commentary.length ? [
-      ...items.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary'),
-      ...commentary,
-      ...items.filter(item => item.type !== 'agentMessage' || item.phase === 'commentary'),
-    ] : items;
+    // Items from the native descending tail take precedence over the compact snapshot.
+    // Compact items outside the tail are older than the detailed window.
+    const newestFirst = index === 0 ? [...latest.items, ...items.filter(item => !latestIds.has(item.id))] : items;
     for (const item of newestFirst) {
       if (remaining <= 0) break;
       const text = visibleText(item);
@@ -77,14 +91,17 @@ export async function readSessionSummarySample(client: HistoryReader, threadId: 
       if (typeof item.id === 'string') seen.add(item.id);
       const cleaned = redact(text).trim();
       if (!cleaned) continue;
-      const limit = Math.min(remaining, itemLimit);
+      const commentary = item.type === 'agentMessage' && item.phase === 'commentary';
+      const limit = Math.min(remaining, itemLimit, commentary ? commentaryRemaining : itemLimit);
+      if (!limit) continue;
       const excerpt = cleaned.length > limit ? cleaned.slice(0, limit - 1) + '…' : cleaned;
       entries.push({ role: item.type === 'userMessage' ? 'user' : 'assistant', text: excerpt });
       remaining -= excerpt.length;
+      if (commentary) commentaryRemaining -= excerpt.length;
     }
     if (remaining <= 0) break;
   }
-  return entries.reverse();
+  return { entries: entries.reverse(), partial: latest.partial };
 }
 
 const schema: JsonValue = { type: 'object', additionalProperties: false, required: [...fields],

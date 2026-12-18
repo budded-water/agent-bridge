@@ -135,7 +135,7 @@ P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现
 }
 ```
 
-要在某个项目的 `/codex-session-id` 回复中增加进度摘要，将该项目的路径改为 `{"directory":"/absolute/path/to/worktree","summarize":true}`。原有字符串路径继续查询状态。开启摘要后，网关会把最近保存的少量用户及助手可见文字传给本机 Codex 所配置的模型。模型在独立的临时会话运行，不续接原会话；工具输出、推理和附件不传入模型。只给愿意开启此内容范围的项目设置 `summarize`。
+要在某个项目的 `/codex-session-id` 回复中增加进度摘要，将该项目的路径改为 `{"directory":"/absolute/path/to/worktree","summarize":true}`。原有字符串路径继续查询状态。摘要适用于能识别为本人直接创建的 Codex CLI 或编辑器会话，其他来源和分叉会话继续提供状态。开启摘要后，网关会把最近保存的少量用户及助手可见文字传给本机 Codex 所配置的模型。模型在独立的临时会话运行，不续接原会话；工具输出、推理和附件不传入模型。只给愿意开启此内容范围的项目设置 `summarize`。
 
 [飞书命令与结果字段](usage.md#本机-codex-会话)
 
