@@ -11,7 +11,7 @@ import { AutoloopSource, SourceOutbox } from './source.js';
 import { PilotInteractions } from './interactions.js';
 import { matterIntentClassifier } from './matter-intent.js';
 import { pilotMaintenance } from './maintenance.js';
-import { personalSessions } from './personal-sessions.js';
+import { personalCodexProjects, personalSessions } from './personal-sessions.js';
 import { queueVisualReceipt } from './visual-receipt.js';
 import { readVisualInspection, visualWorkflows } from './visual-review-workflow.js';
 import { verificationProfiles } from './verification-profile.js';
@@ -30,6 +30,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
   const sourceKey = process.env.HANDOFF_SOURCE_KEY;
   const profiles = verificationProfiles(value.verificationProfiles);
   const codexSessions = personalSessions(value.personalCodexSessions);
+  const codexProjects = personalCodexProjects(value.personalCodexProjects);
   const workflows = visualWorkflows(value.visualReviewWorkflows);
   const deferredFollowups = value.deferredFollowups === true;
   if (value.ownerChannelReplies !== undefined && typeof value.ownerChannelReplies !== 'boolean') throw Error('Invalid owner channel replies setting');
@@ -109,6 +110,7 @@ export async function startPilot(config: Config, auth: { appId: string; appSecre
       interactions = new PilotInteractions(admission, config, source, native, feishu, feishu,
         [auth.appSecret, sourceKey, process.env.OPENAI_API_KEY ?? ''], feishu, profiles, workflows, lease.assertHeld, deferredFollowups, classifyMatter, {
           registry: codexSessions,
+          projects: codexProjects,
           assertOwnership: () => {
             if (stopping) throw new Error('Gateway is stopping');
             lease.assertHeld();

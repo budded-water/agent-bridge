@@ -8,6 +8,8 @@ User-facing onboarding: [installation](installation.md), [configuration](configu
 
 The managed handoff gateway's optional `personalCodexSessions` registry binds an enrolled private owner and local alias to a native thread UUID and canonical directory. An isolated app-server client reads stored metadata and one turn header. Native queue submission uses the actual Feishu message as its durable transport identity and keeps uncertain writes from replaying. Native Codex owns queue consumption. This route makes no Autoloop request or execution grant.
 
+The optional `personalCodexProjects` configuration enables owner-private discovery. `thread/list` queries the local state index for one exact, independently configured directory and returns bounded title, time and thread ID metadata. ID lookup checks the stored thread identity, source and directory before requesting its latest turn header. Explicit registration through `personalCodexSessions` still owns native queue authority. The discovery directory map does not participate in task admission.
+
 ## Runtime entries and delivered evolution
 
 The [agent system plan](agent-system-plan.md) records the selected composition and remaining roadmap. The [isolated P0 probe](autoloop-p0.md) now exercises a pinned Autoloop Hub/Worker and the existing native Bridge through a standalone plugin. It uses temporary state and a synthetic transport; the production entry point does not import it. The components below remain the production architecture. P0 does not replace its queue, activate a bot or add a permanent service.

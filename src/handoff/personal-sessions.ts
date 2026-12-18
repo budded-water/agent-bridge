@@ -4,15 +4,21 @@ import { isAbsolute, resolve } from 'node:path';
 import { CodexClient } from '../codex/client.js';
 import type { ThreadQueueAddParams } from '../codex/generated/v2/ThreadQueueAddParams.js';
 import type { ThreadQueueAddResponse } from '../codex/generated/v2/ThreadQueueAddResponse.js';
+import type { ThreadListParams } from '../codex/generated/v2/ThreadListParams.js';
 import type { ThreadReadParams } from '../codex/generated/v2/ThreadReadParams.js';
 import type { ThreadTurnsListParams } from '../codex/generated/v2/ThreadTurnsListParams.js';
 import type { Config } from '../config.js';
 import type { State } from '../state.js';
 import { record, type IncomingMessage } from '../types.js';
 import type { PilotAdmission } from './gateway.js';
+import { fencedPreview } from '../ux.js';
 import { isMaintenanceOwner } from './owner-access.js';
 
 const aliasPattern = /^[a-z0-9][a-z0-9_-]{0,39}$/u;
+const discoverySources = ['cli', 'vscode', 'appServer'] as const;
+const discoveryLimit = 10;
+const searchPageSize = 25;
+const searchPageLimit = 3;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const updatedTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -24,10 +30,12 @@ const turnLabels = new Map([
 const unknownQueue = (alias: string) => `Codex 会话 · ${alias}\n入队结果尚未确认，请先核对原会话队列。Zhe 不会自动重试。`;
 const usage = '发送 /codex-sessions 查看已登记会话，/codex-session 别名 查看进度，/codex-queue 别名 指令 排入下一轮。';
 
+const discoveryUsage = '发送 /codex-sessions 项目 [标题] 查找会话，/codex-session-id 完整ID 查看进度。';
+
 type Binding = { threadId: string; directory: string };
 export type PersonalSessions = ReadonlyMap<string, Binding>;
 type Client = Pick<CodexClient, 'start' | 'close' | 'request'>;
-export type PersonalCodexOptions = { registry: PersonalSessions; connect?: () => Client; assertOwnership?: () => void };
+export type PersonalCodexOptions = { registry: PersonalSessions; projects?: ReadonlyMap<string, string>; connect?: () => Client; assertOwnership?: () => void };
 
 export function personalSessions(value: unknown): PersonalSessions {
   const registry = new Map<string, Binding>();
@@ -44,15 +52,65 @@ export function personalSessions(value: unknown): PersonalSessions {
   return registry;
 }
 
+export function personalCodexProjects(value: unknown): ReadonlyMap<string, string> {
+  const projects = new Map<string, string>();
+  if (value === undefined) return projects;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid personal Codex project registry');
+  for (const [alias, directory] of Object.entries(value)) {
+    if (!aliasPattern.test(alias) || typeof directory !== 'string' || !isAbsolute(directory)) {
+      throw new Error('Invalid personal Codex project entry');
+    }
+    const canonical = resolve(directory);
+    if (canonical === '/') throw new Error('Invalid personal Codex project entry');
+    projects.set(alias, canonical);
+  }
+  return projects;
+}
+
+function verifyDirectory(directory: string): void {
+  if (realpathSync(directory) !== directory || !statSync(directory).isDirectory()) {
+    throw new Error('Configured Codex directory is unavailable');
+  }
+}
+
+function discoveryThread(thread: Record<string, unknown>): boolean {
+  return discoverySources.some(source => source === thread.source) &&
+    thread.ephemeral === false && thread.parentThreadId === null;
+}
+
+function savedTime(value: unknown): string | undefined {
+  if (typeof value !== 'number') return;
+  const time = new Date(value * 1000);
+  if (Number.isFinite(time.valueOf())) return updatedTime.format(time);
+}
+
+function listTitle(value: unknown): string {
+  if (typeof value !== 'string') return '未命名会话';
+  const clean = value.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim();
+  return Array.from(clean).slice(0, 72).join('') || '未命名会话';
+}
+
 export class OwnerCodexSessions {
   private work: Promise<void> = Promise.resolve();
   private stopping = false;
   private inFlight?: string;
 
-  readonly registry: PersonalSessions;
+  private readonly registry: PersonalSessions;
+  private readonly projects: ReadonlyMap<string, string>;
 
   constructor(private admission: PilotAdmission, private config: Config, private state: State, private options?: PersonalCodexOptions) {
     this.registry = options?.registry ?? new Map();
+    this.projects = options?.projects ?? new Map();
+  }
+
+  get enabled(): boolean { return this.registry.size > 0 || this.projects.size > 0; }
+
+  help(): string[] {
+    return [
+      '- `/codex-sessions` 查看可查询项目和已登记别名',
+      ...(this.projects.size ? ['- `/codex-sessions 项目 [标题]` 查找会话', '- `/codex-session-id 完整ID` 查看进度'] : []),
+      ...(this.registry.size ? ['- `/codex-session 别名` 查看进度', '- `/codex-queue 别名 指令` 向已登记会话排队'] : []),
+    ];
   }
 
   allows(message: IncomingMessage): boolean {
@@ -102,20 +160,96 @@ export class OwnerCodexSessions {
     });
   }
 
+  private async list(client: Client, project: string, directory: string, title: string | undefined): Promise<string> {
+    verifyDirectory(directory);
+    const foldedTitle = title?.toLowerCase() ?? '';
+    const pageSize = title ? searchPageSize : discoveryLimit;
+    const seen = new Set<string>();
+    const rows: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < (title ? searchPageLimit : 1); page++) {
+      if (!this.ownsGateway() || !this.admission.ownerPrivateChatConfirmed()) throw new Error('Codex discovery is unavailable');
+      const params = { cwd: directory, searchTerm: title, cursor, archived: false, sortKey: 'updated_at', sortDirection: 'desc',
+        limit: pageSize, sourceKinds: [...discoverySources], useStateDbOnly: true } satisfies ThreadListParams;
+      const response = record(await client.request('thread/list', params));
+      if (!Array.isArray(response.data)) throw new Error('Invalid Codex thread list');
+      for (const raw of response.data.slice(0, pageSize)) {
+        const thread = record(raw);
+        if (typeof thread.id !== 'string' || !uuid.test(thread.id) || thread.cwd !== directory || !discoveryThread(thread)) continue;
+        // The native search also matches conversation previews, which are outside the title filter.
+        if (title && (typeof thread.name !== 'string' ||
+            (!thread.name.includes(title) && !thread.name.toLowerCase().includes(foldedTitle)))) continue;
+        const id = thread.id.toLowerCase();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        rows.push(`${listTitle(thread.name)} · ${savedTime(thread.updatedAt) ?? '保存时间未知'}\n${id}`);
+        if (rows.length === discoveryLimit) break;
+      }
+      const next = response.nextCursor;
+      if (typeof next !== 'string' || !next) { cursor = undefined; break; }
+      if (next === cursor || rows.length === discoveryLimit) break;
+      cursor = next;
+    }
+    verifyDirectory(directory);
+    const limited = title && cursor && rows.length < discoveryLimit ? '本次仅检查了部分候选。可尝试更具体的标题。' : undefined;
+    return [
+      rows.length ? `项目 ${project} 的近期 Codex 会话（北京时间）` : `项目 ${project} 中没有找到符合条件的会话。`,
+      ...(rows.length ? [fencedPreview(rows.join('\n\n')), '复制完整 ID 后发送 /codex-session-id 完整ID 查看进度。'] : []),
+      ...(limited ? [limited] : []),
+    ].join('\n\n');
+  }
+
+  private async progress(client: Client, label: string, thread: Record<string, unknown>, threadId: string): Promise<string> {
+    const params = { threadId, limit: 1, itemsView: 'notLoaded' } satisfies ThreadTurnsListParams;
+    const history = record(await client.request('thread/turns/list', params)).data;
+    const turn = Array.isArray(history) ? record(history[0]) : {};
+    const status = record(thread.status).type;
+    const activity = status === 'active' ? '正在运行' : status === 'idle' ? '空闲' : '实时状态待核实';
+    const updatedAt = savedTime(thread.updatedAt);
+    return [
+      `Codex 会话 · ${label}`,
+      `当前活动 · ${activity}`,
+      ...(updatedAt ? [`最后保存 · ${updatedAt}（北京时间）`] : []),
+      `最近一轮 · ${turnLabels.get(String(turn.status)) ?? '无可确认记录'}`,
+    ].join('\n');
+  }
+
   private async handle(message: IncomingMessage): Promise<void> {
     if (!this.ownsGateway() || this.state.hasSeen(message)) return;
-    if (message.text.trim() === '/codex-sessions') {
+    const command = message.text.trim();
+    if (command === '/codex-sessions') {
       const aliases = Array.from(this.registry.keys()).sort().join('、');
-      this.once(message, aliases ? `已登记的 Codex 会话 · ${aliases}\n${usage}` : '还没有登记可从飞书访问的 Codex 会话。');
+      const projects = Array.from(this.projects.keys()).sort().join('、');
+      this.once(message, [
+        aliases ? `已登记的 Codex 会话 · ${aliases}\n${usage}` : '还没有为排队指令登记会话别名。',
+        ...(projects ? [`可查询的 Codex 项目 · ${projects}\n${discoveryUsage}`] : []),
+      ].join('\n\n'));
       return;
     }
-    const detail = /^\/codex-session\s+([a-z0-9][a-z0-9_-]{0,39})$/u.exec(message.text.trim());
-    const queue = /^\/codex-queue[ \t]+([a-z0-9][a-z0-9_-]{0,39})\s+([\s\S]+)$/u.exec(message.text.trim());
+    const discoveryAllowed = () => this.projects.size > 0 && this.admission.ownerPrivateChatConfirmed();
+    const discoveryCommand = this.projects.size > 0 && /^\/codex-(?:sessions|session-id)[ \t]/u.test(command);
+    let showDiscovery = false;
+    if (discoveryCommand) {
+      try {
+        this.admission.confirmOwnerPrivateChat(message);
+        showDiscovery = discoveryAllowed();
+      } catch {
+        this.once(message, '暂时无法确认这个飞书私聊，请稍后再查询。');
+        return;
+      }
+    }
+    const list = /^\/codex-sessions[ \t]+([a-z0-9][a-z0-9_-]{0,39})(?:[ \t]+([^\r\n]{1,120}))?$/u.exec(command);
+    const project = showDiscovery && list ? this.projects.get(list[1]!) : undefined;
+    const detail = /^\/codex-session\s+([a-z0-9][a-z0-9_-]{0,39})$/u.exec(command);
+    const idDetail = /^\/codex-session-id[ \t]+([0-9a-f-]{36})$/iu.exec(command);
+    const queue = /^\/codex-queue[ \t]+([a-z0-9][a-z0-9_-]{0,39})\s+([\s\S]+)$/u.exec(command);
     const alias = detail?.[1] ?? queue?.[1];
     const binding = alias && this.registry.get(alias);
+    const discoveredId = showDiscovery && idDetail?.[1] && uuid.test(idDetail[1]) ? idDetail[1].toLowerCase() : undefined;
+    const threadId = (binding && binding.threadId) || discoveredId;
     const text = queue?.[2];
-    if (!binding || (queue && (!text || text.length > 4000))) {
-      this.once(message, usage);
+    if ((!project && !threadId) || (queue && (!text || text.length > 4000))) {
+      this.once(message, showDiscovery ? `${usage}\n${discoveryUsage}` : usage);
       return;
     }
 
@@ -125,31 +259,35 @@ export class OwnerCodexSessions {
     }
     let client: Client | undefined;
     try {
-      if (realpathSync(binding.directory) !== binding.directory || !statSync(binding.directory).isDirectory()) {
-        throw new Error('Registered Codex directory is unavailable');
-      }
+      if (binding) verifyDirectory(binding.directory);
       client = this.options?.connect?.() ?? new CodexClient(this.config.codexExecutable, [], 5_000);
       await client.start();
-      const read = { threadId: binding.threadId, includeTurns: false } satisfies ThreadReadParams;
-      const thread = record(record(await client.request('thread/read', read)).thread);
-      if (thread.id !== binding.threadId || typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd) ||
-          realpathSync(thread.cwd) !== binding.directory || realpathSync(binding.directory) !== binding.directory) {
-        throw new Error('Registered Codex thread does not match its directory');
+      if (!this.ownsGateway()) return;
+      if (project && list) {
+        const result = await this.list(client, list[1]!, project, list[2]?.trim());
+        if (this.ownsGateway() && discoveryAllowed()) this.once(message, result);
+        return;
       }
-      if (detail) {
-        const params = { threadId: binding.threadId, limit: 1, itemsView: 'notLoaded' } satisfies ThreadTurnsListParams;
-        const history = record(await client.request('thread/turns/list', params)).data;
-        const turn = Array.isArray(history) ? record(history[0]) : {};
-        const status = record(thread.status).type;
-        const activity = status === 'active' ? '正在运行' : status === 'idle' ? '空闲' : '实时状态待核实';
-        const updatedAt = typeof thread.updatedAt === 'number' && Number.isFinite(thread.updatedAt) ? new Date(thread.updatedAt * 1000) : undefined;
-        if (!this.ownsGateway()) return;
-        this.once(message, [
-          `Codex 会话 · ${alias}`,
-          `当前活动 · ${activity}`,
-          ...(updatedAt && Number.isFinite(updatedAt.valueOf()) ? [`最后保存 · ${updatedTime.format(updatedAt)}（北京时间）`] : []),
-          `最近一轮 · ${turnLabels.get(String(turn.status)) ?? '无可确认记录'}`,
-        ].join('\n'));
+      if (!threadId) return;
+      const read = { threadId, includeTurns: false } satisfies ThreadReadParams;
+      const thread = record(record(await client.request('thread/read', read)).thread);
+      if (thread.id !== threadId || typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd)) {
+        throw new Error('Codex thread does not match its identity');
+      }
+      if (binding) {
+        if (realpathSync(thread.cwd) !== binding.directory) throw new Error('Registered Codex thread does not match its directory');
+        verifyDirectory(binding.directory);
+      } else if (!discoveryAllowed() || !discoveryThread(thread) || !Array.from(this.projects.values()).includes(thread.cwd)) {
+        throw new Error('Codex thread is outside the discovery scope');
+      } else {
+        verifyDirectory(thread.cwd);
+      }
+      if (detail || discoveredId) {
+        const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId);
+        if (this.ownsGateway() && (binding || discoveryAllowed())) {
+          if (discoveredId) verifyDirectory(thread.cwd);
+          this.once(message, progress);
+        }
         return;
       }
       if (!this.ownsGateway()) return;
@@ -160,7 +298,7 @@ export class OwnerCodexSessions {
       if (!this.state.reservePersonalQueue(message, alias!)) return;
       this.inFlight = message.id;
       const clientUserMessageId = createHash('sha256').update(JSON.stringify([message.tenant, message.id])).digest('hex');
-      const params = { threadId: binding.threadId, clientUserMessageId,
+      const params = { threadId, clientUserMessageId,
         input: [{ type: 'text', text: text!, text_elements: [] }] } satisfies ThreadQueueAddParams;
       const result = await client.request<ThreadQueueAddResponse>('thread/queue/add', params);
       if (!uuid.test(result?.queuedSubmission?.id ?? '') || result.queuedSubmission.clientUserMessageId !== clientUserMessageId) {
@@ -171,7 +309,8 @@ export class OwnerCodexSessions {
     } catch {
       if (!this.ownsGateway()) return;
       if (this.inFlight === message.id) this.state.finishPersonalQueue(message, unknownQueue(alias!));
-      else this.once(message, '暂时无法核对已登记的 Codex 会话，本次没有提交指令。');
+      else this.once(message, project || discoveredId ? '暂时无法核对这个项目中的 Codex 会话。' :
+        '暂时无法核对已登记的 Codex 会话，本次没有提交指令。');
     } finally {
       this.inFlight = undefined;
       await client?.close();

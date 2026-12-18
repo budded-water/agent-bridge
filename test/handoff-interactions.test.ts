@@ -14,7 +14,7 @@ import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/g
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
 import { NativeExecutions, type ManagedCodex } from '../src/handoff/native.js';
 import { PilotInteractions } from '../src/handoff/interactions.js';
-import { personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
+import { personalCodexProjects, personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
@@ -4728,6 +4728,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
       login: { threadId, directory },
       stale: { threadId: randomUUID(), directory: join(directory, 'deleted-worktree') },
     }),
+    projects: personalCodexProjects({ ride: directory }),
     assertOwnership: () => { if (!ownsGateway) throw Error('Gateway owner changed'); },
     connect: () => ({
       async start() {}, async close() { closedClients++; },
@@ -4754,6 +4755,9 @@ test('owner Codex commands validate binding, report stored progress and queue on
   }));
   h.config.approvalUsers = ['ou_owner', 'ou_admin'];
   h.config.approvalChat = 'chat';
+  const confirmation = t.mock.method(h.admission, 'confirmOwnerPrivateChat', () => {
+    throw Error('Private chat enrollment cannot be saved');
+  });
   const flushUntil = async (message: string, text: RegExp) => {
     for (let attempt = 0; attempt < 50; attempt++) {
       await h.interactions.flush();
@@ -4790,6 +4794,9 @@ test('owner Codex commands validate binding, report stored progress and queue on
   const unknownAlias = h.actor('/codex-session unknown');
   h.interactions.receive(unknownAlias);
   await flushUntil(unknownAlias.id, /发送 \/codex-sessions/u);
+  const aliases = h.actor('/codex-sessions');
+  h.interactions.receive(aliases);
+  await flushUntil(aliases.id, /已登记的 Codex 会话 · login/u);
   assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
 
   mismatched = true;
@@ -4812,6 +4819,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
   h.interactions.receive(first);
   h.interactions.receive(first);
   await flushUntil(first.id, /Codex 已确认入队/u);
+  assert.equal(confirmation.mock.callCount(), 0, 'registered alias commands must not write discovery enrollment');
   assert.deepEqual(calls.find(call => call.method === 'thread/queue/add')?.params.input,
     [{ type: 'text', text: '跑回归\n  保留缩进', text_elements: [] }]);
   assert.ok(h.sent.some(row => row.text.includes(submission)));
@@ -4885,6 +4893,86 @@ test('owner Codex commands validate binding, report stored progress and queue on
     assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expectedDispatches);
   }
   assert.equal(h.admission.store.requests().length, 0);
+});
+
+test('owner Codex discovery limits title listing and direct progress to configured directories without granting queue access', async t => {
+  const first = randomUUID(), second = randomUUID(), outside = randomUUID(), child = randomUUID(), previewOnly = randomUUID();
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => {
+    const row = { name: 'Review 打车需求', cwd: directory, source: 'vscode', ephemeral: false, parentThreadId: null,
+      updatedAt: 1797504301, status: { type: 'notLoaded' }, preview: 'private transcript' };
+    const threads = [
+      { ...row, id: first }, { ...row, id: second, updatedAt: row.updatedAt - 3_600, source: 'cli' },
+      { ...row, id: outside, cwd: directory + '-outside', name: 'outside project' },
+      { ...row, id: child, source: 'appServer', parentThreadId: first, name: 'child thread' },
+    ];
+    return {
+      registry: personalSessions({ [first]: { threadId: second, directory } }), projects: personalCodexProjects({ ride: directory }),
+      connect: () => ({
+        async start() {}, async close() {},
+        async request<T>(method: string, input: unknown): Promise<T> {
+          const params = input as Record<string, unknown>;
+          calls.push({ method, params });
+          if (method === 'thread/list') {
+            if (params.searchTerm === 'Σ') return { data: [{ ...row, id: first, name: 'ΟΣ' }] } as T;
+            if (params.searchTerm === '找不到') {
+              const index = params.cursor ? Number(String(params.cursor).split('-')[1]) : 0;
+              return { data: [{ ...row, id: previewOnly, name: 'Unrelated title', preview: '找不到' }], nextCursor: 'limit-'+(index+1) } as T;
+            }
+            assert.deepEqual(params, { cwd: directory, searchTerm: '打车需求', cursor: calls.length === 1 ? undefined : 'next',
+              archived: false, sortKey: 'updated_at', sortDirection: 'desc', limit: 25, sourceKinds: ['cli', 'vscode', 'appServer'],
+              useStateDbOnly: true });
+            if (!params.cursor) return { data: [{ ...row, id: previewOnly, name: 'Unrelated title', preview: '打车需求' }], nextCursor: 'next' } as T;
+            return { data: threads } as T;
+          }
+          if (method === 'thread/read') {
+            assert.equal(params.includeTurns, false);
+            return { thread: threads.find(thread => thread.id === params.threadId) } as T;
+          }
+          assert.equal(method, 'thread/turns/list');
+          assert.deepEqual(params, { threadId: params.threadId, limit: 1, itemsView: 'notLoaded' });
+          assert.ok(params.threadId === first || params.threadId === second);
+          return { data: [{ status: params.threadId === first ? 'interrupted' : 'completed' }] } as T;
+        },
+      }),
+    };
+  });
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  async function query(text: string): Promise<string> {
+    const event = h.actor(text);
+    assert.equal(h.interactions.receive(event).status, 'personal-codex');
+    await drain(h);
+    const replies = h.sent.filter(row => row.options?.replyTo === event.id);
+    assert.equal(replies.length, 1);
+    return replies[0]!.text;
+  }
+
+  for (const sender of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }]) {
+    assert.equal(h.interactions.receive(h.actor('/codex-sessions ride 打车需求', sender)).status, 'rejected');
+  }
+  assert.equal(h.admission.ownerPrivateChatConfirmed(), false);
+  assert.match(await query('/codex-sessions'), /可查询的 Codex 项目 · ride/u);
+  assert.match(await query('/codex-sessions arbitrary'), /发送 \/codex-sessions 项目/u);
+  assert.equal(calls.length, 0);
+
+  const list = await query('/codex-sessions ride 打车需求');
+  assert.equal(list.match(/Review 打车需求/gu)?.length, 2);
+  assert.ok(list.includes(first) && list.includes(second));
+  assert.doesNotMatch(list, /private transcript|outside project|child thread|Unrelated title/u);
+  assert.ok(!list.includes(previewOnly));
+  assert.match(await query('/codex-session-id '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
+  assert.match(await query('/codex-session '+first), /最近一轮 · 已结束/u);
+  assert.match(await query('/codex-session-id '+outside), /无法核对/u);
+  assert.match(await query('/codex-session-id '+child), /无法核对/u);
+  assert.match(await query('/codex-queue '+second+' no grant'), /已登记/u);
+  assert.deepEqual(calls.map(call => call.method), ['thread/list', 'thread/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/read']);
+  assert.match(await query('/codex-sessions ride 找不到'), /没有找到[\s\S]+仅检查了部分候选/u);
+  assert.deepEqual(calls.slice(-3).map(call => call.params.cursor), [undefined, 'limit-1', 'limit-2']);
+  assert.equal(calls.length, 11);
+  assert.match(await query('/codex-sessions ride Σ'), /ΟΣ/u);
+  assert.equal(h.codex.calls.length, 0);
+  assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });
 
 test('personal session registration requires exact unique threads and a local directory', t => {

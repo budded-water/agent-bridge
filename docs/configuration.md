@@ -115,18 +115,27 @@ P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现
 
 ## 登记本机 Codex 手动会话
 
-在管理网关的私有 `HANDOFF_CONFIG` 文件里加入可选字段 `personalCodexSessions`，设置后由部署者重启 managed gateway。不填写或留空时功能关闭。普通 bridge 配置和团队/个人模板沿用原默认值。
+管理网关按私有 `HANDOFF_CONFIG` 配置开启查询和排队入口。修改后重启 managed gateway。不填写时各入口保持默认关闭。普通 Bridge 的团队和个人模板沿用原默认值。
+
+`personalCodexProjects` 将项目别名映射到可查询的会话工作目录。每个目录只匹配工作目录与其完全相同的会话，子目录和其他 worktree 需要单独配置。Codex 须能访问原会话的本机存储。该配置只开放本机 Codex 查询，与派单项目配置独立。
+
+`personalCodexSessions` 将会话别名映射到原会话的 UUID 和工作目录，用于按别名查询和排队。项目和会话别名使用 1–40 个小写字母、数字、下划线或连字符，以字母或数字开头。配置目录使用真实的绝对路径。查询会在运行时核对目录和线程身份。
 
 ```json
-"personalCodexSessions": {
-  "login": {
-    "threadId": "00000000-0000-0000-0000-000000000000",
-    "directory": "/absolute/path/to/your/worktree"
+{
+  "personalCodexProjects": {
+    "ride": "/absolute/path/to/your/ride-worktree"
+  },
+  "personalCodexSessions": {
+    "login": {
+      "threadId": "00000000-0000-0000-0000-000000000000",
+      "directory": "/absolute/path/to/your/login-worktree"
+    }
   }
 }
 ```
 
-用原会话的准确 UUID 和工作目录的真实绝对路径替换占位值。Zhe 启动的 Codex 须使用和原会话可共享的本机会话存储。别名使用 1–40 个小写字母、数字、下划线或连字符，从字母或数字开始。项目目录以及会话 ID 会在每次访问时核对。目录被移除时，其他会话仍可使用。只登记你愿意开放给本人维护私聊的会话，优先使用专用 worktree。
+[飞书命令与结果字段](usage.md#本机-codex-会话)
 
 ## 审批卡片
 
