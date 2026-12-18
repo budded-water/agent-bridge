@@ -8,7 +8,7 @@ This independent TypeScript project bridges Feishu private chat and group @menti
 
 - Use topic branches and pull requests targeting the repository's actual default branch.
 - Use Conventional Commit messages.
-- Keep PRs open unless the user authorizes merging.
+- A user request to deploy an identified Agent Bridge change authorizes merging its PR as part of that deployment after required checks and independent review pass. An explicit PR-only or no-merge instruction takes precedence. For work limited to implementation or review, keep the PR open until the user authorizes merge or deployment. Follow the authorization and checks for the requested deployment target.
 - Run checks appropriate to the change. Runtime behavior requires meaningful tests, especially around authorization, retries, approvals, and recovery.
 - Required local and CI check: `npm run check`. Run `npm run smoke:codex` separately for local protocol changes; it performs no inference. Keep the Codex release and generated types synchronized through `npm run protocol:generate`.
 - Before claiming implementation complete, synchronize source, configuration examples, README status, architecture, implementation plan, and PR description.
