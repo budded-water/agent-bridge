@@ -55,7 +55,7 @@
 - `/codex-session-id 完整ID` 查看允许项目中指定会话的最近保存时间、上轮状态和可核实的活动。`/codex-session login` 也支持用已登记的别名查看。独立查询进程无法观察到桌面实时活动时显示「实时状态待核实」。为项目开启摘要后，按 ID 查询还会说明目标、已完成事项、当前工作或下一步、以及明确的卡点或待确认事项。
 - `/codex-queue login 把登录回归跑完` 向已登记的 `login` 会话排下一条指令。原会话何时执行、工具策略和原生审批由原 Codex 管理。结果不明确时先核对原会话队列，网关不会自动重发。
 
-要实时控制一个[已绑定共享 app-server 的 CLI 会话](configuration.md#共享-cli-会话的实时控制)，在本人维护私聊中使用下列命令。按 `/codex-live` 回复给出的轮次 ID 操作。
+要实时控制一个[已绑定共享 app-server 的 CLI 会话](configuration.md#共享-cli-会话的实时控制)，在本人维护私聊中使用下列命令。按 `/codex-live` 回复给出的轮次 ID 操作，补充和停止指令用纯文本发送。
 
 - `/codex-live login` 查看共享 app-server 上的实际活动和当前轮次 ID。
 - `/codex-steer login 轮次ID 先核对登录回归` 给指定运行轮补充要求。

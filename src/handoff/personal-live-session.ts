@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { codexThreadId } from '../codex/session-queries.js';
+import { codexLiveQuery, codexThreadId } from '../codex/session-queries.js';
 import { LocalCodexRejection, type connectLocalCodex } from '../codex/local-socket.js';
 import type { ThreadReadParams } from '../codex/generated/v2/ThreadReadParams.js';
 import type { ThreadTurnsListParams } from '../codex/generated/v2/ThreadTurnsListParams.js';
@@ -18,13 +18,14 @@ export const liveCodexHelp = [
 ].join('\n');
 
 export function parseLiveCodexCommand(command: string) {
-  const match = /^\/codex-(live|steer|stop)[ \t]+([a-z0-9][a-z0-9_-]{0,39})(?:[ \t]+([a-zA-Z0-9-]+))?(?:\s+([\s\S]+))?$/u.exec(command);
+  const liveAlias = codexLiveQuery.exec(command)?.[1];
+  if (liveAlias) return { action: 'live', alias: liveAlias } as const;
+  const match = /^\/codex-(steer|stop)[ \t]+([a-z0-9][a-z0-9_-]{0,39})[ \t]+([a-fA-F0-9-]{36})(?:\s+([\s\S]+))?$/u.exec(command);
   if (!match) return;
   const [, action, alias, turn, text] = match;
-  if (action === 'live' && !turn && !text) return { action, alias: alias! } as const;
-  if (!turn || !codexThreadId.test(turn)) return;
-  if (action === 'stop' && !text) return { action, alias: alias!, turn: turn.toLowerCase() } as const;
-  if (action === 'steer' && text && text.length <= 4000) return { action, alias: alias!, turn: turn.toLowerCase(), text } as const;
+  if (!alias || !turn || !codexThreadId.test(turn)) return;
+  if (action === 'stop' && !text) return { action, alias, turn: turn.toLowerCase() } as const;
+  if (action === 'steer' && text && text.length <= 4000) return { action, alias, turn: turn.toLowerCase(), text } as const;
 }
 
 async function recentTurns(client: LiveCodexClient, threadId: string, limit: number) {

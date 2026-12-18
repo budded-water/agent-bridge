@@ -4805,7 +4805,18 @@ test('owner personal Codex controls use an exact live turn and do not replay int
   mismatchedDirectory = false;
   await send(`/codex-stop cli ${nextTurn}`, /目标轮次已结束或无法核对/);
   assert.equal(writes.length, 0);
-  const view = await send('/codex-live cli', /当前活动 · 正在运行/);
+  const rich = (text: string) => {
+    const actor = h.actor(text);
+    const content = JSON.stringify({ title: '', content: [[{ tag: 'code_block', text }]] });
+    return normalizeMessage({ tenant_key: actor.tenant, sender: { sender_type: 'user', sender_id: { open_id: actor.user } },
+      message: { message_id: actor.id, chat_id: actor.chat, chat_type: 'p2p', message_type: 'post', content } });
+  };
+  const richStop = rich(`/codex-stop cli ${turnId}`);
+  assert.equal(richStop?.unsupported, 'post');
+  const richView = rich('/codex-live cli');
+  assert.ok(richView);
+  assert.equal(h.interactions.receive(richView).status, 'personal-codex');
+  const view = await replies(richView.id, /当前活动 · 正在运行/);
   assert.ok(view[0]?.includes(`/codex-stop cli ${turnId}`));
   await send(`/codex-steer cli ${turnId} 保留\n  缩进`, /补充已传给指定轮次/);
   const stop = h.actor(`/codex-stop cli ${turnId}`);
