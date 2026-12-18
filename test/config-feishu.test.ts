@@ -28,7 +28,9 @@ test('Feishu normalizes single-line Codex queries in private text-only posts and
   const id = '01930000-0000-7000-8000-000000000001';
   const post = (rows: unknown[][]) => ({ ...valid, message: { ...valid.message, message_type: 'post',
     content: JSON.stringify({ title: '', content: rows, content_v2: rows }) } });
-  for (const text of ['/codex-sessions', '/codex-sessions ride', '/codex-sessions ride 打车需求', '/codex-session-id '+id, '/codex-session ride-review']) {
+  const literalTitle = 'x'.repeat(112) + '@_user_1';
+  for (const text of ['/codex-sessions', '/codex-sessions ride', '/codex-sessions ride 打车需求', '/codex-sessions ride '+literalTitle,
+    '/codex-session-id '+id, '/codex-session ride-review']) {
     const result = normalizeMessage(post([[{ tag: 'text', text, style: [] }]]));
     assert.equal(result?.text, text);
     assert.equal(result?.unsupported, undefined);

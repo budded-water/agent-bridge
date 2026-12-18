@@ -103,7 +103,7 @@ export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMe
     const id = string(record(mention.id).open_id), name = string(mention.name).trim();
     return id !== botOpenId && /^ou_[\w-]+$/.test(id) && name && (!mention.tenant_key || mention.tenant_key === event.tenant_key) ? [{id,name:name.slice(0,80)}] : [];
   }).slice(0,50) : [];
-  text = mentionText(text, message.mentions);
+  if (message.chat_type !== 'p2p' || !isCodexSessionQuery(text.trim())) text = mentionText(text, message.mentions);
   const result: IncomingMessage = {
     tenant: string(event.tenant_key), user: string(record(sender.sender_id).open_id),
     chat: string(message.chat_id), id: string(message.message_id), text,
