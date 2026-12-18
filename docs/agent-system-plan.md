@@ -28,6 +28,8 @@ The first proactive slice uses one owner-deferred follow-up at a time per matter
 
 The first [channel review](channel-review.md) slice reads a fixed Feishu history window or a visible browser observation into the current Codex session. Foreground Feishu follow mode adds repeated reads up to the operator-supplied deadline. The operator can triage the report in that session and queue a Feishu draft for explicit confirmation in the enrolled P1 owner chat. Scheduling and execution remain separate operational capabilities.
 
+Owner-private [shared CLI live controls](configuration.md#共享-cli-会话的实时控制) use the existing Codex app-server over a configured Unix socket. Codex owns the active turn and its result. Gateway state owns the one-message dispatch receipt. This path is independent of Auto Loop assignment and keeps native approvals in the original client.
+
 ## Target responsibility boundaries
 
 ~~~mermaid

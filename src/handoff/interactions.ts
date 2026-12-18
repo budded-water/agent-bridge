@@ -27,6 +27,7 @@ import { verificationFindings } from './findings.js';
 import { OwnerDeliveries } from './deliveries.js';
 import { OwnerTasks } from './tasks.js';
 import { OwnerCodexSessions, type PersonalCodexOptions } from './personal-sessions.js';
+import { liveCodexCommand, personalCodexCommand } from './personal-live-session.js';
 import type { TaskRefreshClick } from '../task-card.js';
 import { OwnerPermissions } from './permissions.js';
 import type { ReviewClick } from '../review-card.js';
@@ -98,7 +99,9 @@ export class PilotInteractions {
     if (/^\/browser-retry(?:\s|$)/.test(message.text.trim()) || browserAllowIntent(message.text)) return this.browserAccess.receive(message);
     if (/^\/(?:matters|matter-new|matter-bind)(?:\s|$)/.test(message.text.trim())) return this.matters.receive(message);
     if (/^\/delivery(?:-wait|-confirm)?(?:\s|$)/.test(message.text.trim())) return this.deliveries.receive(message);
-    if (this.personalCodex.enabled && /^\/codex-(?:sessions?|session-id|queue)(?:\s|$)/u.test(message.text.trim())) return this.personalCodex.receive(message);
+    if (liveCodexCommand.test(message.text.trim()) || (this.personalCodex.enabled && personalCodexCommand.test(message.text.trim()))) {
+      return this.personalCodex.receive(message);
+    }
     if (/^\/(?:tasks|task)(?:\s|$)/.test(message.text.trim())) return this.tasks.receive(message);
     if (/^\/(?:rules|reviews|review|review-retry)(?:\s|$)/.test(message.text.trim())) return this.permissions.receive(message);
     if (/^\/findings(?:\s|$)/.test(message.text.trim())) return this.findingsCommand(message);

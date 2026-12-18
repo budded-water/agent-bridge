@@ -25,6 +25,7 @@ export async function pilotMaintenance(admission: PilotAdmission, native: Native
       outbox: Number(delivery.outbox) + unprojectedTaskReplyNotices(reader).length + unprojectedAttachmentReceipts(reader).length +
         admission.store.matters.unprojected().length + admission.store.matters.unprojectedNotices().length,
       attachmentCleanup: pendingAttachmentRetirements(reader).length, reactions: delivery.reactions, prompts: delivery.prompts, personalQueue: delivery.personalQueue,
+      personalControls: delivery.personalControls,
       uncertain: admission.store.unsettled().filter(execution => execution.status === 'unknown').map(execution => execution.id) };
   } finally { reader.close(); }
 }

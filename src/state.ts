@@ -43,6 +43,8 @@ export interface Delivery {
 const feishuMessageDeliveryWindowMs = 55 * 60_000;
 const refundAttemptNotStarted = -1;
 
+export type PersonalControlAction = 'steer' | 'stop';
+
 type VisualReceiptFailure = 'target-unavailable' | 'content-rejected' | 'delivery-unconfirmed';
 
 export interface FeedbackRecord {
@@ -70,6 +72,10 @@ export class State {
         CREATE TABLE IF NOT EXISTS pending_personal_queue (
           tenant TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL,
           PRIMARY KEY (tenant,id)
+        );
+        CREATE TABLE IF NOT EXISTS pending_personal_control (
+          tenant TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, chat TEXT NOT NULL, alias TEXT NOT NULL,
+          turn TEXT NOT NULL, action TEXT NOT NULL, PRIMARY KEY (tenant,id)
         );
         CREATE TABLE IF NOT EXISTS sessions (
           id TEXT PRIMARY KEY, owner TEXT, tenant TEXT, user TEXT, chat TEXT,
@@ -178,6 +184,7 @@ export class State {
       reactions: count('SELECT COUNT(*) AS n FROM feedback'),
       clarifications: count('SELECT COUNT(*) AS n FROM routing WHERE pending IS NOT NULL'),
       personalQueue: count('SELECT COUNT(*) AS n FROM pending_personal_queue'),
+      personalControls: count('SELECT COUNT(*) AS n FROM pending_personal_control'),
     };
   }
 
@@ -466,6 +473,28 @@ export class State {
   finishPersonalQueue(message: Pick<IncomingMessage, 'tenant' | 'id' | 'user' | 'chat'>, text: string): void {
     this.transaction(() => {
       const removed = this.db.prepare('DELETE FROM pending_personal_queue WHERE tenant=? AND id=? AND user=? AND chat=?')
+        .run(message.tenant, message.id, message.user, message.chat);
+      if (removed.changes) this.send(message.chat, text, { replyTo: message.id });
+    });
+  }
+
+  reservePersonalControl(message: IncomingMessage, alias: string, turn: string, action: PersonalControlAction): boolean {
+    return this.transaction(() => {
+      if (!this.remember(message)) return false;
+      this.db.prepare('INSERT INTO pending_personal_control VALUES (?,?,?,?,?,?,?)')
+        .run(message.tenant, message.id, message.user, message.chat, alias, turn, action);
+      return true;
+    });
+  }
+
+  personalControlPending(tenant: string, user: string, chat: string): { id: string; alias: string; turn: string; action: PersonalControlAction }[] {
+    return this.db.prepare('SELECT id, alias, turn, action FROM pending_personal_control WHERE tenant=? AND user=? AND chat=? ORDER BY rowid')
+      .all(tenant, user, chat) as { id: string; alias: string; turn: string; action: PersonalControlAction }[];
+  }
+
+  finishPersonalControl(message: Pick<IncomingMessage, 'tenant' | 'id' | 'user' | 'chat'>, text: string): void {
+    this.transaction(() => {
+      const removed = this.db.prepare('DELETE FROM pending_personal_control WHERE tenant=? AND id=? AND user=? AND chat=?')
         .run(message.tenant, message.id, message.user, message.chat);
       if (removed.changes) this.send(message.chat, text, { replyTo: message.id });
     });

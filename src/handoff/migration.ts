@@ -231,7 +231,8 @@ async function checkPilot(plan: MigrationPlan): Promise<void> {
     const status = admission.store.drainStatus();
     const delivery = transport.drainStatus();
     if (!status.paused || Object.entries(status).some(([key, value]) => key !== 'paused' && value !== 0) ||
-      delivery.outbox !== 0 || delivery.reactions !== 0 || delivery.prompts !== 0 || delivery.personalQueue !== 0) throw new Error('Pilot work, delivery or uncertainty has not drained');
+      delivery.outbox !== 0 || delivery.reactions !== 0 || delivery.prompts !== 0 || delivery.personalQueue !== 0 ||
+      delivery.personalControls !== 0) throw new Error('Pilot work, delivery or uncertainty has not drained');
     for (const recovery of admission.store.recoveries()) {
       if (recoveryNoticeTarget(admission, recovery) && !transport.recoveryNoticeProjected(recovery.origin)) throw new Error('Committed recovery notice has not been projected');
     }

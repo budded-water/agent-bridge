@@ -1,0 +1,85 @@
+import { once } from 'node:events';
+import { realpathSync, statSync } from 'node:fs';
+import { connect } from 'node:net';
+import { dirname } from 'node:path';
+import WebSocket from 'ws';
+import { record } from '../types.js';
+import type { InitializeParams } from './generated/InitializeParams.js';
+import { CODEX_VERSION } from './generated/version.js';
+
+const clientName = 'codex_feishu_bridge';
+const timeoutMs = 5_000;
+
+export class LocalCodexRejection extends Error {
+  constructor(readonly code: unknown, readonly reason: unknown) {
+    super('The local Codex app-server rejected the request');
+  }
+}
+
+export async function connectLocalCodex(socketPath: string) {
+  const path = realpathSync(socketPath);
+  const socket = statSync(path);
+  const directory = statSync(dirname(path));
+  const uid = process.getuid?.();
+  if (uid === undefined || !socket.isSocket() || socket.uid !== uid || directory.uid !== uid || (directory.mode & 0o077) !== 0) {
+    throw new Error('The Codex socket must belong to this user and be in a private directory');
+  }
+
+  const connection = new WebSocket('ws://localhost/', {
+    createConnection: () => connect({ path }), handshakeTimeout: timeoutMs,
+    perMessageDeflate: false, maxPayload: 1024 * 1024,
+  });
+  let id = 0;
+  let response: ((message: Record<string, unknown>) => void) | undefined;
+  let fail: ((error: Error) => void) | undefined;
+
+  connection.on('message', (data, binary) => {
+    if (binary) { connection.terminate(); return; }
+    try { response?.(record(JSON.parse(data.toString()) as unknown)); }
+    catch { connection.terminate(); }
+  });
+  connection.on('close', () => fail?.(new Error('The local Codex socket closed')));
+  connection.on('error', () => fail?.(new Error('The local Codex socket failed')));
+
+  async function request<T = unknown>(method: string, params: unknown): Promise<T> {
+    if (response || connection.readyState !== WebSocket.OPEN) throw new Error('The local Codex socket is unavailable');
+    const requestId = ++id;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        fail?.(new Error('The local Codex request timed out'));
+        connection.terminate();
+      }, timeoutMs);
+      const clear = () => { clearTimeout(timer); response = undefined; fail = undefined; };
+      fail = error => { clear(); reject(error); };
+      response = message => {
+        if (message.id !== requestId || typeof message.method === 'string') return;
+        clear();
+        if ('error' in message) {
+          const error = record(message.error);
+          reject(new LocalCodexRejection(error.code, error.message));
+        } else if ('result' in message) resolve(message.result as T);
+        else reject(new Error('Malformed local Codex response'));
+      };
+      connection.send(JSON.stringify({ id: requestId, method, params }), error => {
+        if (error && requestId === id) fail?.(error);
+      });
+    });
+  }
+
+  try {
+    await once(connection, 'open', { signal: AbortSignal.timeout(timeoutMs) });
+    const initialized = await request<Record<string, unknown>>('initialize', {
+      clientInfo: { name: clientName, title: 'Agent Bridge', version: '0.1.0' },
+      capabilities: { experimentalApi: true, requestAttestation: false },
+    } satisfies InitializeParams);
+    const version = typeof initialized?.userAgent === 'string' ? /^[^/\s]+\/(\S+)/u.exec(initialized.userAgent)?.[1] : undefined;
+    if (version !== CODEX_VERSION) {
+      throw new Error('The local app-server version does not match the Bridge protocol');
+    }
+    connection.send(JSON.stringify({ method: 'initialized' }));
+    return { request, close: () => connection.terminate() };
+  } catch (error) {
+    connection.terminate();
+    throw error;
+  }
+}

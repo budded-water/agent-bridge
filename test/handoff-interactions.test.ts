@@ -3,12 +3,15 @@ import { visualReceiptCard } from '../src/visual-receipt-card.js';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync, unlinkSync, type ReadStream } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, writeFileSync, unlinkSync, type ReadStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { dirname, join } from 'node:path';
+import { WebSocketServer } from 'ws';
 import type { Config } from '../src/config.js';
 import { PilotAdmission, REQUEST_EVENT, type PilotScope } from '../src/handoff/gateway.js';
 import { AutoloopSource, SourceOutbox } from '../src/handoff/source.js';
@@ -17,6 +20,7 @@ import { PilotInteractions } from '../src/handoff/interactions.js';
 import { personalCodexProjects, personalSessions, type PersonalCodexOptions } from '../src/handoff/personal-sessions.js';
 import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.js';
 import { SteerTargetEnded } from '../src/codex/client.js';
+import { CODEX_VERSION } from '../src/codex/generated/version.js';
 import { FakeCodex, until } from './helpers.js';
 import { readJournal } from '../src/handoff/journal.js';
 import { Feishu, normalizeMessage } from '../src/feishu.js';
@@ -4716,6 +4720,131 @@ test('a late owner denied at publication preserves the unknown execution and its
     assert.equal(h.codex.calls.length, 0);
     assert.throws(() => h.native.evidence(grant.permit.execution));
   } finally { other.close(); }
+});
+
+test('owner personal Codex controls use an exact live turn and do not replay interrupted dispatches', async t => {
+  const threadId = randomUUID(), turnId = randomUUID(), nextTurn = randomUUID(), finalTurn = randomUUID();
+  const socketDirectory = realpathSync(mkdtempSync('/tmp/bridge-control-'));
+  const socketPath = join(socketDirectory, 'fixture.sock');
+  let project = '', serverVersion: string = CODEX_VERSION;
+  let activeTurn = turnId, status = 'active', mismatchedDirectory = false, allowTerminal = false;
+  let loseOwnershipOnSteer = false, ownsGateway = true, stopped = false, advanceOnSteer = false;
+  const writes: { method: string; params: Record<string, unknown> }[] = [];
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => {
+    project = directory;
+    return {
+      registry: personalSessions({ cli: { directory, threadId, liveSocket: socketPath },
+        detached: { directory, threadId: randomUUID() } }),
+      assertOwnership: () => { if (!ownsGateway) throw Error('Gateway ownership changed'); },
+    };
+  });
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  const server = createServer();
+  const sockets = new WebSocketServer({ server });
+  sockets.on('connection', socket => {
+    socket.on('message', raw => {
+      const { id, method, params } = JSON.parse(raw.toString());
+      const respond = (result: unknown) => socket.send(JSON.stringify({ id, result }));
+      if (method === 'initialize') respond({ userAgent: `codex_cli_rs/${serverVersion} (fixture)` });
+      else if (method === 'thread/read') respond({ thread: { id: threadId, cwd: mismatchedDirectory ? dirname(project) : project, status: { type: status } } });
+      else if (method === 'thread/turns/list') {
+        assert.equal(params.itemsView, 'notLoaded');
+        assert.equal(params.threadId, threadId);
+        respond({ data: stopped && allowTerminal ? [{ id: activeTurn, status: 'interrupted', completedAt: 1797504301 }]
+          : [{ id: activeTurn, status: 'inProgress', completedAt: null }] });
+      } else if (method === 'turn/steer' || method === 'turn/interrupt') {
+        writes.push({ method, params });
+        if (method === 'turn/interrupt') { stopped = true; respond({}); }
+        else if (loseOwnershipOnSteer) { ownsGateway = false; socket.terminate(); }
+        else {
+          if (advanceOnSteer) activeTurn = finalTurn;
+          if (params.expectedTurnId === activeTurn) respond({ turnId: activeTurn });
+          else socket.send(JSON.stringify({ id, error: { code: -32600, message: `expected active turn id \`${params.expectedTurnId}\` but found \`${activeTurn}\`` } }));
+        }
+      } else assert.equal(method, 'initialized');
+    });
+  });
+  server.listen(socketPath);
+  t.after(() => {
+    for (const connection of sockets.clients) connection.terminate();
+    sockets.close();
+    server.close();
+    rmSync(socketDirectory, { recursive: true, force: true });
+  });
+  await once(server, 'listening');
+
+  async function replies(id: string, expected: RegExp) {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      await h.interactions.flush();
+      const rows = h.sent.filter(row => row.options?.replyTo === id).map(row => row.text);
+      if (rows.some(text => expected.test(text))) return rows;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail(`Expected live response matching ${expected}`);
+  }
+  async function send(text: string, expected: RegExp) {
+    const message = h.actor(text);
+    assert.equal(h.interactions.receive(message).status, 'personal-codex');
+    return replies(message.id, expected);
+  }
+
+  for (const sender of [{ user: 'ou_admin' }, { chat: 'other' }, { tenant: 'other' }, { chatType: 'group' }]) {
+    assert.equal(h.interactions.receive(h.actor(`/codex-stop cli ${turnId}`, sender)).status, 'rejected');
+  }
+  await send(`/codex-stop detached ${turnId}`, /尚未登记共享/);
+  await send('/codex-steer cli 随便继续', /轮次ID/);
+  chmodSync(dirname(socketPath), 0o755);
+  await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
+  chmodSync(dirname(socketPath), 0o700);
+  serverVersion = '0.0.0';
+  await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
+  serverVersion = CODEX_VERSION;
+  mismatchedDirectory = true;
+  await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
+  mismatchedDirectory = false;
+  await send(`/codex-stop cli ${nextTurn}`, /目标轮次已结束或无法核对/);
+  assert.equal(writes.length, 0);
+  const view = await send('/codex-live cli', /当前活动 · 正在运行/);
+  assert.ok(view[0]?.includes(`/codex-stop cli ${turnId}`));
+  await send(`/codex-steer cli ${turnId} 保留\n  缩进`, /补充已传给指定轮次/);
+  const stop = h.actor(`/codex-stop cli ${turnId}`);
+  h.interactions.receive(stop);
+  h.interactions.receive(stop);
+  const pending = await replies(stop.id, /停止请求已发送，等待 Codex 确认/);
+  assert.ok(pending.every(text => !text.includes('已停止')));
+  allowTerminal = true;
+  await replies(stop.id, /目标轮次 · 已停止/);
+  status = 'idle';
+  await send('/codex-live cli', new RegExp(`最近一轮 · 已停止 · ${turnId}`));
+  assert.deepEqual(writes, [
+    { method: 'turn/steer', params: { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: '保留\n  缩进', text_elements: [] }] } },
+    { method: 'turn/interrupt', params: { threadId, turnId } },
+  ]);
+
+  activeTurn = nextTurn;
+  status = 'active';
+  stopped = false;
+  advanceOnSteer = true;
+  await send(`/codex-steer cli ${nextTurn} 旧轮结束时拒绝`, /目标轮次已结束或无法核对/);
+  assert.equal(writes[2]?.params.expectedTurnId, nextTurn);
+  advanceOnSteer = false;
+  loseOwnershipOnSteer = true;
+  const late = h.actor(`/codex-steer cli ${finalTurn} 只提交一次`);
+  h.interactions.receive(late);
+  await until(() => !ownsGateway);
+  assert.equal(h.interactions.transport.state.drainStatus().personalControls, 1);
+  assert.ok(h.sent.every(row => row.options?.replyTo !== late.id));
+  await h.interactions.close();
+  ownsGateway = true;
+  await h.restart(true);
+  await replies(late.id, /补充结果待核实/);
+  h.interactions.receive(late);
+  await drain(h);
+  assert.equal(writes.length, 4);
+  assert.equal(h.interactions.transport.state.drainStatus().personalControls, 0);
+  assert.equal(h.admission.store.requests().length, 0);
+  assert.equal(h.codex.calls.length, 0);
 });
 
 test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
