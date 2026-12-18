@@ -119,7 +119,7 @@ test('rollback treats empty additive tables as compatible with an older staged b
   const bundle = join(h.plan.bundleDirectory, 'handoff-bundle.json');
   const metadata = JSON.parse(readFileSync(bundle, 'utf8'));
   metadata.pilotFacts = legacyFacts('handoff.db', 'DROP TABLE delivery_checkpoints; DROP TABLE inbound_attachments; DROP TABLE deferred_followups');
-  metadata.transportFacts = legacyFacts('transport/bridge.db', 'DROP TABLE held_live_deliveries');
+  metadata.transportFacts = legacyFacts('transport/bridge.db', 'DROP TABLE held_live_deliveries; DROP TABLE pending_personal_control');
   writeFileSync(bundle, JSON.stringify(metadata));
 
   assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
@@ -767,15 +767,19 @@ test('rollback requires the exact terminal notice and archives cancelled or expi
   assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
 });
 
-test('rollback waits for interrupted personal Codex queue receipts to be reported and delivered', async t => {
+test('rollback waits for interrupted personal Codex controls and queue receipts to be reported and delivered', async t => {
   const h = await fixture(t); await stageHandoff(h.plan);
   const directory = join(h.plan.pilotDirectory, 'transport');
   const message = { ...h.message, id: 'personal-queue-before-crash', chatType: 'p2p' as const, text: '/codex-queue login run checks' };
+  const turn = randomUUID();
+  const live = { ...message, id: 'personal-stop-before-crash', text: `/codex-stop login ${turn}` };
   const transport = new State(directory);
   assert.ok(transport.reservePersonalQueue(message, 'login'));
+  assert.ok(transport.reservePersonalControl(live, 'login', turn, 'stop'));
   transport.delivered(transport.pending()[0]!.id, 'personal-queue-received');
   assert.equal(transport.drainStatus().outbox, 0);
   assert.equal(transport.drainStatus().personalQueue, 1);
+  assert.equal(transport.drainStatus().personalControls, 1);
   transport.close();
 
   await assert.rejects(rollbackHandoff(h.plan), /drained/);
@@ -785,14 +789,19 @@ test('rollback waits for interrupted personal Codex queue receipts to be reporte
   assert.equal(recovery.drainStatus().personalQueue, 0);
   const notice = recovery.pending().find(row => row.replyTo === message.id)!;
   assert.match(notice.body, /入队结果尚未确认/u);
+  assert.equal(recovery.drainStatus().personalControls, 0);
   recovery.close(); admission.close();
 
   await assert.rejects(rollbackHandoff(h.plan), /drained/);
   const delivered = new State(directory);
   delivered.delivered(notice.id, 'personal-queue-unknown');
+  const liveNotice = delivered.pending().find(row => row.replyTo === live.id)!;
+  assert.match(liveNotice.body, /停止结果待核实/u);
+  delivered.delivered(liveNotice.id, 'personal-stop-unknown');
   delivered.close();
   assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
   const restored = new State(h.plan.legacyDirectory);
   assert.equal(restored.remember(message), false);
+  assert.equal(restored.remember(live), false);
   restored.close();
 });

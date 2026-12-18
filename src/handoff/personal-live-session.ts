@@ -18,14 +18,14 @@ export const liveCodexHelp = [
 ].join('\n');
 
 export function parseLiveCodexCommand(command: string) {
-  const liveAlias = codexLiveQuery.exec(command)?.[1];
+  const liveAlias = codexLiveQuery.exec(command.trimEnd())?.[1];
   if (liveAlias) return { action: 'live', alias: liveAlias } as const;
-  const match = /^\/codex-(steer|stop)[ \t]+([a-z0-9][a-z0-9_-]{0,39})[ \t]+([a-fA-F0-9-]{36})(?:\s+([\s\S]+))?$/u.exec(command);
+  const match = /^\/codex-(steer|stop)[ \t]+([a-z0-9][a-z0-9_-]{0,39})[ \t]+([a-fA-F0-9-]{36})(?:(?:\r?\n|[ \t])([\s\S]*))?$/u.exec(command);
   if (!match) return;
   const [, action, alias, turn, text] = match;
   if (!alias || !turn || !codexThreadId.test(turn)) return;
-  if (action === 'stop' && !text) return { action, alias, turn: turn.toLowerCase() } as const;
-  if (action === 'steer' && text && text.length <= 4000) return { action, alias, turn: turn.toLowerCase(), text } as const;
+  if (action === 'stop' && !text?.trim()) return { action, alias, turn: turn.toLowerCase() } as const;
+  if (action === 'steer' && text?.trim() && text.length <= 4000) return { action, alias, turn: turn.toLowerCase(), text } as const;
 }
 
 async function recentTurns(client: LiveCodexClient, threadId: string, limit: number) {

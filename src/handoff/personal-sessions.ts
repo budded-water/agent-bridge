@@ -101,6 +101,7 @@ function listTitle(value: unknown): string {
 
 export class OwnerCodexSessions {
   private work: Promise<void> = Promise.resolve();
+  private readonly liveWork = new Map<string, Promise<void>>();
   private stopping = false;
   private inFlight?: string;
 
@@ -132,13 +133,24 @@ export class OwnerCodexSessions {
   receive(message: IncomingMessage) {
     if (!this.allows(message) || message.unsupported || message.imageKeys?.length ||
         message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
-    this.work = this.work.then(() => this.handle(message)).catch(() => {
-      console.error('Personal Codex request could not retain its reply');
-    });
+    const command = message.text.trimStart();
+    if (liveCodexCommand.test(command)) {
+      if (!this.liveWork.has(message.id)) {
+        // A history query or another stop's terminal observation must not delay a live request.
+        const work = this.handleLive(message, command).catch(() => {
+          console.error('Personal Codex live request could not retain its reply');
+        }).finally(() => this.liveWork.delete(message.id));
+        this.liveWork.set(message.id, work);
+      }
+    } else {
+      this.work = this.work.then(() => this.handle(message)).catch(() => {
+        console.error('Personal Codex request could not retain its reply');
+      });
+    }
     return { status: 'personal-codex' as const };
   }
 
-  idle(): Promise<void> { return this.work; }
+  async idle(): Promise<void> { await Promise.all([this.work, ...this.liveWork.values()]); }
   stop(): void {
     this.stopping = true;
     this.stopSummary.abort();
@@ -151,7 +163,7 @@ export class OwnerCodexSessions {
       if (id !== this.inFlight) this.state.finishPersonalQueue({ tenant, user, chat, id }, unknownQueue(alias));
     }
     for (const { id, alias, turn, action } of this.state.personalControlPending(tenant, user, chat)) {
-      if (id !== this.inFlight) this.state.finishPersonalControl({ tenant, user, chat, id },
+      if (!this.liveWork.has(id)) this.state.finishPersonalControl({ tenant, user, chat, id },
         `Codex 会话 · ${alias}\n轮次 · ${turn}\n${action === 'stop' ? '停止' : '补充'}结果待核实。请用 /codex-live ${alias} 查看。`);
     }
   }
@@ -248,6 +260,7 @@ export class OwnerCodexSessions {
   }
 
   private async handleLive(message: IncomingMessage, text: string): Promise<void> {
+    if (!this.ownsGateway() || this.state.hasSeen(message)) return;
     const command = parseLiveCodexCommand(text);
     if (!command) { this.once(message, liveCodexHelp); return; }
     const { alias, action } = command;
@@ -259,6 +272,7 @@ export class OwnerCodexSessions {
     const heading = `Codex 会话 · ${alias}`;
     const inexact = `${heading}\n目标轮次已结束或无法核对。请用 /codex-live ${alias} 刷新。`;
     let client: LiveCodexClient | undefined;
+    let dispatched = false;
     let stopAcknowledged = false;
     try {
       verifyDirectory(binding.directory);
@@ -270,7 +284,7 @@ export class OwnerCodexSessions {
       if (this.admission.store.maintenance.paused) { this.once(message, '网关正在维护，未提交实时指令。'); return; }
       verifyDirectory(binding.directory);
       if (!this.state.reservePersonalControl(message, alias, command.turn, action)) return;
-      this.inFlight = message.id;
+      dispatched = true;
       if (action === 'steer') {
         const accepted = await steerLiveTurn(client, binding.threadId, command.turn, command.text);
         if (accepted?.turnId !== command.turn) throw new Error('The steer acknowledgement does not match its turn');
@@ -286,12 +300,11 @@ export class OwnerCodexSessions {
       }
     } catch (error) {
       if (!this.ownsGateway()) return;
-      if (action !== 'live' && this.inFlight === message.id) this.state.finishPersonalControl(message,
+      if (action !== 'live' && dispatched) this.state.finishPersonalControl(message,
         !stopAcknowledged && staleLiveTurn(error, command.turn) ? inexact :
           `${heading}\n${action === 'stop' ? '停止' : '补充'}结果待核实。请用 /codex-live ${alias} 查看。`);
       else this.once(message, `${heading}\n暂时无法核对共享 Codex 的实时状态。`);
     } finally {
-      this.inFlight = undefined;
       client?.close();
     }
   }
@@ -299,7 +312,6 @@ export class OwnerCodexSessions {
   private async handle(message: IncomingMessage): Promise<void> {
     if (!this.ownsGateway() || this.state.hasSeen(message)) return;
     const command = message.text.trim();
-    if (liveCodexCommand.test(command)) { await this.handleLive(message, command); return; }
     if (command === '/codex-sessions') {
       const aliases = Array.from(this.registry.keys()).sort().join('、');
       const projects = Array.from(this.projects.keys()).sort().join('、');

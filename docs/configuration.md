@@ -150,7 +150,7 @@ codex app-server --listen "unix://$HOME/.codex/bridge-control/codex.sock"
 codex --remote "unix://$HOME/.codex/bridge-control/codex.sock" -C /absolute/path/to/worktree
 ```
 
-查到此 CLI 会话的线程 ID 后，在其私有 `personalCodexSessions` 条目加入 `"liveSocket": "/absolute/path/to/codex.sock"`。填写上面创建的 socket 的真实绝对路径。Bridge 和 app-server 需要在同一主机上以同一个系统用户运行。登记目录和该会话的原始工作目录要匹配。此字段只开启对应别名的实时控制，旧登记可以省略。
+查到此 CLI 会话的线程 ID 后，在其私有 `personalCodexSessions` 条目加入 `"liveSocket": "/absolute/path/to/codex.sock"`。填写上面创建的 socket 的真实绝对路径，路径上的目录须由当前用户或系统管理员管理。Bridge 和 app-server 需要在同一主机上以同一个系统用户运行。登记目录和该会话的原始工作目录要匹配。此字段只开启对应别名的实时控制，旧登记可以省略。
 
 当前使用私有 stdio 的 VS Code 扩展没有可供 Bridge 接入的共享 socket。此类会话仍使用原有查询和排队入口，实时控制在编辑器侧操作。CLI 和共享 socket 选项见 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui)。
 

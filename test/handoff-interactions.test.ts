@@ -4724,8 +4724,13 @@ test('a late owner denied at publication preserves the unknown execution and its
 
 test('owner personal Codex controls use an exact live turn and do not replay interrupted dispatches', async t => {
   const threadId = randomUUID(), turnId = randomUUID(), nextTurn = randomUUID(), finalTurn = randomUUID();
-  const socketDirectory = realpathSync(mkdtempSync('/tmp/bridge-control-'));
+  const socketRoot = realpathSync(mkdtempSync('/tmp/bridge-control-'));
+  const socketDirectory = join(socketRoot, 's');
+  mkdirSync(socketDirectory, { mode: 0o700 });
   const socketPath = join(socketDirectory, 'fixture.sock');
+  let releaseHistory: () => void = () => {};
+  const history = new Promise<void>(resolve => { releaseHistory = resolve; });
+  let historyStarted = false;
   let project = '', serverVersion: string = CODEX_VERSION;
   let activeTurn = turnId, status = 'active', mismatchedDirectory = false, allowTerminal = false;
   let loseOwnershipOnSteer = false, ownsGateway = true, stopped = false, advanceOnSteer = false;
@@ -4735,6 +4740,16 @@ test('owner personal Codex controls use an exact live turn and do not replay int
     return {
       registry: personalSessions({ cli: { directory, threadId, liveSocket: socketPath },
         detached: { directory, threadId: randomUUID() } }),
+      projects: personalCodexProjects({ cli: directory }),
+      connect: () => ({
+        async start() {}, async close() {},
+        async request<T>(method: string) {
+          assert.equal(method, 'thread/list');
+          historyStarted = true;
+          await history;
+          return { data: [] } as T;
+        },
+      }),
       assertOwnership: () => { if (!ownsGateway) throw Error('Gateway ownership changed'); },
     };
   });
@@ -4770,7 +4785,7 @@ test('owner personal Codex controls use an exact live turn and do not replay int
     for (const connection of sockets.clients) connection.terminate();
     sockets.close();
     server.close();
-    rmSync(socketDirectory, { recursive: true, force: true });
+    rmSync(socketRoot, { recursive: true, force: true });
   });
   await once(server, 'listening');
 
@@ -4794,9 +4809,12 @@ test('owner personal Codex controls use an exact live turn and do not replay int
   }
   await send(`/codex-stop detached ${turnId}`, /尚未登记共享/);
   await send('/codex-steer cli 随便继续', /轮次ID/);
-  chmodSync(dirname(socketPath), 0o755);
+  chmodSync(socketDirectory, 0o755);
   await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
-  chmodSync(dirname(socketPath), 0o700);
+  chmodSync(socketDirectory, 0o700);
+  chmodSync(socketRoot, 0o777);
+  await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
+  chmodSync(socketRoot, 0o700);
   serverVersion = '0.0.0';
   await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
   serverVersion = CODEX_VERSION;
@@ -4818,18 +4836,26 @@ test('owner personal Codex controls use an exact live turn and do not replay int
   assert.equal(h.interactions.receive(richView).status, 'personal-codex');
   const view = await replies(richView.id, /当前活动 · 正在运行/);
   assert.ok(view[0]?.includes(`/codex-stop cli ${turnId}`));
-  await send(`/codex-steer cli ${turnId} 保留\n  缩进`, /补充已传给指定轮次/);
-  const stop = h.actor(`/codex-stop cli ${turnId}`);
-  h.interactions.receive(stop);
-  h.interactions.receive(stop);
-  const pending = await replies(stop.id, /停止请求已发送，等待 Codex 确认/);
-  assert.ok(pending.every(text => !text.includes('已停止')));
-  allowTerminal = true;
-  await replies(stop.id, /目标轮次 · 已停止/);
+  const held = h.actor('/codex-sessions cli');
+  h.interactions.receive(held);
+  try {
+    await until(() => historyStarted);
+    await send(`/codex-steer cli ${turnId}\n  保留\n  缩进`, /补充已传给指定轮次/);
+    const stop = h.actor(`/codex-stop cli ${turnId}`);
+    h.interactions.receive(stop);
+    h.interactions.receive(stop);
+    const pending = await replies(stop.id, /停止请求已发送，等待 Codex 确认/);
+    assert.ok(pending.every(text => !text.includes('已停止')));
+    assert.ok(h.sent.every(row => row.options?.replyTo !== held.id));
+    await send(`/codex-stop cli ${nextTurn}`, /目标轮次已结束或无法核对/);
+    allowTerminal = true;
+    await replies(stop.id, /目标轮次 · 已停止/);
+  } finally { releaseHistory(); }
+  await replies(held.id, /没有找到/);
   status = 'idle';
   await send('/codex-live cli', new RegExp(`最近一轮 · 已停止 · ${turnId}`));
   assert.deepEqual(writes, [
-    { method: 'turn/steer', params: { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: '保留\n  缩进', text_elements: [] }] } },
+    { method: 'turn/steer', params: { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: '  保留\n  缩进', text_elements: [] }] } },
     { method: 'turn/interrupt', params: { threadId, turnId } },
   ]);
 

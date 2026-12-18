@@ -24,6 +24,13 @@ export async function connectLocalCodex(socketPath: string) {
   if (uid === undefined || !socket.isSocket() || socket.uid !== uid || directory.uid !== uid || (directory.mode & 0o077) !== 0) {
     throw new Error('The Codex socket must belong to this user and be in a private directory');
   }
+  // A private socket directory is insufficient if another user can swap an ancestor.
+  for (let ancestor = dirname(dirname(path)); ; ancestor = dirname(ancestor)) {
+    const entry = statSync(ancestor);
+    const replaceable = (entry.mode & 0o022) !== 0 && (entry.mode & 0o1000) === 0;
+    if ((entry.uid !== uid && entry.uid !== 0) || replaceable) throw new Error('The Codex socket has an untrusted ancestor');
+    if (ancestor === dirname(ancestor)) break;
+  }
 
   const connection = new WebSocket('ws://localhost/', {
     createConnection: () => connect({ path }), handshakeTimeout: timeoutMs,
