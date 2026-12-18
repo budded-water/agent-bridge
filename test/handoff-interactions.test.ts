@@ -4720,6 +4720,7 @@ test('a late owner denied at publication preserves the unknown execution and its
 
 test('owner Codex commands validate binding, report stored progress and queue once across restart', async t => {
   const threadId = randomUUID(), submission = randomUUID();
+  let savedInterruption = false;
   let mismatched = false, loseAck = false, loseLeaseDuringRead = false, ownsGateway = true;
   let delayAck: Promise<void> | undefined, closedClients = 0;
   const calls: { method: string; params: Record<string, unknown> }[] = [];
@@ -4744,7 +4745,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
         }
         if (method === 'thread/turns/list') {
           assert.equal(params.itemsView, 'notLoaded');
-          return { data: [{ status: 'completed' }] } as T;
+          return { data: [savedInterruption ? { status: 'interrupted', completedAt: 1797504301 } : { status: 'completed' }] } as T;
         }
         assert.equal(method, 'thread/queue/add');
         await delayAck;
@@ -4784,7 +4785,7 @@ test('owner Codex commands validate binding, report stored progress and queue on
 
   const query = h.actor('/codex-session login');
   h.interactions.receive(query);
-  await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束/u);
+  await flushUntil(query.id, /实时状态待核实[\s\S]+最近一轮 · 已结束[\s\S]+安排下一轮 · \/codex-queue login/u);
   assert.ok(h.sent.every(row => !row.text.includes('private transcript') && !row.text.includes(threadId)));
 
   const stale = h.actor('/codex-session stale');
@@ -4814,6 +4815,11 @@ test('owner Codex commands validate binding, report stored progress and queue on
   assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 0);
   ownsGateway = true;
   loseLeaseDuringRead = false;
+
+  savedInterruption = true;
+  const ended = h.actor('/codex-session login');
+  h.interactions.receive(ended);
+  await flushUntil(ended.id, /最近一轮 · 中断/u);
 
   const first = h.actor('/codex-queue login 跑回归\n  保留缩进');
   h.interactions.receive(first);
@@ -4965,8 +4971,8 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.ok(list.includes(first) && list.includes(second));
   assert.doesNotMatch(list, /private transcript|outside project|child thread|Unrelated title/u);
   assert.ok(!list.includes(previewOnly));
-  assert.match(await query('/codex-session-id '+first, true), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
-  assert.match(await query('/codex-session '+first), /最近一轮 · 已结束/u);
+  assert.match(await query('/codex-session-id '+first, true), /实时状态待核实[\s\S]+最近一轮 · 尚未核实是否已结束/u);
+  assert.match(await query('/codex-session '+first), /最近一轮 · 已结束[\s\S]+安排下一轮 · \/codex-queue /u);
   assert.match(await query('/codex-session-id '+outside), /无法核对/u);
   assert.match(await query('/codex-session-id '+child), /无法核对/u);
   assert.match(await query('/codex-queue '+second+' no grant'), /已登记/u);
@@ -5057,7 +5063,7 @@ test('summary-enabled owner lookup reports saved conversation progress without s
   assert.deepEqual(requests, ['thread/read', 'thread/read', 'thread/turns/list', 'thread/read', 'thread/turns/list']);
   assert.equal(samples.length, 0);
   const result = await query(command, true);
-  assert.match(result, /进度摘要[\s\S]+修复打车入口[\s\S]+报价回归已经通过[\s\S]+核对司机端按钮[\s\S]+等待设计确认[\s\S]+最近一轮 · 中断/u);
+  assert.match(result, /进度摘要[\s\S]+修复打车入口[\s\S]+报价回归已经通过[\s\S]+核对司机端按钮[\s\S]+等待设计确认[\s\S]+最近一轮 · 尚未核实是否已结束/u);
   assert.deepEqual(samples, [[{ role: 'assistant', text: '报价回归已经通过。[redacted]' },
     { role: 'user', text: '继续修复打车入口' }, { role: 'assistant', text: '正在核对司机端按钮。' },
     { role: 'user', text: '更正：先核对乘客端。' }]]);
@@ -5074,7 +5080,7 @@ test('summary-enabled owner lookup reports saved conversation progress without s
   longProgress = false;
   failSummary = true;
   const fallback = await query(command);
-  assert.match(fallback, /暂时无法生成进度摘要[\s\S]+最近一轮 · 中断/u);
+  assert.match(fallback, /暂时无法生成进度摘要[\s\S]+最近一轮 · 尚未核实是否已结束/u);
   assert.doesNotMatch(fallback, /报价回归|正在核对司机端按钮/u);
   assert.ok(requests.every(method => !/resume|queue|start/u.test(method)));
   assert.equal(h.codex.calls.length, 0);

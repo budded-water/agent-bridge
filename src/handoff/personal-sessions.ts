@@ -209,18 +209,22 @@ export class OwnerCodexSessions {
     ].join('\n\n');
   }
 
-  private async progress(client: Client, label: string, thread: Record<string, unknown>, threadId: string): Promise<string> {
+  private async progress(client: Client, label: string, thread: Record<string, unknown>, threadId: string, queueAlias?: string): Promise<string> {
     const params = { threadId, limit: 1, itemsView: 'notLoaded' } satisfies ThreadTurnsListParams;
     const history = record(await client.request('thread/turns/list', params)).data;
     const turn = Array.isArray(history) ? record(history[0]) : {};
     const status = record(thread.status).type;
     const activity = status === 'active' ? '正在运行' : status === 'idle' ? '空闲' : '实时状态待核实';
     const updatedAt = savedTime(thread.updatedAt);
+    const hasSavedEnd = typeof turn.completedAt === 'number' && Number.isFinite(turn.completedAt) && turn.completedAt > 0;
+    const savedStatus = turn.status === 'interrupted' && !hasSavedEnd
+      ? '尚未核实是否已结束' : turnLabels.get(String(turn.status)) ?? '无可确认记录';
     return [
       `Codex 会话 · ${label}`,
       `当前活动 · ${activity}`,
       ...(updatedAt ? [`最后保存 · ${updatedAt}（北京时间）`] : []),
-      `最近一轮 · ${turnLabels.get(String(turn.status)) ?? '无可确认记录'}`,
+      `最近一轮 · ${savedStatus}`,
+      ...(queueAlias ? [`安排下一轮 · /codex-queue ${queueAlias} 下一步指令`] : []),
     ].join('\n');
   }
 
@@ -309,7 +313,8 @@ export class OwnerCodexSessions {
         verifyDirectory(thread.cwd);
       }
       if (detail || discoveredId) {
-        const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId);
+        const queueAlias = detail ? alias : [...this.registry].find(([, entry]) => entry.threadId === threadId)?.[0];
+        const progress = await this.progress(client, discoveredId ?? alias!, thread, threadId, queueAlias);
         const allowed = () => this.ownsGateway() && discoveryAllowed();
         let summary = '';
         if (candidates.some(project => project.summarize)) {
