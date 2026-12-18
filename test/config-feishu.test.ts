@@ -23,6 +23,29 @@ test('Feishu adapter accepts private user text and rejects group, bot, malformed
   assert.equal(normalizeMessage({ ...valid, tenant_key: '' }), undefined);
 });
 
+test('Feishu normalizes single-line Codex queries in private text-only posts and rejects rich writes', () => {
+  const valid = event();
+  const id = '01930000-0000-7000-8000-000000000001';
+  const post = (rows: unknown[][]) => ({ ...valid, message: { ...valid.message, message_type: 'post',
+    content: JSON.stringify({ title: '', content: rows, content_v2: rows }) } });
+  const literalTitle = 'x'.repeat(112) + '@_user_1';
+  for (const text of ['/codex-sessions', '/codex-sessions ride', '/codex-sessions ride 打车需求', '/codex-sessions ride '+literalTitle,
+    '/codex-session-id '+id, '/codex-session ride-review']) {
+    const result = normalizeMessage(post([[{ tag: 'text', text, style: [] }]]));
+    assert.equal(result?.text, text);
+    assert.equal(result?.unsupported, undefined);
+  }
+  for (const rows of [
+    [[{ tag: 'text', text: '/codex-queue ride-review test' }]],
+    [[{ tag: 'text', text: '/codex-session-id '+id.replaceAll('-', '') }]],
+    [[{ tag: 'text', text: '/codex-sessions ride' }], [{ tag: 'text', text: 'Second line' }]],
+    [[{ tag: 'a', text: '/codex-sessions ride', href: 'https://example.invalid' }]],
+    [[{ tag: 'text', text: '/codex-sessions ride' }, { tag: 'img', image_key: 'img_fixture' }]],
+  ]) assert.equal(normalizeMessage(post(rows))?.unsupported, 'post');
+  const group = post([[{ tag: 'text', text: '/codex-sessions ride' }]]);
+  assert.equal(normalizeMessage({ ...group, message: { ...group.message, chat_type: 'group' } }, 'ou_bot'), undefined);
+});
+
 test('configuration requires explicit authorization and existing absolute directories, and canonicalizes aliases', t => {
   const directory = mkdtempSync(join(tmpdir(), 'codex-config-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

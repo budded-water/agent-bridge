@@ -1,3 +1,4 @@
+import { isCodexSessionQuery } from './codex/session-queries.js';
 import { replyDigest, type ChannelReplyDraft } from './channel-reply-store.js';
 import { selectFeishuGroups } from './feishu-channel-review.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -37,6 +38,7 @@ function queryPost(body: Record<string, unknown>): string | undefined {
     lines.push(line);
   }
   const text = lines.join('\n').trim();
+  if (lines.length === 1 && isCodexSessionQuery(text)) return text;
   return /^\/(?:tasks(?:\s+[1-9][0-9]{0,5})?|rules|reviews|(?:task|review)\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(text) ? text : undefined;
 }
 
@@ -101,7 +103,7 @@ export function normalizeMessage(value: unknown, botOpenId?: string): IncomingMe
     const id = string(record(mention.id).open_id), name = string(mention.name).trim();
     return id !== botOpenId && /^ou_[\w-]+$/.test(id) && name && (!mention.tenant_key || mention.tenant_key === event.tenant_key) ? [{id,name:name.slice(0,80)}] : [];
   }).slice(0,50) : [];
-  text = mentionText(text, message.mentions);
+  if (message.chat_type !== 'p2p' || !isCodexSessionQuery(text.trim())) text = mentionText(text, message.mentions);
   const result: IncomingMessage = {
     tenant: string(event.tenant_key), user: string(record(sender.sender_id).open_id),
     chat: string(message.chat_id), id: string(message.message_id), text,
