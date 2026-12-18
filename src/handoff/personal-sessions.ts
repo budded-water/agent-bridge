@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { CodexClient } from '../codex/client.js';
+import { connectLocalCodex } from '../codex/local-socket.js';
+import { confirmLiveStop, interruptLiveTurn, liveCodexCommand, liveCodexHelp, liveSessionState, liveSessionText, parseLiveCodexCommand, staleLiveTurn, steerLiveTurn, type LiveCodexClient } from './personal-live-session.js';
 import { codexAliasQuery, codexIdQuery, codexProjectQuery, codexThreadId as uuid } from '../codex/session-queries.js';
 import type { ThreadQueueAddParams } from '../codex/generated/v2/ThreadQueueAddParams.js';
 import type { ThreadQueueAddResponse } from '../codex/generated/v2/ThreadQueueAddResponse.js';
@@ -33,7 +35,7 @@ const usage = '发送 /codex-sessions 查看已登记会话，/codex-session 别
 
 const discoveryUsage = '发送 /codex-sessions 项目 [标题] 查找会话，/codex-session-id 完整ID 查看进度。';
 
-type Binding = { threadId: string; directory: string };
+type Binding = { threadId: string; directory: string; liveSocket?: string };
 export type PersonalSessions = ReadonlyMap<string, Binding>;
 type Client = Pick<CodexClient, 'start' | 'close' | 'request'>;
 type DiscoveryProject = { directory: string; summarize: boolean };
@@ -46,11 +48,12 @@ export function personalSessions(value: unknown): PersonalSessions {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid personal Codex session registry');
   const ids = new Set<string>();
   for (const [alias, raw] of Object.entries(value)) {
-    const { threadId, directory } = record(raw);
+    const { threadId, directory, liveSocket } = record(raw);
     if (!aliasPattern.test(alias) || typeof threadId !== 'string' || !uuid.test(threadId) || ids.has(threadId.toLowerCase()) ||
-        typeof directory !== 'string' || !isAbsolute(directory)) throw new Error('Invalid personal Codex session entry');
+        typeof directory !== 'string' || !isAbsolute(directory) ||
+        (liveSocket !== undefined && (typeof liveSocket !== 'string' || !isAbsolute(liveSocket)))) throw new Error('Invalid personal Codex session entry');
     ids.add(threadId.toLowerCase());
-    registry.set(alias, { threadId: threadId.toLowerCase(), directory: resolve(directory) });
+    registry.set(alias, { threadId: threadId.toLowerCase(), directory: resolve(directory), ...(liveSocket && { liveSocket }) });
   }
   return registry;
 }
@@ -98,6 +101,7 @@ function listTitle(value: unknown): string {
 
 export class OwnerCodexSessions {
   private work: Promise<void> = Promise.resolve();
+  private readonly liveWork = new Map<string, Promise<void>>();
   private stopping = false;
   private inFlight?: string;
 
@@ -117,6 +121,7 @@ export class OwnerCodexSessions {
       '- `/codex-sessions` 查看可查询项目和已登记别名',
       ...(this.projects.size ? ['- `/codex-sessions 项目 [标题]` 查找会话', '- `/codex-session-id 完整ID` 查看进度'] : []),
       ...(this.registry.size ? ['- `/codex-session 别名` 查看进度', '- `/codex-queue 别名 指令` 向已登记会话排队'] : []),
+      ...([...this.registry.values()].some(binding => binding.liveSocket) ? ['- `/codex-live 别名` 查看并控制共享 Codex 的当前轮'] : []),
     ];
   }
 
@@ -128,13 +133,24 @@ export class OwnerCodexSessions {
   receive(message: IncomingMessage) {
     if (!this.allows(message) || message.unsupported || message.imageKeys?.length ||
         message.attachment || message.text.length > 30_000) return { status: 'rejected' as const };
-    this.work = this.work.then(() => this.handle(message)).catch(() => {
-      console.error('Personal Codex request could not retain its reply');
-    });
+    const command = message.text.trimStart();
+    if (liveCodexCommand.test(command)) {
+      if (!this.liveWork.has(message.id)) {
+        // A history query or another stop's terminal observation must not delay a live request.
+        const work = this.handleLive(message, command).catch(() => {
+          console.error('Personal Codex live request could not retain its reply');
+        }).finally(() => this.liveWork.delete(message.id));
+        this.liveWork.set(message.id, work);
+      }
+    } else {
+      this.work = this.work.then(() => this.handle(message)).catch(() => {
+        console.error('Personal Codex request could not retain its reply');
+      });
+    }
     return { status: 'personal-codex' as const };
   }
 
-  idle(): Promise<void> { return this.work; }
+  async idle(): Promise<void> { await Promise.all([this.work, ...this.liveWork.values()]); }
   stop(): void {
     this.stopping = true;
     this.stopSummary.abort();
@@ -145,6 +161,10 @@ export class OwnerCodexSessions {
     const { tenant, operator: user, chat } = this.admission.scope;
     for (const { id, alias } of this.state.personalQueuePending(tenant, user, chat)) {
       if (id !== this.inFlight) this.state.finishPersonalQueue({ tenant, user, chat, id }, unknownQueue(alias));
+    }
+    for (const { id, alias, turn, action } of this.state.personalControlPending(tenant, user, chat)) {
+      if (!this.liveWork.has(id)) this.state.finishPersonalControl({ tenant, user, chat, id },
+        `Codex 会话 · ${alias}\n轮次 · ${turn}\n${action === 'stop' ? '停止' : '补充'}结果待核实。请用 /codex-live ${alias} 查看。`);
     }
   }
 
@@ -236,6 +256,56 @@ export class OwnerCodexSessions {
       return sample.partial ? `${summary}\n\n最近一轮只读取了部分已保存记录。` : summary;
     } catch {
       return '暂时无法生成进度摘要。';
+    }
+  }
+
+  private async handleLive(message: IncomingMessage, text: string): Promise<void> {
+    if (!this.ownsGateway() || this.state.hasSeen(message)) return;
+    const command = parseLiveCodexCommand(text);
+    if (!command) { this.once(message, liveCodexHelp); return; }
+    const { alias, action } = command;
+    const binding = this.registry.get(alias);
+    if (!binding?.liveSocket) { this.once(message, '这个别名尚未登记共享 Codex 控制入口。'); return; }
+    if (action !== 'live' && this.admission.store.maintenance.paused) {
+      this.once(message, '网关正在维护，未提交实时指令。'); return;
+    }
+    const heading = `Codex 会话 · ${alias}`;
+    const inexact = `${heading}\n目标轮次已结束或无法核对。请用 /codex-live ${alias} 刷新。`;
+    let client: LiveCodexClient | undefined;
+    let dispatched = false;
+    let stopAcknowledged = false;
+    try {
+      verifyDirectory(binding.directory);
+      client = await connectLocalCodex(binding.liveSocket);
+      const state = await liveSessionState(client, binding);
+      if (!this.ownsGateway()) return;
+      if (action === 'live') { this.once(message, liveSessionText(alias, state)); return; }
+      if (state.activeTurn !== command.turn) { this.once(message, inexact); return; }
+      if (this.admission.store.maintenance.paused) { this.once(message, '网关正在维护，未提交实时指令。'); return; }
+      verifyDirectory(binding.directory);
+      if (!this.state.reservePersonalControl(message, alias, command.turn, action)) return;
+      dispatched = true;
+      if (action === 'steer') {
+        const accepted = await steerLiveTurn(client, binding.threadId, command.turn, command.text);
+        if (accepted?.turnId !== command.turn) throw new Error('The steer acknowledgement does not match its turn');
+        if (this.ownsGateway()) this.state.finishPersonalControl(message, `${heading}\n补充已传给指定轮次 · ${command.turn}`);
+      } else {
+        await interruptLiveTurn(client, binding.threadId, command.turn);
+        stopAcknowledged = true;
+        if (!this.ownsGateway()) return;
+        this.answer(message, `${heading}\n停止请求已发送，等待 Codex 确认 · ${command.turn}`);
+        const terminal = await confirmLiveStop(client, binding.threadId, command.turn, () => this.ownsGateway());
+        if (this.ownsGateway()) this.state.finishPersonalControl(message, terminal
+          ? `${heading}\n目标轮次 · ${terminal} · ${command.turn}` : `${heading}\n停止结果待核实。请用 /codex-live ${alias} 查看。`);
+      }
+    } catch (error) {
+      if (!this.ownsGateway()) return;
+      if (action !== 'live' && dispatched) this.state.finishPersonalControl(message,
+        !stopAcknowledged && staleLiveTurn(error, command.turn) ? inexact :
+          `${heading}\n${action === 'stop' ? '停止' : '补充'}结果待核实。请用 /codex-live ${alias} 查看。`);
+      else this.once(message, `${heading}\n暂时无法核对共享 Codex 的实时状态。`);
+    } finally {
+      client?.close();
     }
   }
 

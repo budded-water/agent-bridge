@@ -137,6 +137,23 @@ P2 的 P1 网关检查恢复命令沿用 `approvalUsers`、`approvalChat` 和现
 
 要在某个项目的 `/codex-session-id` 回复中增加进度摘要，将该项目的路径改为 `{"directory":"/absolute/path/to/worktree","summarize":true}`。原有字符串路径继续查询状态。摘要适用于能识别为本人直接创建的 Codex CLI 或编辑器会话，其他来源和分叉会话继续提供状态。开启摘要后，网关会把最近保存的少量用户及助手可见文字传给本机 Codex 所配置的模型。模型在独立的临时会话运行，不续接原会话；工具输出、推理和附件不传入模型。只给愿意开启此内容范围的项目设置 `summarize`。
 
+### 共享 CLI 会话的实时控制
+
+在本机用两个终端分别启动共享 app-server 和连接它的 CLI。用只有当前用户能访问的目录放 Unix socket。app-server 版本须与 [Bridge 的协议版本](../src/codex/generated/version.ts) 一致。
+
+```bash
+install -d -m 700 "$HOME/.codex/bridge-control"
+codex app-server --listen "unix://$HOME/.codex/bridge-control/codex.sock"
+```
+
+```bash
+codex --remote "unix://$HOME/.codex/bridge-control/codex.sock" -C /absolute/path/to/worktree
+```
+
+查到此 CLI 会话的线程 ID 后，在其私有 `personalCodexSessions` 条目加入 `"liveSocket": "/absolute/path/to/codex.sock"`。填写上面创建的 socket 的真实绝对路径，路径上的目录须由当前用户或系统管理员管理，其他本机用户不能通过目录权限或 ACL 替换该 socket。Bridge 和 app-server 需要在同一主机上以同一个系统用户运行。登记目录和该会话的原始工作目录要匹配。此字段只开启对应别名的实时控制，旧登记可以省略。
+
+当前使用私有 stdio 的 VS Code 扩展没有可供 Bridge 接入的共享 socket。此类会话仍使用原有查询和排队入口，实时控制在编辑器侧操作。CLI 和共享 socket 选项见 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui)。
+
 [飞书命令与结果字段](usage.md#本机-codex-会话)
 
 ## 审批卡片

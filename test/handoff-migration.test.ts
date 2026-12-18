@@ -98,33 +98,37 @@ test('closed import and rollback before traffic preserve native ownership and ol
   assert.equal(readFence(h.plan.legacyDirectory)!.role, 'legacy');
 });
 
-test('rollback treats empty additive tables as compatible with an older staged baseline', async t => {
-  const h = await fixture(t);
-  const original = readFileSync(join(h.plan.legacyDirectory, 'bridge.db'));
-  await stageHandoff(h.plan);
+for (const includeEmptyControls of [false, true]) {
+  const snapshot = includeEmptyControls ? 'recorded the empty controls table' : 'predated the controls table';
+  test(`rollback preserves an older staged baseline that ${snapshot}`, async t => {
+    const h = await fixture(t);
+    const original = readFileSync(join(h.plan.legacyDirectory, 'bridge.db'));
+    await stageHandoff(h.plan);
 
-  const canonical = (value: unknown) => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
-    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
-  const legacyFacts = (path: string, remove: string) => {
-    const db = new DatabaseSync(join(h.plan.pilotDirectory, path));
-    try {
-      db.exec(remove);
-      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
-      const oldFacts = tables.map(({ name }) => ({
-        name, rows: db.prepare('SELECT * FROM "' + name + '"').all().map(canonical).sort(),
-      }));
-      return createHash('sha256').update(canonical(oldFacts)).digest('hex');
-    } finally { db.close(); }
-  };
-  const bundle = join(h.plan.bundleDirectory, 'handoff-bundle.json');
-  const metadata = JSON.parse(readFileSync(bundle, 'utf8'));
-  metadata.pilotFacts = legacyFacts('handoff.db', 'DROP TABLE delivery_checkpoints; DROP TABLE inbound_attachments; DROP TABLE deferred_followups');
-  metadata.transportFacts = legacyFacts('transport/bridge.db', 'DROP TABLE held_live_deliveries');
-  writeFileSync(bundle, JSON.stringify(metadata));
+    const canonical = (value: unknown) => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+    const legacyFacts = (path: string, remove: string) => {
+      const db = new DatabaseSync(join(h.plan.pilotDirectory, path));
+      try {
+        db.exec(remove);
+        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
+        const oldFacts = tables.map(({ name }) => ({
+          name, rows: db.prepare('SELECT * FROM "' + name + '"').all().map(canonical).sort(),
+        }));
+        return createHash('sha256').update(canonical(oldFacts)).digest('hex');
+      } finally { db.close(); }
+    };
+    const bundle = join(h.plan.bundleDirectory, 'handoff-bundle.json');
+    const metadata = JSON.parse(readFileSync(bundle, 'utf8'));
+    metadata.pilotFacts = legacyFacts('handoff.db', 'DROP TABLE delivery_checkpoints; DROP TABLE inbound_attachments; DROP TABLE deferred_followups');
+    const oldSchema = 'DROP TABLE held_live_deliveries;' + (includeEmptyControls ? '' : ' DROP TABLE pending_personal_control');
+    metadata.transportFacts = legacyFacts('transport/bridge.db', oldSchema);
+    writeFileSync(bundle, JSON.stringify(metadata));
 
-  assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
-  assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
-});
+    assert.equal((await rollbackHandoff(h.plan)).window, 'before-traffic');
+    assert.deepEqual(readFileSync(join(h.plan.legacyDirectory, 'bridge.db')), original);
+  });
+}
 
 test('a gateway upgrade requires the old refund delivery queue to drain before starting a new retry window', async t => {
   const h = await fixture(t);
@@ -767,15 +771,19 @@ test('rollback requires the exact terminal notice and archives cancelled or expi
   assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
 });
 
-test('rollback waits for interrupted personal Codex queue receipts to be reported and delivered', async t => {
+test('rollback waits for interrupted personal Codex controls and queue receipts to be reported and delivered', async t => {
   const h = await fixture(t); await stageHandoff(h.plan);
   const directory = join(h.plan.pilotDirectory, 'transport');
   const message = { ...h.message, id: 'personal-queue-before-crash', chatType: 'p2p' as const, text: '/codex-queue login run checks' };
+  const turn = randomUUID();
+  const live = { ...message, id: 'personal-stop-before-crash', text: `/codex-stop login ${turn}` };
   const transport = new State(directory);
   assert.ok(transport.reservePersonalQueue(message, 'login'));
+  assert.ok(transport.reservePersonalControl(live, 'login', turn, 'stop'));
   transport.delivered(transport.pending()[0]!.id, 'personal-queue-received');
   assert.equal(transport.drainStatus().outbox, 0);
   assert.equal(transport.drainStatus().personalQueue, 1);
+  assert.equal(transport.drainStatus().personalControls, 1);
   transport.close();
 
   await assert.rejects(rollbackHandoff(h.plan), /drained/);
@@ -785,14 +793,19 @@ test('rollback waits for interrupted personal Codex queue receipts to be reporte
   assert.equal(recovery.drainStatus().personalQueue, 0);
   const notice = recovery.pending().find(row => row.replyTo === message.id)!;
   assert.match(notice.body, /入队结果尚未确认/u);
+  assert.equal(recovery.drainStatus().personalControls, 0);
   recovery.close(); admission.close();
 
   await assert.rejects(rollbackHandoff(h.plan), /drained/);
   const delivered = new State(directory);
   delivered.delivered(notice.id, 'personal-queue-unknown');
+  const liveNotice = delivered.pending().find(row => row.replyTo === live.id)!;
+  assert.match(liveNotice.body, /停止结果待核实/u);
+  delivered.delivered(liveNotice.id, 'personal-stop-unknown');
   delivered.close();
   assert.equal((await rollbackHandoff(h.plan)).window, 'after-traffic');
   const restored = new State(h.plan.legacyDirectory);
   assert.equal(restored.remember(message), false);
+  assert.equal(restored.remember(live), false);
   restored.close();
 });

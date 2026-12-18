@@ -34,11 +34,13 @@
   "dependencies": {
     "@alicloud/mns": "1.2.0",
     "@larksuiteoapi/node-sdk": "1.74.0",
-    "proper-lockfile": "4.1.2"
+    "proper-lockfile": "4.1.2",
+    "ws": "8.22.0"
   },
   "devDependencies": {
     "@types/node": "24.19.1",
     "@types/proper-lockfile": "4.1.4",
+    "@types/ws": "8.18.2",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
   },
