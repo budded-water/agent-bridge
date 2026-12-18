@@ -18,6 +18,8 @@ The [scoped change](../openspec/changes/attach-owner-codex-sessions/tasks.md) ad
 
 The [owner Codex discovery change](../openspec/changes/discover-owner-codex-sessions/tasks.md) adds opt-in project-scoped list and title search, and progress by exact native thread ID. Native queue authority remains with registered aliases. Runtime and Feishu acceptance have separate evidence.
 
+The [owner Codex content-summary change](../openspec/changes/summarize-owner-codex-sessions/tasks.md) adds opt-in, bounded saved-conversation summaries to the exact-ID lookup. Runtime verification and actual Feishu acceptance remain separate from source checks.
+
 New owner-private matter receipts use an explicit acceptance header, point to the separate final reply and expose the exact progress command to authorized owners. Natural topic titles prefer a short explicit heading. See [receipt behavior](usage.md#收到表情后意味着什么).
 
 ## Owner-private screenshot and file input

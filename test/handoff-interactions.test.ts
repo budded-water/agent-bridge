@@ -4979,6 +4979,82 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.equal(h.interactions.transport.state.drainStatus().personalQueue, 0);
 });
 
+test('summary-enabled owner lookup reports saved conversation progress without sending tools or the original session anywhere', async t => {
+  const threadId = randomUUID(), otherId = randomUUID();
+  const requests: string[] = [], samples: { role: string; text: string }[][] = [];
+  let failSummary = false;
+  const h = setup(t, undefined, undefined, [], undefined, false, undefined, directory => ({
+    registry: personalSessions(undefined), projects: personalCodexProjects({ ride: { directory, summarize: true } }),
+    summarize: async entries => {
+      samples.push(entries);
+      if (failSummary) throw Error('Model unavailable');
+      return JSON.stringify({ objective: '修复打车入口', completed: '报价回归已经通过', next: '核对司机端按钮', blockers: '等待设计确认' });
+    },
+    connect: () => ({
+      async start() {}, async close() {},
+      async request<T>(method: string, params: unknown): Promise<T> {
+        const input = params as Record<string, unknown>;
+        requests.push(method);
+        if (method === 'thread/read') return { thread: { id: input.threadId, cwd: input.threadId === threadId ? directory : directory + '-outside',
+          source: 'vscode', ephemeral: false, parentThreadId: null, updatedAt: 1797504301, status: { type: 'notLoaded' } } } as T;
+        assert.equal(input.threadId, threadId);
+        if (method === 'thread/turns/list') {
+          if (input.itemsView === 'notLoaded') return { data: [{ id: 'latest', status: 'interrupted' }] } as T;
+          assert.deepEqual(input, { threadId, limit: 6, itemsView: 'summary', sortDirection: 'desc' });
+          return { data: [
+            { id: 'latest', items: [{ type: 'userMessage', id: 'ask', content: [{ type: 'text', text: '继续修复打车入口' },
+              { type: 'image', url: 'private-image' }] }] },
+            { id: 'earlier', items: [{ type: 'agentMessage', id: 'saved', phase: 'final_answer', text: '报价回归已经通过。fixture-private-secret' },
+              { type: 'commandExecution', text: 'private command transcript' }] },
+          ] } as T;
+        }
+        assert.equal(method, 'thread/items/list');
+        assert.equal(input.turnId, 'latest');
+        assert.equal(input.limit, 24);
+        assert.equal(input.sortDirection, 'desc');
+        if (!input.cursor) return { data: [
+          { turnId: 'latest', item: { type: 'reasoning', id: 'private', text: 'private reasoning' } },
+          { turnId: 'outside', item: { type: 'agentMessage', phase: 'commentary', text: 'wrong turn' } },
+        ], nextCursor: 'next' } as T;
+        assert.equal(input.cursor, 'next');
+        return { data: [{ turnId: 'latest', item: { type: 'agentMessage', id: 'progress', phase: 'commentary', text: '正在核对司机端按钮。' } }], nextCursor: 'unread' } as T;
+      },
+    }),
+  }));
+  h.config.approvalUsers = ['ou_owner', 'ou_admin'];
+  h.config.approvalChat = 'chat';
+  const command = '/codex-session-id '+threadId;
+  assert.equal(h.interactions.receive(h.actor(command, { user: 'ou_admin' })).status, 'rejected');
+  assert.equal(h.interactions.receive(h.actor(command, { chatType: 'group' })).status, 'rejected');
+  assert.deepEqual(requests, []);
+  const query = async (text: string, duplicate = false) => {
+    const event = h.actor(text);
+    h.interactions.receive(event);
+    if (duplicate) h.interactions.receive(event);
+    for (let attempt = 0; attempt < 30 && !h.sent.some(row => row.options?.replyTo === event.id); attempt++) {
+      await h.interactions.flush();
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    await drain(h);
+    const replies = h.sent.filter(row => row.options?.replyTo === event.id);
+    assert.equal(replies.length, 1);
+    return replies[0]!.text;
+  };
+  assert.match(await query('/codex-session-id '+otherId), /无法核对/u);
+  assert.deepEqual(requests, ['thread/read']);
+  const result = await query(command, true);
+  assert.match(result, /进度摘要[\s\S]+修复打车入口[\s\S]+报价回归已经通过[\s\S]+核对司机端按钮[\s\S]+等待设计确认[\s\S]+最近一轮 · 中断/u);
+  assert.deepEqual(samples, [[{ role: 'assistant', text: '报价回归已经通过。[redacted]' },
+    { role: 'user', text: '继续修复打车入口' }, { role: 'assistant', text: '正在核对司机端按钮。' }]]);
+  assert.equal(requests.filter(method => method === 'thread/items/list').length, 2);
+  failSummary = true;
+  const fallback = await query(command);
+  assert.match(fallback, /暂时无法生成进度摘要[\s\S]+最近一轮 · 中断/u);
+  assert.doesNotMatch(fallback, /报价回归|正在核对司机端按钮/u);
+  assert.ok(requests.every(method => !/resume|queue|start/u.test(method)));
+  assert.equal(h.codex.calls.length, 0);
+});
+
 test('personal session registration requires exact unique threads and a local directory', t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'personal-session-registry-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
