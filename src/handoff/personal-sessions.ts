@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { CodexClient } from '../codex/client.js';
+import { codexAliasQuery, codexIdQuery, codexProjectQuery, codexThreadId as uuid } from '../codex/session-queries.js';
 import type { ThreadQueueAddParams } from '../codex/generated/v2/ThreadQueueAddParams.js';
 import type { ThreadQueueAddResponse } from '../codex/generated/v2/ThreadQueueAddResponse.js';
 import type { ThreadListParams } from '../codex/generated/v2/ThreadListParams.js';
@@ -19,7 +20,6 @@ const discoverySources = ['cli', 'vscode', 'appServer'] as const;
 const discoveryLimit = 10;
 const searchPageSize = 25;
 const searchPageLimit = 3;
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const updatedTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
@@ -238,10 +238,10 @@ export class OwnerCodexSessions {
         return;
       }
     }
-    const list = /^\/codex-sessions[ \t]+([a-z0-9][a-z0-9_-]{0,39})(?:[ \t]+([^\r\n]{1,120}))?$/u.exec(command);
+    const list = codexProjectQuery.exec(command);
     const project = showDiscovery && list ? this.projects.get(list[1]!) : undefined;
-    const detail = /^\/codex-session\s+([a-z0-9][a-z0-9_-]{0,39})$/u.exec(command);
-    const idDetail = /^\/codex-session-id[ \t]+([0-9a-f-]{36})$/iu.exec(command);
+    const detail = codexAliasQuery.exec(command);
+    const idDetail = codexIdQuery.exec(command);
     const queue = /^\/codex-queue[ \t]+([a-z0-9][a-z0-9_-]{0,39})\s+([\s\S]+)$/u.exec(command);
     const alias = detail?.[1] ?? queue?.[1];
     const binding = alias && this.registry.get(alias);

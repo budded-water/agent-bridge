@@ -19,7 +19,7 @@ import { ownerKey, type DeliveryOptions, type ContextPort } from '../src/types.j
 import { SteerTargetEnded } from '../src/codex/client.js';
 import { FakeCodex, until } from './helpers.js';
 import { readJournal } from '../src/handoff/journal.js';
-import { Feishu } from '../src/feishu.js';
+import { Feishu, normalizeMessage } from '../src/feishu.js';
 import { Outbox } from '../src/outbox.js';
 import { queueVisualReceipt } from '../src/handoff/visual-receipt.js';
 import type { VisualWorkflows } from '../src/handoff/visual-review-workflow.js';
@@ -4939,9 +4939,13 @@ test('owner Codex discovery limits title listing and direct progress to configur
   });
   h.config.approvalUsers = ['ou_owner', 'ou_admin'];
   h.config.approvalChat = 'chat';
-  async function query(text: string): Promise<string> {
+  async function query(text: string, rich = false): Promise<string> {
     const event = h.actor(text);
-    assert.equal(h.interactions.receive(event).status, 'personal-codex');
+    const incoming = rich ? normalizeMessage({ tenant_key: event.tenant, sender: { sender_type: 'user', sender_id: { open_id: event.user } },
+      message: { message_id: event.id, chat_id: event.chat, chat_type: 'p2p', message_type: 'post',
+        content: JSON.stringify({ title: '', content: [[{ tag: 'text', text, style: [] }]], content_v2: [[{ tag: 'text', text }]] }) } }) : event;
+    assert.ok(incoming);
+    assert.equal(h.interactions.receive(incoming).status, 'personal-codex');
     await drain(h);
     const replies = h.sent.filter(row => row.options?.replyTo === event.id);
     assert.equal(replies.length, 1);
@@ -4956,12 +4960,12 @@ test('owner Codex discovery limits title listing and direct progress to configur
   assert.match(await query('/codex-sessions arbitrary'), /发送 \/codex-sessions 项目/u);
   assert.equal(calls.length, 0);
 
-  const list = await query('/codex-sessions ride 打车需求');
+  const list = await query('/codex-sessions ride 打车需求', true);
   assert.equal(list.match(/Review 打车需求/gu)?.length, 2);
   assert.ok(list.includes(first) && list.includes(second));
   assert.doesNotMatch(list, /private transcript|outside project|child thread|Unrelated title/u);
   assert.ok(!list.includes(previewOnly));
-  assert.match(await query('/codex-session-id '+first), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
+  assert.match(await query('/codex-session-id '+first, true), /实时状态待核实[\s\S]+最近一轮 · 中断/u);
   assert.match(await query('/codex-session '+first), /最近一轮 · 已结束/u);
   assert.match(await query('/codex-session-id '+outside), /无法核对/u);
   assert.match(await query('/codex-session-id '+child), /无法核对/u);
