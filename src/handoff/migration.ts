@@ -92,12 +92,13 @@ function column(row: Row, key: string): string | number | null {
 
 const rows = (db: DatabaseSync, table: string): Row[] => db.prepare('SELECT * FROM ' + table).all() as Row[];
 const count = (db: DatabaseSync, sql: string) => Number((db.prepare(sql).get() as { n: number }).n);
-function facts(path: string): string {
+function facts(path: string, includeEmptyPersonalControls = false): string {
   return database(path, false, db => {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='maintenance' ORDER BY name").all() as { name: string }[];
     const data = tables.map(({ name }) => ({ name, rows: rows(db, '"' + name.replaceAll('"', '""') + '"').map(canonical).sort() }));
     const additiveTables = new Set(['delivery_checkpoints', 'inbound_attachments', 'deferred_followups',
-      'held_live_deliveries', 'pending_personal_control']);
+      'held_live_deliveries']);
+    if (!includeEmptyPersonalControls) additiveTables.add('pending_personal_control');
     return fingerprint(canonical(data.filter(table => table.rows.length > 0 || !additiveTables.has(table.name))));
   });
 }
@@ -388,7 +389,9 @@ export async function rollbackHandoff(plan: MigrationPlan) {
     const pilotHash = copyClosed(join(plan.pilotDirectory, 'handoff.db'), join(archive, 'handoff.db'));
     const transportHash = copyClosed(join(plan.pilotDirectory, 'transport/bridge.db'), join(archive, 'transport.db'));
     const nativeFiles = archiveNativeEvidence(plan.pilotDirectory, archive);
-    const beforeTraffic = facts(join(archive, 'handoff.db')) === saved.pilotFacts && facts(join(archive, 'transport.db')) === saved.transportFacts;
+    const transport = join(archive, 'transport.db');
+    const beforeTraffic = facts(join(archive, 'handoff.db')) === saved.pilotFacts &&
+      (facts(transport) === saved.transportFacts || facts(transport, true) === saved.transportFacts);
     const temporary = join(archive, 'restored.db');
     copyFileSync(join(plan.bundleDirectory, 'legacy.db'), temporary, constants.COPYFILE_EXCL); chmodSync(temporary, 0o600);
     if (!beforeTraffic) mergePilot(plan, join(archive, 'handoff.db'), join(archive, 'transport.db'), temporary);

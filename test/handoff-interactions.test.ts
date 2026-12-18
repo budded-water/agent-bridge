@@ -4815,6 +4815,12 @@ test('owner personal Codex controls use an exact live turn and do not replay int
   chmodSync(socketRoot, 0o777);
   await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
   chmodSync(socketRoot, 0o700);
+  if (process.platform === 'darwin') {
+    const permission = 'everyone allow add_subdirectory,delete_child';
+    execFileSync('/bin/chmod', ['+a', permission, socketRoot]);
+    try { await send(`/codex-stop cli ${turnId}`, /无法核对共享/); }
+    finally { execFileSync('/bin/chmod', ['-a', permission, socketRoot]); }
+  }
   serverVersion = '0.0.0';
   await send(`/codex-stop cli ${turnId}`, /无法核对共享/);
   serverVersion = CODEX_VERSION;

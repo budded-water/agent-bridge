@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
@@ -16,6 +17,21 @@ export class LocalCodexRejection extends Error {
   }
 }
 
+function checkDarwinAccessLists(paths: string[]): void {
+  if (process.platform !== 'darwin') return;
+  const listing = execFileSync('/bin/ls', ['-ldeB', ...paths], {
+    encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 3_000, maxBuffer: 1024 * 1024,
+  });
+  const readOnly = new Set(['list', 'search', 'read', 'execute', 'readattr', 'readextattr', 'readsecurity', 'synchronize',
+    'file_inherit', 'directory_inherit', 'limit_inherit', 'only_inherit']);
+  for (const line of listing.split('\n')) {
+    const permissions = /^\s*\d+: .*?\ballow\s+(.+)$/u.exec(line)?.[1];
+    if (permissions?.split(',').some(permission => !readOnly.has(permission.trim()))) {
+      throw new Error('The Codex socket path has a writable access control entry');
+    }
+  }
+}
+
 export async function connectLocalCodex(socketPath: string) {
   const path = realpathSync(socketPath);
   const socket = statSync(path);
@@ -25,12 +41,15 @@ export async function connectLocalCodex(socketPath: string) {
     throw new Error('The Codex socket must belong to this user and be in a private directory');
   }
   // A private socket directory is insufficient if another user can swap an ancestor.
+  const socketPathEntries = [path, dirname(path)];
   for (let ancestor = dirname(dirname(path)); ; ancestor = dirname(ancestor)) {
     const entry = statSync(ancestor);
     const replaceable = (entry.mode & 0o022) !== 0 && (entry.mode & 0o1000) === 0;
     if ((entry.uid !== uid && entry.uid !== 0) || replaceable) throw new Error('The Codex socket has an untrusted ancestor');
+    socketPathEntries.push(ancestor);
     if (ancestor === dirname(ancestor)) break;
   }
+  checkDarwinAccessLists(socketPathEntries);
 
   const connection = new WebSocket('ws://localhost/', {
     createConnection: () => connect({ path }), handshakeTimeout: timeoutMs,
